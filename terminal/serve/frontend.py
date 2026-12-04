@@ -181,13 +181,18 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+# Qwen4's template knows xhigh, high (its default), low and off, and raises on anything else: medium is taken as
+# high and minimal as low, as RustingStrata does
+QWEN4_TEMPLATE_MARK = "Supported efforts are xhigh, high, low and off"
+_EFFORT_QWEN4 = {"none": None, "off": None, "disabled": None, "false": None, "minimal": "low",
+                 "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
 
 
-def use_family(family: str | None) -> None:
+def use_family(family: str | None, template_source: str | None = None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): the Qwen table, Hy4-Flash's
     (its template knows no_think, high and max: serve/hy4_dialect.py), or Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99)."""
     global _FAMILY
@@ -200,7 +205,7 @@ def use_family(family: str | None) -> None:
     if family == "inkling":
         EFFORT.update(_EFFORT_INKLING)
         return
-    EFFORT.update(_EFFORT_QWEN)
+    EFFORT.update(_EFFORT_QWEN4 if template_source and QWEN4_TEMPLATE_MARK in template_source else _EFFORT_QWEN)
 
 
 def effort_kwargs(value) -> dict:
@@ -232,7 +237,7 @@ def effort_kwargs(value) -> dict:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high, xhigh, max or 0..0.99")
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 

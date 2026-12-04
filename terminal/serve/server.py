@@ -5022,7 +5022,7 @@ class Service:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
         import serve.frontend as _frontend
-        _frontend.use_family(family)
+        _frontend.use_family(family, getattr(self.template, "source", None))
 
     _force_text = None
 
