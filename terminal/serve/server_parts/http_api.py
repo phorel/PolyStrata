@@ -376,9 +376,10 @@ def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
                 elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-            elif value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
-                raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
-                                 else "reasoning_effort: none, low, medium or high")
+            # xhigh is a level of the Qwen3.8 and Qwen4 templates (frontend.EFFORT takes it); Hy4's template also has max
+            elif value not in ("none", "low", "medium", "high", "xhigh") + (("max",) if hy4 else ()):
+                raise ValueError("reasoning_effort: none, low, medium, high, xhigh or max" if hy4
+                                 else "reasoning_effort: none, low, medium, high or xhigh")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -450,7 +451,7 @@ def parse_config_text(text: str, path) -> dict:
 
 def lift_reasoning_effort_arg(cfg: dict) -> None:
     """#1641: "--reasoning-effort high" in a config's "args" is meant for the thinking level, which is not an engine
-    option (the engine stopped at the unknown flag).  It is the config's "reasoning_effort" (none, low, medium or high:
+    option (the engine stopped at the unknown flag).  It is the config's "reasoning_effort" (none, low, medium, high or xhigh:
     the level for requests that name none), so the flag is taken out of the engine's arguments and becomes that key
     unless the config already has one; said at startup."""
     args = cfg.get("args")
