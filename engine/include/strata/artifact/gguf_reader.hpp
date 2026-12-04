@@ -414,6 +414,8 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
+    /// Tensors as the header counts them (split.tensors.count), before split_merged() replaced merged ones.
+    uint64_t stored_tensors() const { return stored_tensors_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -542,11 +544,55 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        stored_tensors_ = tensors_.size();
+        split_merged();
+    }
+
+    // llama.cpp's converter (since ggml-org/llama.cpp#31028, Qwen4 GGUFs) stores pairs of matrices that read the same
+    // input as one tensor, the second part's rows after the first's: attn_qkv+attn_gate, ssm_beta+ssm_alpha and
+    // hc_{attn,ffn}_down+hc_{attn,ffn}_inject.  Rows are whole blocks, so each merged tensor is replaced by its two
+    // parts, which cover the same bytes.  The row counts come from this file's metadata (shard 1).
+    void split_merged() {
+        const MetaValue* arch = get("general.architecture");
+        auto hp = [&](const char* key) -> uint64_t {
+            const MetaValue* v = arch ? get(arch->s + key) : nullptr;
+            return v ? v->u : 0;
+        };
+        struct Rule { const char *merged, *a, *b; uint64_t n_b; };
+        const Rule rules[] = {
+            {"attn_qkv_gate", "attn_qkv", "attn_gate", hp(".ssm.inner_size")},
+            {"ssm_beta_alpha", "ssm_beta", "ssm_alpha", 0},   // halves
+            {"hc_attn_down_inject", "hc_attn_down", "hc_attn_inject", hp(".hyper_connection.count")},
+            {"hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject", hp(".hyper_connection.count")},
+        };
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size());
+        for (auto& t : tensors_) {
+            const Rule* r = nullptr;
+            const size_t w = t.name.size() >= 7 ? t.name.size() - 7 : 0;   // before ".weight"
+            const size_t dot = t.name.rfind('.', w ? w - 1 : 0);
+            if (w && t.name.compare(w, std::string::npos, ".weight") == 0 && dot != std::string::npos)
+                for (const auto& x : rules)
+                    if (t.name.compare(dot + 1, w - dot - 1, x.merged) == 0) r = &x;
+            if (!r) { out.push_back(std::move(t)); continue; }
+            int be = 0, bb = 0;
+            if (t.shape.size() != 2 || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be)
+                throw std::runtime_error("GGUF: cannot split merged tensor " + t.name);
+            const uint64_t rows = t.shape[1], n_b = r->n_b ? r->n_b : rows / 2;
+            if (!n_b || n_b >= rows)
+                throw std::runtime_error("GGUF: cannot tell where to split merged tensor " + t.name +
+                                         " (its shard lacks the model's metadata)");
+            const uint64_t row = t.shape[0] / (uint64_t) be * (uint64_t) bb;
+            const std::string stem = t.name.substr(0, dot + 1);
+            out.push_back(TensorInfo{stem + r->a + ".weight", {t.shape[0], rows - n_b}, t.type, t.offset});
+            out.push_back(TensorInfo{stem + r->b + ".weight", {t.shape[0], n_b}, t.type, t.offset + (rows - n_b) * row});
+        }
+        tensors_ = std::move(out);
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, stored_tensors_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
@@ -653,7 +699,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.stored_tensors();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -825,6 +871,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    // Qwen4 files keep llama.cpp's MTP block after the trunk (blk.40 of 41) and count it in block_count.  This engine
+    // drafts from its own MTP files, so the block is not part of the trunk it runs (n_mtp_layers stays 0).
+    int64_t nextn = 0;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || (int64_t) v->u >= g.n_layers) return p + "nextn_predict_layers is not smaller than block_count";
+        nextn = (int64_t) v->u;
+    }
+    g.n_layers -= nextn;
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -863,8 +917,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) (g.n_layers + nextn) || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers + nextn) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent

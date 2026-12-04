@@ -364,6 +364,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        int64_t trunk = -1;   // layers past it are an in-file MTP block (Qwen4's blk.40), which this engine does not run
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -374,6 +375,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = strata::check_engine_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
+                const std::string a = gguf.get("general.architecture")->s;
+                const auto* bc = gguf.get(a + ".block_count");
+                const auto* nn = gguf.get(a + ".nextn_predict_layers");
+                if (bc && nn && nn->u > 0 && nn->u < bc->u) trunk = (int64_t) (bc->u - nn->u);
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
                     split_count = count->u;
                     split_tensors = tensors->u;
@@ -428,6 +433,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
+                if (trunk >= 0 && layer_of(tensor.name) >= trunk) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;

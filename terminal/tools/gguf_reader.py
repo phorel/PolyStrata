@@ -152,6 +152,36 @@ class GGUFFile:
             self.alignment = align
         pos = self._pos
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
+        self.stored_tensors = len(self.tensors)      # as the header counts them (split.tensors.count), before the split
+        self._split_merged()
+
+    def _split_merged(self) -> None:
+        """llama.cpp's converter (since ggml-org/llama.cpp#31028, Qwen4 GGUFs) stores pairs of matrices that read the
+        same input as one tensor, the second part's rows after the first's.  Each is replaced by its two parts (the
+        engine's GgufFile does the same); the row counts come from this file's metadata (shard 1)."""
+        arch = self.metadata.get("general.architecture", "")
+        hp = lambda k: self.metadata.get(arch + k)
+        rules = {"attn_qkv_gate": ("attn_qkv", "attn_gate", hp(".ssm.inner_size")),
+                 "ssm_beta_alpha": ("ssm_beta", "ssm_alpha", None),        # halves
+                 "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject", hp(".hyper_connection.count")),
+                 "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject", hp(".hyper_connection.count"))}
+        out = []
+        for t in self.tensors:
+            stem, _, base = t.name[:-len(".weight")].rpartition(".") if t.name.endswith(".weight") else ("", "", "")
+            if base not in rules:
+                out.append(t)
+                continue
+            a, b, n_b = rules[base]
+            geom = BLOCK_GEOMETRY.get(t.type_name)
+            rows = t.shape[1] if len(t.shape) == 2 else 0
+            n_b = n_b or rows // 2
+            if not geom or t.shape[0] % geom[0] or not 0 < n_b < rows:
+                raise ValueError(f"cannot split merged tensor {t.name}")
+            row = t.shape[0] // geom[0] * geom[1]
+            out.append(TensorInfo(f"{stem}.{a}.weight", [t.shape[0], rows - n_b], t.type_id, t.type_name, t.offset))
+            out.append(TensorInfo(f"{stem}.{b}.weight", [t.shape[0], n_b], t.type_id, t.type_name,
+                                  t.offset + (rows - n_b) * row))
+        self.tensors = out
 
     def _str(self, fh) -> str:
         (n,) = self._unpack(fh, "<Q")
