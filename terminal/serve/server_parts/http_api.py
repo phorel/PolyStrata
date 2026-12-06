@@ -358,7 +358,7 @@ def load_shared_settings(path, warn=print) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False, qwen4: bool = False) -> dict:
     """The settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -374,12 +374,16 @@ def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
                 if number:
                     if not (value == value and 0 <= value <= 0.99):
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-                elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                elif value not in ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-            # xhigh is a level of the Qwen3.8 and Qwen4 templates (frontend.EFFORT takes it); Hy4's template also has max
-            elif value not in ("none", "low", "medium", "high", "xhigh") + (("max",) if hy4 else ()):
-                raise ValueError("reasoning_effort: none, low, medium, high, xhigh or max" if hy4
-                                 else "reasoning_effort: none, low, medium, high or xhigh")
+            elif qwen4:
+                if value not in ("none", "off", "low", "medium", "high", "xhigh"):
+                    raise ValueError("reasoning_effort: off, none, low, high or xhigh")
+            elif hy4:                                   # Hy4's template also has max
+                if value not in ("none", "off", "low", "medium", "high", "max"):
+                    raise ValueError("reasoning_effort: none, low, medium, high or max")
+            elif value not in ("none", "off", "low", "medium", "high", "xhigh"):    # xhigh: Qwen3.8's default level
+                raise ValueError("reasoning_effort: none, low, medium, high or xhigh")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -451,7 +455,7 @@ def parse_config_text(text: str, path) -> dict:
 
 def lift_reasoning_effort_arg(cfg: dict) -> None:
     """#1641: "--reasoning-effort high" in a config's "args" is meant for the thinking level, which is not an engine
-    option (the engine stopped at the unknown flag).  It is the config's "reasoning_effort" (none, low, medium, high or xhigh:
+    option (the engine stopped at the unknown flag).  It is the config's "reasoning_effort" (none, low, medium or high:
     the level for requests that name none), so the flag is taken out of the engine's arguments and becomes that key
     unless the config already has one; said at startup."""
     args = cfg.get("args")
