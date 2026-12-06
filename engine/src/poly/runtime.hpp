@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -127,7 +129,7 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 class Shards {
 public:
     explicit Shards(const std::string& path) {
-        files_.push_back(std::make_unique<GgufFile>(path));
+        files_.push_back(std::make_unique<GgufFile>(path, false));
         paths_.push_back(path);
         const MetaValue* no = files_[0]->get("split.no");
         const MetaValue* count = files_[0]->get("split.count");
@@ -145,8 +147,13 @@ public:
             const std::string base = path.substr(0, path.size() - len);
             for (int i = 2; i <= n; ++i) {
                 std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
-                files_.push_back(std::make_unique<GgufFile>(base + tail));
-                paths_.push_back(base + tail);
+                std::string shard = base + tail;
+                // Qwen4's last shard is the n-gram table alone, the same file for every quant: one kept
+                // elsewhere is named by STRATA_POLY_PLE.
+                const char* ple = std::getenv("STRATA_POLY_PLE");
+                if (i == n && ple && *ple && !std::filesystem::exists(shard)) shard = ple;
+                files_.push_back(std::make_unique<GgufFile>(shard, false));
+                paths_.push_back(shard);
             }
         }
         for (const auto& f : files_)

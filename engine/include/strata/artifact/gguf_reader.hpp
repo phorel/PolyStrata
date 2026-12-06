@@ -405,7 +405,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 class GgufFile {
 public:
-    explicit GgufFile(const std::string& path) : path_(path) {
+    // split: replace llama.cpp's merged Qwen4 tensors by their parts (split_merged); strata-poly reads them merged.
+    explicit GgufFile(const std::string& path, bool split = true) : path_(path), split_(split) {
         try { open(); }
         catch (...) { close(); throw; }
     }
@@ -545,7 +546,7 @@ private:
             data_start_ = size_;
         }
         stored_tensors_ = tensors_.size();
-        split_merged();
+        if (split_) split_merged();
     }
 
     // llama.cpp's converter (since ggml-org/llama.cpp#31028, Qwen4 GGUFs) stores pairs of matrices that read the same
@@ -591,6 +592,7 @@ private:
     }
 
     std::string path_;
+    bool split_ = true;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, stored_tensors_ = 0;
     uint32_t version_ = 0;
