@@ -38,7 +38,26 @@ Useful options:
   `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). Pass `--drafter dflash2` on Windows / Linux
   (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
   790 MB, passed via `--draft-model`). On Metal, DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set
-  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM).
+  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By default both drafters guess among the first 131,072 tokens;
+  three opt-in draft LM head modes are available (all off by default, target `output.weight` stays untouched so greedy
+  verification has zero quality loss):
+  - **Curated EN+CJK draft vocabulary (`--draft-vocab-file PATH` or `STRATA_QWEN4_DRAFT_VOCAB_FILE`):** loads a raw
+    little-endian `int32` token-ID list such as `terminal/data/draft_vocab.bin` (106,299 frequency-ranked EN+CJK tokens
+    covering all 55,328 Han tokens in Qwen4's 99K–151K+ range plus control tokens `>= 248000`) and remaps draft hits
+    back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP and DFlash2, and on Metal for DFlash2.
+    Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, `STRATA_QWEN4_DRAFT_HEAD2=1`, or `--batch-mtp`.
+  - **4-bit (`Q4_0`) draft LM head (`--draft-head-q4` or `STRATA_QWEN4_DRAFT_HEAD_Q4=1`, CUDA and HIP):** packs the
+    selected draft rows (curated file or prefix) directly into planar `Q4_0` (`116.8 MiB` for 106,299 rows vs `170.3 MiB`
+    gathered `Q6_K` or `220.6 MiB` gathered `Q8_0`; `144.0 MiB` for the 131,072 prefix) without touching target
+    `output.weight`. Orthogonal to `--draft-vocab-file`; cannot be combined with `STRATA_QWEN4_DRAFT_HEAD2=1` or
+    `--batch-mtp`. Measured on RTX 4090 D (`UD-IQ2_XS`, 256 tokens, `T=0`, 256/256 bit-exact with `--no-draft`):
+    combining `draft_vocab.bin` + `--draft-head-q4` cuts DFlash2 round GPU time by 17–19% (`0.94 → 0.77 ms/round`),
+    raises English DFlash2 from `225.0 → 238.4 tok/s` (`+6.0%`), raises Chinese MTP from `249.1 → 259.2 tok/s`
+    (`+4.0%`, avoiding the `--draft-vocab 65536` collapse to `183.4 tok/s` / `25.9%` acceptance), and raises Code MTP
+    from `284.4 → 296.3 tok/s` (`+4.2%`).
+  - **2-bit full-vocab MTP head (`STRATA_QWEN4_DRAFT_HEAD2=1`, CUDA and HIP, `Q6_K` `output.weight`):** keeps a 2-bit
+    copy of all 248,320 rows (152 MiB VRAM) and re-scores top candidates from `output.weight`. The answer is always the
+    verify step's, as with any guesses; greedy answers can turn where two tokens are close, as with `--window`.
 - **Long-context sparse KV offload (`--basinkv`):** opt-in BasinKV sparse KV offload (`--basinkv`, off by default) keeps
   a fixed `2,048`-token FP16 hot slab in VRAM (`62–122 MiB` total GPU KV at 128K, `84–204 MiB` at 256K) and streams
   top-scoring cold blocks from pinned RAM, passing 100% of NIAH checks through 256K on RTX 4090 D (`UD-IQ2_XS`) and on
@@ -55,6 +74,13 @@ All downloads come from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsl
 `85a51187d937d87d799be9a10fa30732ee31432c` and checked by SHA-256. Each tier is a 2-shard GGUF: shard 1 holds the trunk
 and embedded MTP weights, and shard 2 holds the PLE n-gram table (shared by hardlink across tiers that use the same PLE
 table). `strata-poly` opens shard 1 via `--model` and maps shard 2 automatically.
+
+`--ple-direct` (opt-in, CUDA and HIP) reads the table's rows straight from disk instead of the map: the same Direct
+n-gram row reader the Flash Next engine uses for its own PLE (unbuffered reads, a ~100 MB row cache, an SSD
+keep-alive), so the table's bytes stay out of RAM and the VRAM reserve no longer counts them as files that need page
+cache. A prompt's rows then come from the SSD while it is read: on a Windows PC with a PCIe 3.0 SSD prompts were read
+about 3.4 times slower than with the map (PR #440's report), so it is not the default. Apple Silicon always keeps the
+map (its gathers need no copy at all).
 
 | Size | Download (GB) | Routed experts (GB) | Dense weights (GB) | PLE table (GB) | Estimated RAM floor (GB) |
 | --- | ---: | ---: | ---: | ---: | ---: |

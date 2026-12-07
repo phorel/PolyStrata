@@ -2192,6 +2192,11 @@ void usage() {
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --draft-vocab-file PATH  opt-in curated draft vocabulary file of raw int32 token ids (e.g.\n"
+                 "                         terminal/data/draft_vocab.bin, 106K EN+CJK; qwen4exp DFlash2/MTP;\n"
+                 "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
+                 "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
+                 "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2208,11 +2213,16 @@ void usage() {
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
+                 "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
+                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads, a ~100 MB\n"
+                 "                         row cache, SSD keep-alive) in place of a host map of its file; not on Metal\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+: native unrotated E2M1 + UE4M3 per\n"
+                 "                         16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
@@ -2454,6 +2464,7 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
+        else if (a == "--ple-direct") o.ple_direct = true;
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
@@ -2462,8 +2473,9 @@ int main(int argc, char** argv) {
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
+            else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -2514,6 +2526,8 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
+        else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
+        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());

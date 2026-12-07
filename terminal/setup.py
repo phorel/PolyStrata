@@ -6765,6 +6765,9 @@ def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool =
     if exe.exists() and {k: meta.get(k) for k in want} == want:
         ok(f"image generator already built ({backend})")
         return exe, lib_dirs
+    if backend == "hip" and WIN:
+        fail("compiling the image generator for HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     src = get_sd_cpp()
     if backend in QI.NATIVE_BACKENDS:                 # PolyStrata's DiT runner (inert unless the config asks for it)
         apply_native_runner(src)
@@ -6823,6 +6826,9 @@ def image_backend_choice(a, gpu: dict | None, hip: bool) -> tuple[str, str, floa
     QI = _qimage()
     vendor = "amd" if hip else ((gpu or {}).get("vendor") or "nvidia")
     backend = a.image_backend or QI.pick_backend({**gpu, "vendor": vendor} if gpu else None, WIN)
+    if backend == "hip" and WIN:
+        fail("image generation on HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     gb = float((gpu or {}).get("vram_gb") or 0.0) if backend != "cpu" else 0.0
     rec = QI.pick_quant(gb) if backend != "cpu" else "Q4_K_M"
     quant = a.image_quant or rec
@@ -8820,6 +8826,15 @@ def find_in(roots: list, rel: str):
         if (r / rel).exists():
             return r / rel
     return None
+
+
+def verify_shared_mmproj(path: Path, size: int, sha: str) -> None:
+    """Keep the shared reader's mark in marks/ without treating its whole folder as user-owned for later steps."""
+    own_files_in(path.parent)
+    try:
+        verify_sha256(path, size, sha, own=True)
+    finally:
+        _OWN_DIRS.pop()
 
 
 def mmproj_beside(gguf_dir, name: str, size: int | None = None):
@@ -11305,9 +11320,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             names = ", ".join(f.name for f in sorted(cands))
             warn(f"found several files with 'mmproj' in {models_dir}: {names}\n"
                  f"renaming one to exactly {fam['mmproj']}, or deleting the others")
+    # a size from another repository can ship a draft model or an image encoder of the family's file names
+    sha = {**fam["sha256"], **d.get("sha256", {})}
+    shared_mmproj = None
+    if mmproj is not None and a.gguf_dir and not mmproj.exists():
+        shared_mmproj = mmproj_beside(models_dir, fam["mmproj"], sha[fam["mmproj"]][0])
+        mmproj = shared_mmproj or mmproj
     have_mmproj = mmproj is None or mmproj.exists() and (done(mmproj) or bool(a.gguf_dir) or whole_shard(mmproj))
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
-    draft_bytes = ({**fam["sha256"], **d.get("sha256", {})}.get(Path(d["draft_model"]).name, (0,))[0]
+    draft_bytes = (sha.get(Path(d["draft_model"]).name, (0,))[0]
                    if d.get("draft_model") else 0)
     want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
                - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
@@ -11356,14 +11377,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             rel = s.relative_to(models_dir).as_posix() if s.is_relative_to(models_dir) else s.name
             download(d.get("hf", fam["hf"]) + rel + d.get("remote_suffix", fam.get("remote_suffix", "")), s)
     check_shards(shards)
-    # a size from another repository can ship a draft model or an image encoder of the family's file names
-    sha = {**fam["sha256"], **d.get("sha256", {})}
 
     def _skip_or_verify(path, sha_key):
         """Verify a downloaded file's SHA-256; skip for user-supplied files (header-matched, no pinned hash)."""
         if _sg:                       # header-matched: trust it, the user pointed at this file
             return
-        verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
+        if path == shared_mmproj:
+            verify_shared_mmproj(path, *sha[sha_key])
+        else:
+            verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
 
     for s in shards:
         if _sg:
@@ -12264,20 +12286,28 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             cands = list(folder.glob("*mmproj*"))     # user-supplied: accept any file with "mmproj" in the name
             if len(cands) == 1:
                 mmproj = cands[0]
+        if a.gguf_dir and not mmproj.is_file():
+            size = fam["sha256"][fam["mmproj"]][0]
+            mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
         if not _sg and not a.gguf_dir and not have(mmproj) and not mmproj.with_name(mmproj.name + ".part").exists():
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
+        shared = a.gguf_dir and mmproj.parent != folder
         if _sg and mmproj.is_file():
             ok(f"{mmproj.name} present")
         elif have(mmproj):
             ok(f"{mmproj.name} already downloaded")
-            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+            if not shared:
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         else:
             if a.gguf_dir:
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+        if shared:
+            verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+        else:
+            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
     step(6, "preparing the model for PolyStrata")
@@ -13013,6 +13043,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
             cands = list(folder.glob("*mmproj*.gguf"))
             if len(cands) == 1:
                 mmproj = cands[0]
+        if a.gguf_dir and not mmproj.is_file():
+            size = fam["sha256"][fam["mmproj"]][0]
+            mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
         if not _sg and not a.gguf_dir and not (mmproj.exists() and done(mmproj)):
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: reused from another Qwen4 size (no download)")
@@ -13021,7 +13054,10 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or pass --vision no")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
         if not _sg and mmproj.name in fam["sha256"]:
-            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+            if a.gguf_dir and mmproj.parent != folder:
+                verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+            else:
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
     dflash2_dir = None

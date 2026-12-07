@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 
+#include "draft_head_q4.hpp"
 #include "fattn.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
@@ -71,6 +72,14 @@ void Qwen4::begin_pass() {
     ple_extra_off_ = 0;
     out_hc_ = {};
     d_hc_head_ = {};
+    head2_ = nullptr;
+    head2_scratch_ = nullptr;
+    head2_rows_ = 0;
+    mtp_dvocab_ = nullptr;
+    mtp_head_q4_ = nullptr;
+    mtp_head_q4_act_ = nullptr;
+    mtp_head_sub_ = nullptr;
+    mtp_head_rows_ = 0;
     full_snaps_ = false;
     pass_ = 0;
 }
@@ -79,9 +88,31 @@ Qwen4::~Qwen4() {
     stop_ple_warmer();
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
+#if !defined(STRATA_GPU_METAL)
+    if (ple_reader_ && ple_reader_->is_open()) {   // the n-gram reads, reported the way Flash Next reports its own
+        const auto s = ple_reader_->snapshot();
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: PLE table: %llu rows asked, %llu from the row cache, %llu SSD reads of "
+                     "%llu bytes, collect waited %.1f ms\n",
+                     (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
+                     (unsigned long long) s.bytes, s.wait_us / 1000.0);
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
+    if (df2_ && df2_->rounds > 0) {
+        if (df2_->ms_gpu > 0.0) {
+            std::fprintf(stderr,
+                         "strata-poly: DFlash2 stats: %lld rounds, %.3f ms/round wall (%.3f ms/round gpu, %.1f ms ctx)\n",
+                         (long long) df2_->rounds, df2_->ms_draft / (double) df2_->rounds,
+                         df2_->ms_gpu / (double) df2_->rounds, df2_->ms_ctx);
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: DFlash2 stats: %lld rounds, %.3f ms/round wall (%.1f ms ctx)\n",
+                         (long long) df2_->rounds, df2_->ms_draft / (double) df2_->rounds, df2_->ms_ctx);
+        }
+    }
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
     basinkv_.reset();
@@ -123,6 +154,31 @@ void Qwen4::load_geometry() {
     if (codes_read() && (n_kv_ * head_dim_) % 32 != 0)
         throw std::runtime_error("--kv " + std::string(opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "q8_0") +
                                  " needs n_kv*head_dim to be a multiple of 32; got " + std::to_string(n_kv_ * head_dim_));
+    if (nvfp4_kv()) {
+#if defined(STRATA_GPU_METAL)
+        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on Metal");
+#elif defined(STRATA_USE_HIP)
+        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on AMD HIP");
+#elif defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on Intel SYCL");
+#else
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_) != cudaSuccess)
+            throw std::runtime_error("--kv nvfp4: failed to query CUDA compute capability on device " +
+                                     std::to_string(device_));
+        if (major < 8)
+            throw std::runtime_error("--kv nvfp4 requires an NVIDIA Ampere or newer GPU (SM80+); device " +
+                                     std::to_string(device_) + " is SM " + std::to_string(major) + "." +
+                                     std::to_string(minor));
+        if (head_dim_ <= 0 || head_dim_ > 256 || (head_dim_ % kKvNvfp4Group) != 0)
+            throw std::runtime_error("--kv nvfp4 requires head_dim to be a multiple of 16 up to 256; got " +
+                                     std::to_string(head_dim_));
+        if (n_kv_ <= 0 || (n_head_ % n_kv_) != 0 || (n_head_ / n_kv_) > 16)
+            throw std::runtime_error("--kv nvfp4 requires GQA group size in [1, 16]; got " +
+                                     std::to_string(n_head_) + " / " + std::to_string(n_kv_));
+#endif
+    }
     const MetaValue* rot = find("rope.dimension_count");
     n_rot_ = rot ? (int) rot->u : head_dim_;
     const MetaValue* ascale = find("attention.scale");
@@ -237,16 +293,20 @@ void Qwen4::load_geometry() {
             need(ple_vocab_sizes_[(size_t) i] > 0, "zero ple.head_vocab_sizes entry");
         }
 
-        // Keep the 11+ GB PLE table mmap'd on host; never upload to VRAM.
+        // The 11+ GB PLE table never goes to VRAM; it is mapped on host.  With --ple-direct (opt-in) its rows come
+        // straight off the disk through the same Direct n-gram row reader the Flash Next engine uses for its own
+        // PLE: unbuffered reads, a ~100 MB row cache, a keep-alive for the SSD - a few tens of MB of host RAM for a
+        // 150M-row table instead of paging a full map.  A reader that cannot open the file falls back to the map.
         const TensorInfo* pt = gg_->find("per_layer_token_embd.weight");
         need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
              "missing or bad per_layer_token_embd.weight");
         ple_type_ = pt->type;
         ple_table_rows_ = pt->shape[1];
-        ple_table_ = gg_->data(*pt);
+        const uint8_t* table_bytes = gg_->data(*pt);
         const size_t payload = gg_->payload(*pt);
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
+        ple_table_bytes_ = payload;
         need(ple_type_ == kTypeF32 || type_converts(ple_type_), "unsupported per_layer_token_embd type");
         if (ple_type_ != kTypeF32 && ple_type_ != kTypeF16 && ple_type_ != kTypeBF16) {
             const int bv = type_block_values(ple_type_);
@@ -255,6 +315,28 @@ void Qwen4::load_geometry() {
         for (int i = 0; i < ple_n_heads_; ++i)
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
+#if !defined(STRATA_GPU_METAL)
+        // Metal keeps the map: its unified-memory path writes small gathers into ple_emb_'s host view with no
+        // copy at all, and there the map costs nothing extra.  Everywhere else the reader's own reads replace it.
+        if (opt_.ple_direct) {
+            const auto [file, off] = gg_->place(table_bytes);
+            if (file >= 0) {
+                ple_reader_ = std::make_unique<strata::ngram::PleReader>();
+                std::string err;
+                if (ple_reader_->open(gg_->paths()[(size_t) file], (uint64_t) off, ple_table_rows_, 256, 1u << 20,
+                                      err, true, (uint32_t) ple_row_bytes_)) {
+                    ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
+                    ple_direct_ = true;
+                } else {
+                    std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
+                                         "mapping the table instead\n",
+                                 err.c_str());
+                    ple_reader_.reset();
+                }
+            }
+        }
+#endif
+        if (!ple_direct_) ple_table_ = table_bytes;
         has_ple_ = true;
     }
 
@@ -327,6 +409,7 @@ void Qwen4::load_geometry() {
                          loop_cd_per_stream_ ? "per_stream" : "global");
         }
     }
+    validate_draft_head_options();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies, as Inkling 2's (kernel_tables_): the same tables reach the same buffers.  STRATA_QWEN4_KERNEL_TABLES=0
@@ -460,6 +543,60 @@ void Qwen4::load_layer(int il) {
     }
 }
 
+void Qwen4::validate_draft_head_options() {
+    draft_vocab_file_.clear();
+    draft_vocab_ids_.clear();
+    draft_head_q4_ = false;
+
+    const char* env_vf = std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE");
+    draft_vocab_file_ = !opt_.draft_vocab_file.empty() ? opt_.draft_vocab_file : (env_vf && *env_vf ? env_vf : "");
+
+    bool env_q4_on = false;
+    if (const char* env_q4 = std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"); env_q4 && *env_q4) {
+        if (std::strcmp(env_q4, "1") == 0) env_q4_on = true;
+        else if (std::strcmp(env_q4, "0") == 0) env_q4_on = false;
+        else throw std::runtime_error(std::string("qwen4: STRATA_QWEN4_DRAFT_HEAD_Q4=") + env_q4 + " (expected 0 or 1)");
+    }
+    draft_head_q4_ = opt_.draft_head_q4 || env_q4_on;
+
+    bool h2_on = false;
+#if !defined(STRATA_GPU_METAL)
+    if (const char* env_h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2"); env_h2 && env_h2[0] == '1') h2_on = true;
+#endif
+    const char* env_dv = std::getenv("STRATA_POLY_DF2_VOCAB");
+    const bool df2_vocab_env_on = (env_dv && *env_dv);
+
+    if (!draft_vocab_file_.empty() && opt_.draft_vocab >= 0)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with --draft-vocab");
+    if (!draft_vocab_file_.empty() && df2_vocab_env_on)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_POLY_DF2_VOCAB");
+    if (draft_head_q4_ && h2_on)
+        throw std::runtime_error(
+            "qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 cannot be combined with STRATA_QWEN4_DRAFT_HEAD2=1");
+    if (!draft_vocab_file_.empty() && h2_on)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_QWEN4_DRAFT_HEAD2=1");
+    if ((!draft_vocab_file_.empty() || draft_head_q4_) && opt_.batch > 0 && opt_.batch_mtp)
+        throw std::runtime_error("qwen4: --draft-vocab-file and --draft-head-q4 cannot be combined with --batch-mtp");
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    if (draft_head_q4_)
+        throw std::runtime_error("qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 is supported on CUDA and HIP only");
+    if (!draft_vocab_file_.empty() && (opt_.draft_model.empty() || dg_ != nullptr))
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP is supported on CUDA and HIP only "
+            "(use --dflash2 on Metal)");
+#endif
+
+    if (!draft_vocab_file_.empty()) {
+        std::string err;
+        if (!load_draft_vocab_file(draft_vocab_file_, n_vocab_, draft_vocab_ids_, err))
+            throw std::runtime_error("qwen4: " + err);
+    }
+}
+
 void Qwen4::load_drafter() {
     check_draft_block();
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
@@ -469,7 +606,95 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Pass 1 only (output_.p is populated after dense_ allocation). Only build an MTP draft head when the embedded
+    // or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
+    const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    if (mtp_active && output_.p && (draft_head_q4_ || !draft_vocab_ids_.empty())) {
+        const int64_t n_rows = !draft_vocab_ids_.empty() ? (int64_t) draft_vocab_ids_.size()
+                                                         : (int64_t) Engine::draft_rows();
+        const size_t orig_row_bytes =
+            (output_.type == kTypeF32)                              ? ((size_t) n_embd_ * 4u)
+            : (output_.type == kTypeF16 || output_.type == kTypeBF16) ? ((size_t) n_embd_ * 2u)
+                                                                    : kernels::native_mmvq_weight_bytes((int) output_.type, n_embd_, 1);
+        if (!draft_vocab_ids_.empty()) {
+            const size_t dv_bytes = draft_vocab_ids_.size() * sizeof(int32_t);
+            mtp_dvocab_ = (int32_t*) dmalloc(dv_bytes, "MTP curated draft vocab");
+            h2d(mtp_dvocab_, draft_vocab_ids_.data(), dv_bytes);
+        }
+        if (draft_head_q4_) {
+            if (!q4_draft_head_type_supported(output_.type))
+                throw std::runtime_error("qwen4: --draft-head-q4 does not support output.weight GGUF type " +
+                                         std::to_string(output_.type));
+            const int align = q4_draft_head_type_align(output_.type);
+            if ((n_embd_ % align) != 0)
+                throw std::runtime_error("qwen4: --draft-head-q4 requires n_embd divisible by " +
+                                         std::to_string(align));
+            const size_t q4_bytes = q4_draft_head_bytes(n_embd_, n_rows);
+            mtp_head_q4_ = dmalloc(q4_bytes, "MTP Q4_0 draft head");
+            mtp_head_q4_act_ = dmalloc(q4_draft_head_act_bytes(n_embd_, 1), "MTP Q4_0 draft head scratch");
+            q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "MTP Q4_0 draft head pack");
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: MTP Q4_0 draft head (%d/%d rows%s, %.1f MiB vs %.1f MiB native; "
+                         "target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, mtp_dvocab_ ? ", curated vocab" : "",
+                         (double) q4_bytes / 1048576.0, (double) ((size_t) n_rows * orig_row_bytes) / 1048576.0);
+        } else {
+            if (output_.type != kTypeF32 && output_.type != kTypeBF16 &&
+                !kernels::native_mmvq_supported((int) output_.type))
+                throw std::runtime_error("qwen4: --draft-vocab-file unsupported output.weight GGUF type " +
+                                         std::to_string(output_.type));
+            const size_t sub_bytes = (size_t) n_rows * orig_row_bytes;
+            mtp_head_sub_ = dmalloc(sub_bytes, "MTP curated draft head");
+            q4_draft_head_gather_rows(output_.p, (int64_t) orig_row_bytes, mtp_dvocab_, n_rows, mtp_head_sub_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "MTP curated draft head gather");
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: MTP curated draft head (%d/%d rows, %.1f MiB; target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, (double) sub_bytes / 1048576.0);
+        }
+        return;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL)
+    // STRATA_QWEN4_DRAFT_HEAD2=1 (opt-in): the block's guesses from a 2-bit copy of the whole output matrix
+    // (pick_guess()), every token of the vocabulary where the head's own product takes the first 131,072
+    // (guess_vocab()), in less time: a guess outside them has no chance, and in French, Dutch or Russian prose 13 to 66%
+    // of the tokens are.  It costs 152 MiB of VRAM, which English text, nearly all below 131,072, gets nothing for.
+    const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
+    // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
+    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
+        output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
+        head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
+        head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
+        head2_scratch_ = dmalloc(q4_head2_scratch_bytes(head2_rows_), "scratch");
+        q4_head2_pack(output_.p, output_.n_in, head2_rows_, head2_, st_);
+        ck(cudaStreamSynchronize(cs(st_)), "the draft head's 2-bit copy");
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: the draft block's guesses from a 2-bit copy of the output matrix (%d rows, "
+                     "%.0f MiB)\n",
+                     head2_rows_, q4_head2_bytes(head2_rows_) / 1048576.0);
+    }
+#endif
 }
+
+#if !defined(STRATA_GPU_METAL)
+bool Qwen4::pick_guess(Likeliest* out) {
+    if (head2_) {
+        q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
+        return true;
+    }
+#if !defined(STRATA_GPU_SYCL)
+    if (mtp_dvocab_) {
+        q4_likeliest_remap(logits_, mtp_head_rows_, mtp_dvocab_, out, st_);
+        return true;
+    }
+#endif
+    return false;
+}
+#endif
 
 void Qwen4::load_block_drafter() {
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
@@ -485,6 +710,7 @@ void Qwen4::load_block_drafter() {
     opts.target_n_embd = n_embd_;
     opts.target_n_vocab = n_vocab_;
     opts.quant = DFlash2Drafter::WeightQuant::kAuto;
+    opts.head_q4 = draft_head_q4_;
     if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') opts.codebook_q4 = true;
 
     auto d = std::make_unique<DFlash2Drafter>();
@@ -510,17 +736,23 @@ void Qwen4::load_block_drafter() {
             err))
         throw std::runtime_error("failed to bind DFlash2 embeddings: " + err);
 
-    int64_t head_rows = n_vocab_;
-    if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
+    int64_t bind_rows = n_vocab_;
+    int64_t active_rows = n_vocab_;
+    if (!draft_vocab_ids_.empty()) {
+        bind_rows = n_vocab_;
+        active_rows = (int64_t) draft_vocab_ids_.size();
+    } else if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
         const int v = std::atoi(dv);
-        if (v > 0 && v < n_vocab_) head_rows = v;
+        if (v > 0 && v < n_vocab_) bind_rows = active_rows = v;
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
-        head_rows = opt_.draft_vocab;
+        bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-        head_rows = Engine::draft_rows();
+        bind_rows = active_rows = Engine::draft_rows();
     }
-    // Slice output_.p in-place to the first head_rows tokens (zero extra head VRAM).
-    if (!d->bind_head(output_.p, output_.type, head_rows, {}, err, output_.scale))
+    // Without draft_vocab_ids_ or draft_head_q4_, slices output_.p in-place (zero extra head VRAM).
+    // With draft_vocab_ids_ and/or draft_head_q4_, gathers/packs selected rows into a separate draft head while
+    // leaving target output_.p 100% untouched.
+    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
     opt_.window = std::min(opt_.window, d->block_size());
@@ -551,10 +783,11 @@ void Qwen4::load_block_drafter() {
     df2_ring_dirty_ = false;
 
     std::fprintf(stderr,
-                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head_vocab=%lld/%d, "
-                 "causal=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
+                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head=%s, "
+                 "head_vocab=%lld/%d%s, causal=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
-                 (long long) head_rows, n_vocab_, d->is_causal() ? 1 : 0,
+                 draft_head_q4_ ? "q4_0" : "native", (long long) active_rows, n_vocab_,
+                 !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
 #if !defined(STRATA_GPU_METAL)
@@ -640,6 +873,10 @@ void Qwen4::alloc_caches() {
         std::fprintf(stderr, "strata-poly: Qwen4 q4_0 KV cache: %zu bytes a row (%zu K + %zu V)\n", 2 * q4_row_bytes,
                      q4_row_bytes, q4_row_bytes);
     }
+    if (nvfp4_kv() && !axes_) {
+        const size_t r = nvfp4_row_bytes();
+        std::fprintf(stderr, "strata-poly: Qwen4 nvfp4 KV cache: %zu bytes a row (%zu K + %zu V)\n", 2 * r, r, r);
+    }
 
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
     const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;
@@ -648,6 +885,7 @@ void Qwen4::alloc_caches() {
     const size_t codes_row = width;
     const size_t scales_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
     const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+    const size_t nvfp4_row = nvfp4_kv() ? nvfp4_row_bytes() : 0;
 
     int8_t* codes = nullptr;
     uint16_t* scales = nullptr;
@@ -688,6 +926,14 @@ void Qwen4::alloc_caches() {
                 S.v_scales = scales + width / 32;
                 codes += 2 * width;
                 scales += 2 * width / 32;
+            } else if (nvfp4_kv()) {
+                S.k_nvfp4 = (uint8_t*) kv_alloc(nvfp4_row, 1);
+                S.v_nvfp4 = (uint8_t*) kv_alloc(nvfp4_row, 1);
+                if (ring > 0 && !axes_) {
+                    const size_t full = (size_t) opt_.max_context;
+                    S.h_k_nvfp4 = (uint8_t*) hmalloc(full * nvfp4_row, "pinned RAM attention k_nvfp4");
+                    S.h_v_nvfp4 = (uint8_t*) hmalloc(full * nvfp4_row, "pinned RAM attention v_nvfp4");
+                }
             } else if (opt_.kv_format == KvFmt::kQ4_0) {
                 if (ring == 0) {
                     S.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
@@ -793,6 +1039,9 @@ void Qwen4::alloc_caches() {
         for (auto& rg : ple_ring_) rg.fill(ple_eos_);
         ple_idx_.resize((size_t) rows_ * (size_t) ple_n_heads_);
         h_ple_emb_ = (float*) hmalloc((size_t) rows_ * (size_t) ple_dim_ * sizeof(float), "pinned PLE embeddings");
+        if (ple_direct_)
+            h_ple_raw_ = (uint8_t*) hmalloc((size_t) rows_ * (size_t) ple_n_heads_ * ple_row_bytes_,
+                                            "pinned PLE table rows");
         cudaStream_t pst = nullptr;
         ck(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking), "ple_stream");
         ple_stream_ = pst;
@@ -810,7 +1059,10 @@ void Qwen4::alloc_caches() {
         }
         for (int b = 0; b < 2; ++b) {
             KvStage& S = kv_stage_[b];
-            if (opt_.kv_format == KvFmt::kQ4_0) {
+            if (nvfp4_kv()) {
+                S.k_nvfp4 = (uint8_t*) dmalloc(srows * nvfp4_row, "KV ping-pong k_nvfp4");
+                S.v_nvfp4 = (uint8_t*) dmalloc(srows * nvfp4_row, "KV ping-pong v_nvfp4");
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
                 S.k_q4 = (block_q4_0*) dmalloc(srows * q4_row, "KV ping-pong k_q4");
                 S.v_q4 = (block_q4_0*) dmalloc(srows * q4_row, "KV ping-pong v_q4");
                 S.k_codes = (int8_t*) dmalloc(srows * codes_row, "KV ping-pong k_codes");
@@ -862,7 +1114,10 @@ void Qwen4::alloc_caches() {
         if (qsa_sel_cap_ > 0) {
             h_sel_ids_ = (int32_t*) hmalloc((size_t) rows_ * (size_t) qsa_sel_cap_ * sizeof(int32_t), "QSA host sel_ids");
             h_sel_count_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "QSA host sel_count");
-            if (opt_.kv_format == KvFmt::kQ4_0) {
+            if (nvfp4_kv()) {
+                h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * nvfp4_row, "QSA gather k_nvfp4");
+                h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * nvfp4_row, "QSA gather v_nvfp4");
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
                 h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * q4_row, "QSA gather k_q4");
                 h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * q4_row, "QSA gather v_q4");
             } else if (opt_.kv_format == KvFmt::kQ8_0) {
@@ -1284,11 +1539,26 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+#if !defined(STRATA_GPU_METAL)
+    if (ple_direct_) {
+        // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
+        // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
+        // Flash Next engine runs for its own n-gram PLE, over the same table layout
+        std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+        for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+        const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
+        std::string err;
+        if (!ple_reader_->collect(tk, err))
+            throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+    }
+#endif
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
         for (int h = 0; h < ple_n_heads_; ++h) {
-            const uint8_t* src = ple_table_ + (size_t) idx[h] * ple_row_bytes_;
+            const uint8_t* src = ple_direct_
+                                     ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
+                                     : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
         }
     };
@@ -1660,7 +1930,14 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         return;
     }
     const int kv_stride = n_kv_ * head_dim_;
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+#if !defined(STRATA_GPU_METAL)
+        if (at)
+            q4_kv_store_nvfp4_at(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, at, n, 0, st_);
+        else
+            q4_kv_store_nvfp4(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, pos, n, st_);
+#endif
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const int nb = kv_stride / 32;
         if (at) {
             store_q4_at(k_, S.k_q4, kv_stride, at, n, 0, st_);
@@ -1696,7 +1973,42 @@ void Qwen4::store_ring(CacheSlot& B, int64_t pos, int n, const float* ks, const 
     const int ring = kv_ring();
     const int kv_stride = n_kv_ * head_dim_;
     if (pos < prefetched_m_) prefetched_il_ = -1;
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+#if !defined(STRATA_GPU_METAL)
+        const size_t row = nvfp4_row_bytes();
+        for (int s0 = 0, step = 0; s0 < n; s0 += step) {
+            step = std::min(ring, n - s0);
+            const int64_t r0 = pos + s0;
+            const int p0 = (int) (r0 % ring);
+            const float* kf = ks + (size_t) s0 * kv_stride;
+            const float* vf = vs + (size_t) s0 * kv_stride;
+            if (p0 + step <= ring) {
+                q4_kv_store_nvfp4(kf, vf, B.k_nvfp4, B.v_nvfp4, n_kv_, head_dim_, p0, step, st_);
+                if (B.h_k_nvfp4) {
+                    ck(cudaMemcpyAsync(B.h_k_nvfp4 + (size_t) r0 * row, B.k_nvfp4 + (size_t) p0 * row,
+                                       (size_t) step * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h k_nvfp4");
+                    ck(cudaMemcpyAsync(B.h_v_nvfp4 + (size_t) r0 * row, B.v_nvfp4 + (size_t) p0 * row,
+                                       (size_t) step * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h v_nvfp4");
+                }
+            } else {
+                const int n1 = ring - p0, n2 = step - n1;
+                q4_kv_store_nvfp4(kf, vf, B.k_nvfp4, B.v_nvfp4, n_kv_, head_dim_, p0, n1, st_);
+                q4_kv_store_nvfp4(kf + (size_t) n1 * kv_stride, vf + (size_t) n1 * kv_stride,
+                                  B.k_nvfp4, B.v_nvfp4, n_kv_, head_dim_, 0, n2, st_);
+                if (B.h_k_nvfp4) {
+                    ck(cudaMemcpyAsync(B.h_k_nvfp4 + (size_t) r0 * row, B.k_nvfp4 + (size_t) p0 * row,
+                                       (size_t) n1 * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h k_nvfp4 1");
+                    ck(cudaMemcpyAsync(B.h_k_nvfp4 + (size_t) (r0 + n1) * row, B.k_nvfp4,
+                                       (size_t) n2 * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h k_nvfp4 2");
+                    ck(cudaMemcpyAsync(B.h_v_nvfp4 + (size_t) r0 * row, B.v_nvfp4 + (size_t) p0 * row,
+                                       (size_t) n1 * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h v_nvfp4 1");
+                    ck(cudaMemcpyAsync(B.h_v_nvfp4 + (size_t) (r0 + n1) * row, B.v_nvfp4,
+                                       (size_t) n2 * row, cudaMemcpyDeviceToHost, cs(st_)), "kv d2h v_nvfp4 2");
+                }
+            }
+        }
+#endif
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const int nb = kv_stride / 32;
         const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
         for (int s0 = 0, step = 0; s0 < n; s0 += step) {
@@ -1838,7 +2150,13 @@ void Qwen4::start_kv_stage_dma(const CacheSlot& B, int buf, int64_t row0, int m,
     if (wait_store && kv_store_ev_) ck(cudaStreamWaitEvent(cs(kv_stream_), (cudaEvent_t) kv_store_ev_, 0), "wait kv store");
     ck(cudaStreamWaitEvent(cs(kv_stream_), (cudaEvent_t) kv_use_ev_[buf], 0), "wait kv stage free");
     KvStage& S = kv_stage_[buf];
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+        const size_t row = nvfp4_row_bytes();
+        ck(cudaMemcpyAsync(S.k_nvfp4, B.h_k_nvfp4 + (size_t) row0 * row, (size_t) m * row,
+                           cudaMemcpyHostToDevice, cs(kv_stream_)), "kv stage k_nvfp4");
+        ck(cudaMemcpyAsync(S.v_nvfp4, B.h_v_nvfp4 + (size_t) row0 * row, (size_t) m * row,
+                           cudaMemcpyHostToDevice, cs(kv_stream_)), "kv stage v_nvfp4");
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         ck(cudaMemcpyAsync(S.k_q4, (const uint8_t*) B.h_k_q4 + (size_t) row0 * q4_row, (size_t) m * q4_row,
                            cudaMemcpyHostToDevice, cs(kv_stream_)), "kv stage k_q4");
@@ -1905,6 +2223,78 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
 
 void Qwen4::attn_stream_dense(CacheSlot& B, int slot_idx, int64_t pos, int n, const float* q, float* out) {
     const int ring = kv_ring();
+#if !defined(STRATA_GPU_METAL)
+    if (nvfp4_kv()) {
+        if (pos + n <= ring) {
+            if (n >= kStageRows && fattn_ &&
+                fattn_nvfp4(q, B.k_nvfp4, B.v_nvfp4, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+                            score_floats_, st_))
+                return;
+            q4_attend_nvfp4(q, B.k_nvfp4, B.v_nvfp4, pos, n, out, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                            attn_scale_, st_);
+            return;
+        }
+        const int64_t total = pos + n;
+        const int64_t cold = total - ring;
+        const int stage_rows = kv_stage_rows();
+        const size_t nvfp4_row = nvfp4_row_bytes();
+        const size_t hq = (size_t) n_head_ * head_dim_;
+        float* acc_ml = part_ml_;
+        float* piece_ml = part_ml_ + 2 * (size_t) n * n_head_;
+
+        const auto eval_piece = [&](const uint8_t* kp, const uint8_t* vp, int64_t r0, int m, bool first_piece) {
+            const int t0 = (int) std::clamp<int64_t>(r0 - pos, 0, n);
+            const int t1 = (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
+            const int n_causal = t1 - t0;
+            const int n_full = n - t1;
+            if (n_causal > 0) {
+                const float* q_sub = q + (size_t) t0 * hq;
+                float* dst_out = first_piece ? (out + (size_t) t0 * hq) : part_out_;
+                float* dst_ml = first_piece ? (acc_ml + 2 * (size_t) t0 * n_head_) : piece_ml;
+                q4_attend_nvfp4(q_sub, kp, vp, (pos + t0) - r0, n_causal, dst_out, score_, score_floats_,
+                                head_dim_, n_head_, n_kv_, attn_scale_, st_, false, nullptr, 0, 0, dst_ml);
+                if (!first_piece)
+                    merge_attn_piece(out + (size_t) t0 * hq, acc_ml + 2 * (size_t) t0 * n_head_, part_out_, piece_ml,
+                                     n_causal, n_head_, head_dim_, st_);
+            }
+            if (n_full > 0) {
+                const float* q_sub = q + (size_t) t1 * hq;
+                float* dst_out = first_piece ? (out + (size_t) t1 * hq) : part_out_;
+                float* dst_ml = first_piece ? (acc_ml + 2 * (size_t) t1 * n_head_) : piece_ml;
+                q4_attend_nvfp4(q_sub, kp, vp, (int64_t) m - n_full, n_full, dst_out, score_, score_floats_,
+                                head_dim_, n_head_, n_kv_, attn_scale_, st_, true, nullptr, 0, 0, dst_ml);
+                if (!first_piece)
+                    merge_attn_piece(out + (size_t) t1 * hq, acc_ml + 2 * (size_t) t1 * n_head_, part_out_, piece_ml,
+                                     n_full, n_head_, head_dim_, st_);
+            }
+        };
+
+        const int m0 = (int) std::min<int64_t>(cold, stage_rows);
+        const bool have_prefetch = prefetched_il_ == slot_idx && prefetched_m_ == m0 && m0 <= pos && !shared_ahead_;
+        prefetched_il_ = -1;
+        if (!have_prefetch) start_kv_stage_dma(B, 0, 0, m0, m0 > pos || shared_ahead_);
+        for (int64_t c0 = 0, step = 0, step_idx = 0; c0 < cold; c0 += step, ++step_idx) {
+            const int buf = (int) (step_idx & 1);
+            step = std::min<int64_t>(cold - c0, stage_rows);
+            if (c0 + step < cold) {
+                const int64_t next_c0 = c0 + step;
+                const int next_m = (int) std::min<int64_t>(cold - next_c0, stage_rows);
+                start_kv_stage_dma(B, buf ^ 1, next_c0, next_m, next_c0 + next_m > pos || shared_ahead_);
+            }
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) kv_ev_[buf], 0), "wait kv stage");
+            const KvStage& S = kv_stage_[buf];
+            eval_piece(S.k_nvfp4, S.v_nvfp4, c0, (int) step, c0 == 0);
+            ck(cudaEventRecord((cudaEvent_t) kv_use_ev_[buf], cs(st_)), "kv stage used");
+        }
+
+        const int p0 = (int) (cold % ring);
+        const int m1 = ring - p0;
+        const int m2 = p0;
+        eval_piece(B.k_nvfp4 + (size_t) p0 * nvfp4_row, B.v_nvfp4 + (size_t) p0 * nvfp4_row, cold, m1, false);
+        if (m2 > 0) eval_piece(B.k_nvfp4, B.v_nvfp4, cold + m1, m2, false);
+        return;
+    }
+#endif
     const bool q8 = codes_read();
     const bool fd = fdec_ && pos >= fdec_from_;
     if (pos + n <= ring) {
@@ -2026,6 +2416,14 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                     top_blocks, B.idx_block, pos + off, m, st_, nullptr);
         // If all rows of this sub-batch still fit in VRAM ring without wrapping, attend directly from VRAM.
         if (pos + off + m <= ring) {
+#if !defined(STRATA_GPU_METAL)
+            if (nvfp4_kv()) {
+                q4_qsa_attend_nvfp4(q + (size_t) off * hq, CS.k_nvfp4, CS.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_,
+                                    qsa_sel_count_, out + (size_t) off * hq, score_, score_floats_, head_dim_,
+                                    n_head_, n_kv_, m, attn_scale_, 0, st_);
+                continue;
+            }
+#endif
             q4_qsa_attend(q + (size_t) off * hq, q8 ? nullptr : CS.keys, q8 ? nullptr : CS.vals,
                           q8 ? Kvq8{CS.k_codes, CS.k_scales} : Kvq8{}, q8 ? Kvq8{CS.v_codes, CS.v_scales} : Kvq8{},
                           qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, out + (size_t) off * hq,
@@ -2041,6 +2439,25 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
         for (int t = 0; t < m; ++t) {
             const int cnt = h_sel_count_[t];
             const int32_t* ids = h_sel_ids_ + (size_t) t * (size_t) qsa_sel_cap_;
+#if !defined(STRATA_GPU_METAL)
+            if (nvfp4_kv()) {
+                const size_t nvfp4_row = nvfp4_row_bytes();
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t c = (size_t) ids[j];
+                    std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * nvfp4_row, CS.h_k_nvfp4 + c * nvfp4_row, nvfp4_row);
+                    std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * nvfp4_row, CS.h_v_nvfp4 + c * nvfp4_row, nvfp4_row);
+                }
+                ck(cudaMemcpyAsync(S.k_nvfp4, h_qsa_k_, (size_t) cnt * nvfp4_row, cudaMemcpyHostToDevice, cs(st_)),
+                   "qsa k_nvfp4");
+                ck(cudaMemcpyAsync(S.v_nvfp4, h_qsa_v_, (size_t) cnt * nvfp4_row, cudaMemcpyHostToDevice, cs(st_)),
+                   "qsa v_nvfp4");
+                q4_attend_nvfp4(q + (size_t) (off + t) * hq, S.k_nvfp4, S.v_nvfp4, cnt - 1, 1,
+                                out + (size_t) (off + t) * hq, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                                attn_scale_, st_);
+                ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
+                continue;
+            }
+#endif
             if (opt_.kv_format == KvFmt::kQ4_0) {
                 for (int j = 0; j < cnt; ++j) {
                     const size_t c = (size_t) ids[j];
@@ -2370,10 +2787,31 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                          idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                         top_blocks, B.idx_block, pos + off, m, st_, at);
-            q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                          att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                          attn_scale_, 0, st_);
+#if !defined(STRATA_GPU_METAL)
+            if (nvfp4_kv()) {
+                q4_qsa_attend_nvfp4(q_ + (size_t) off * hq, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_,
+                                    qsa_sel_count_, att_ + (size_t) off * hq, score_, score_floats_, head_dim_,
+                                    n_head_, n_kv_, m, attn_scale_, 0, st_);
+            } else
+#endif
+            {
+                q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                              att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+                              attn_scale_, 0, st_);
+            }
         }
+#if !defined(STRATA_GPU_METAL)
+    } else if (nvfp4_kv()) {
+        if (n >= kStageRows) {
+            if (!(fattn_ && fattn_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                        score_, score_floats_, st_)))
+                q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_,
+                                n_kv_, attn_scale_, st_);
+        } else {
+            q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                            attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr);
+        }
+#endif
     } else if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
@@ -2412,6 +2850,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
     const long long* at = at_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
+    const bool nv4 = nvfp4_kv();
     const bool codes = q8 || q4;
     const int ring = kv_ring();
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
@@ -2491,7 +2930,15 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
         }
         Kvq8 kq{}, vq{};
         uint16_t *kc = nullptr, *vc = nullptr;
-        if (q4) {
+        uint8_t *knv4 = nullptr, *vnv4 = nullptr;
+        if (nv4) {
+#if !defined(STRATA_GPU_METAL)
+            knv4 = (uint8_t*) seq_buf(r.seq, S.k_nvfp4);
+            vnv4 = (uint8_t*) seq_buf(r.seq, S.v_nvfp4);
+            q4_kv_store_nvfp4_at(k_ + (size_t) i * kv, v_ + (size_t) i * kv, knv4, vnv4, n_kv_, head_dim_, ai, m, 0,
+                                 st_);
+#endif
+        } else if (q4) {
             kq = {(int8_t*) seq_buf(r.seq, S.k_codes), (uint16_t*) seq_buf(r.seq, S.k_scales), 0};
             vq = {(int8_t*) seq_buf(r.seq, S.v_codes), (uint16_t*) seq_buf(r.seq, S.v_scales), 0};
             block_q4_0* kb = (block_q4_0*) seq_buf(r.seq, S.k_q4);
@@ -2522,9 +2969,21 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n) {
                          idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                         qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai);
-            q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                          att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                          attn_scale_, 0, st_);
+#if !defined(STRATA_GPU_METAL)
+            if (nv4)
+                q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                    att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+                                    attn_scale_, 0, st_);
+            else
+#endif
+                q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                              att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
+                              attn_scale_, 0, st_);
+#if !defined(STRATA_GPU_METAL)
+        } else if (nv4) {
+            q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, r.pos, m, att_ + (size_t) i * hq, score_, score_floats_,
+                            head_dim_, n_head_, n_kv_, attn_scale_, st_, false, ai, sized, 0, nullptr);
+#endif
         } else if (!(fdec_ && r.pos >= fdec_from_ &&
                      (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
@@ -2868,7 +3327,29 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
 }
 
-bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
+void Qwen4::slots_moved() {
+    if (!(opt_.cache_bias > 0.f)) return;
+    const size_t ne = (size_t) n_expert_;
+    std::vector<float> b(layers_.size() * ne, 0.f);
+    if (b.empty()) return;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e)
+            if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+    }
+    if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
+    h2d(cache_b_, b.data(), b.size() * sizeof(float));
+    sync_st("cache bias");
+}
+
+bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
+                   true, 0.f, ids, w, st_);
+        return true;
+    }
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
     return true;
 }
@@ -3038,6 +3519,22 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+    if (head2_) return;   // pick_guess() scores the rows from xn_
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (mtp_head_q4_) {
+        q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
+        finish_logits(logits_, 1);
+        return;
+    }
+    if (mtp_head_sub_) {
+        Dev head = output_;
+        head.p = mtp_head_sub_;
+        head.n_out = mtp_head_rows_;
+        lin(head, xn_, logits_, 1, xq_);
+        finish_logits(logits_, 1);
+        return;
+    }
+#endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);
@@ -3134,7 +3631,21 @@ void Qwen4::sync_hot_ring(int64_t pos) {
     cover(pos);
     const int64_t hot_lo = std::max<int64_t>(0, pos - ring);
     const int kv_stride = n_kv_ * head_dim_;
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+        const size_t row = nvfp4_row_bytes();
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_nvfp4 || !B.h_k_nvfp4) continue;
+            for (int64_t r = hot_lo; r < pos; ) {
+                const int p0 = (int) (r % ring);
+                const int m = (int) std::min<int64_t>(pos - r, ring - p0);
+                ck(cudaMemcpy(B.k_nvfp4 + (size_t) p0 * row, B.h_k_nvfp4 + (size_t) r * row,
+                              (size_t) m * row, cudaMemcpyHostToDevice), "sync_hot_ring k_nvfp4");
+                ck(cudaMemcpy(B.v_nvfp4 + (size_t) p0 * row, B.h_v_nvfp4 + (size_t) r * row,
+                              (size_t) m * row, cudaMemcpyHostToDevice), "sync_hot_ring v_nvfp4");
+                r += m;
+            }
+        }
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const int nb = kv_stride / 32;
         for (const CacheSlot& B : slots_) {
@@ -3194,7 +3705,9 @@ void Qwen4::sync_hot_ring(int64_t pos) {
 size_t Qwen4::card_row_bytes() const {
     if (basinkv_on()) return (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     size_t kv_b = 0;
-    if (opt_.kv_format == KvFmt::kQ4_0)
+    if (nvfp4_kv())
+        kv_b = (size_t) n_attn_slots_ * 2 * nvfp4_row_bytes();
+    else if (opt_.kv_format == KvFmt::kQ4_0)
         kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
     else if (opt_.kv_format == KvFmt::kQ8_0)
         kv_b = (size_t) n_attn_slots_ * 2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
@@ -3224,7 +3737,20 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 
     const int ring = kv_ring();
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+        const size_t row = nvfp4_row_bytes();
+        const size_t at = (size_t) first * row, bytes = (size_t) n * row;
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_nvfp4 && !B.h_k_nvfp4) continue;
+            if (ring > 0) {
+                std::memcpy(dst, B.h_k_nvfp4 + at, bytes); dst += bytes;
+                std::memcpy(dst, B.h_v_nvfp4 + at, bytes); dst += bytes;
+            } else {
+                ck(cudaMemcpy(dst, B.k_nvfp4 + at, bytes, cudaMemcpyDeviceToHost), "save rows k_nvfp4"); dst += bytes;
+                ck(cudaMemcpy(dst, B.v_nvfp4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_nvfp4"); dst += bytes;
+            }
+        }
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
         for (const CacheSlot& B : slots_) {
@@ -3311,7 +3837,21 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     }
 
     const int ring = kv_ring();
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (nvfp4_kv()) {
+        const size_t row = nvfp4_row_bytes();
+        const size_t at = (size_t) first * row, bytes = (size_t) n * row;
+        const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_nvfp4 && !B.h_k_nvfp4) continue;
+            if (ring > 0) {
+                std::memcpy(B.h_k_nvfp4 + at, src + sk, bytes); src += all;
+                std::memcpy(B.h_v_nvfp4 + at, src + sk, bytes); src += all;
+            } else {
+                ck(cudaMemcpy(B.k_nvfp4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_nvfp4"); src += all;
+                ck(cudaMemcpy(B.v_nvfp4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_nvfp4"); src += all;
+            }
+        }
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
         const int kv_stride = n_kv_ * head_dim_;
         const int nb = kv_stride / 32;
         const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
