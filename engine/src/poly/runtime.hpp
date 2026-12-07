@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -129,6 +130,8 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 class Shards {
 public:
     explicit Shards(const std::string& path) {
+        const char* env_ple = std::getenv("STRATA_POLY_PLE");
+        const std::string ple = env_ple ? env_ple : "";
         files_.push_back(std::make_unique<GgufFile>(path, false));
         paths_.push_back(path);
         const MetaValue* no = files_[0]->get("split.no");
@@ -148,10 +151,9 @@ public:
             for (int i = 2; i <= n; ++i) {
                 std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
                 std::string shard = base + tail;
-                // Qwen4's last shard is the n-gram table alone, the same file for every quant: one kept
-                // elsewhere is named by STRATA_POLY_PLE.
-                const char* ple = std::getenv("STRATA_POLY_PLE");
-                if (i == n && ple && *ple && !std::filesystem::exists(shard)) shard = ple;
+                // Qwen4's last shard is the n-gram table alone, the same table for every quant: STRATA_POLY_PLE
+                // names one kept elsewhere or in another format (a BF16 one), used in its place.
+                if (i == n && !ple.empty() && is_table_only(shard)) shard = ple;
                 files_.push_back(std::make_unique<GgufFile>(shard, false));
                 paths_.push_back(shard);
             }
@@ -160,6 +162,23 @@ public:
             for (const TensorInfo& t : f->tensors())
                 if (!where_.emplace(t.name, Where{&t, f.get()}).second)
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
+        // A model that keeps the table among its own tensors (one file): the named one is read instead, and the
+        // one in the model's file is never touched.
+        if (!ple.empty() && std::find(paths_.begin(), paths_.end(), ple) == paths_.end()) {
+            auto f = std::make_unique<GgufFile>(ple, false);
+            const TensorInfo* t = nullptr;
+            for (const TensorInfo& x : f->tensors())
+                if (x.name == kTable) t = &x;
+            if (!t || f->tensors().size() != 1)
+                throw std::runtime_error("STRATA_POLY_PLE: " + ple + " does not hold " + kTable + " alone");
+            const auto it = where_.find(kTable);
+            if (it == where_.end())
+                throw std::runtime_error("STRATA_POLY_PLE: the model has no " + std::string(kTable) + " to replace");
+            shadowed_ += tensor_payload_bytes(*it->second.t);
+            it->second = Where{t, f.get()};
+            files_.push_back(std::move(f));
+            paths_.push_back(ple);
+        }
     }
 
     const MetaValue* get(const std::string& key) const { return files_[0]->get(key); }
@@ -192,11 +211,11 @@ public:
         }
         return {-1, 0};
     }
-    /// The files' bytes together.
+    /// The files' bytes together, less a table STRATA_POLY_PLE stands in for.
     uint64_t bytes() const {
         uint64_t n = 0;
         for (const auto& f : files_) n += f->file_size();
-        return n;
+        return n - shadowed_;
     }
     /// f(tensor) for every tensor of the model, in no order.
     template <class F>
@@ -213,6 +232,13 @@ public:
     }
 
 private:
+    static constexpr const char* kTable = "per_layer_token_embd.weight";
+    /// A last shard that is missing, or holds the n-gram table and nothing else.
+    static bool is_table_only(const std::string& path) {
+        if (!std::filesystem::exists(path)) return true;
+        const GgufFile f(path, false);
+        return f.tensors().size() == 1 && f.tensors()[0].name == kTable;
+    }
     struct Where {
         const TensorInfo* t;
         const GgufFile* file;
@@ -220,6 +246,7 @@ private:
     std::vector<std::unique_ptr<GgufFile>> files_;
     std::vector<std::string> paths_;
     std::unordered_map<std::string, Where> where_;
+    uint64_t shadowed_ = 0;   // the model file's own table, when STRATA_POLY_PLE names another
 };
 
 }  // namespace strata::poly
