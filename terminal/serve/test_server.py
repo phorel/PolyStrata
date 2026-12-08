@@ -3373,6 +3373,25 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
 
+    def test_unknown_cli_option_is_surfaced_even_above_long_usage_wall(self):
+        """#560: an invalid CLI flag printed above a long --help wall still appears in start_failure_hint()."""
+        usage_wall = "\n".join(f"  --flag-{i}  description {i}" for i in range(120))
+        p, off = self.log("strata-poly: unknown option --spec\nusage: strata-poly ...\n" + usage_wall + "\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("strata-poly: unknown option --spec", h)
+        self.assertIn("--help", h)
+
+        p2, off2 = self.log("strata-poly: --kv badfmt: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n")
+        self.assertIn("--kv badfmt: unknown format", start_failure_hint(p2, off2))
+
+        p3, off3 = self.log("strata-poly: --draft-model needs a value\n")
+        self.assertIn("--draft-model needs a value", start_failure_hint(p3, off3))
+
+        # Earlier start's bad flag before offset must not leak into this start
+        p4, off4 = self.log("strata serve: cannot open the pack\n",
+                            before="strata-poly: unknown option --spec\n")
+        self.assertEqual(start_failure_hint(p4, off4), "")
+
 
 class DesktopVramNote(unittest.TestCase):
     """#560 #516: an AMD card on a Linux desktop with little VRAM left after the start gets a recommended reserve."""

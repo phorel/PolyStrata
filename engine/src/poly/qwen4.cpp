@@ -41,12 +41,6 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr size_t kScoreFloats = size_t(16) << 20;
 constexpr size_t kQ8WorkRows = 2048;
 
-void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n, cudaMemcpyKind kind,
-               const char* what) {
-    if (dpitch != width || spitch != width) return ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
-    ck(cudaMemcpy(dst, src, n * width, kind), what);
-}
-
 }  // namespace
 
 void Qwen4::begin_pass() {
@@ -89,6 +83,15 @@ Qwen4::~Qwen4() {
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
 #if !defined(STRATA_GPU_METAL)
+    // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
+    try {
+        ple_drain_ahead();
+    } catch (...) {
+    }
+    try {
+        if (ple_reader_) ple_prompt_drain(INT64_MAX);
+    } catch (...) {
+    }
     if (ple_reader_ && ple_reader_->is_open()) {   // the n-gram reads, reported the way Flash Next reports its own
         const auto s = ple_reader_->snapshot();
         std::fprintf(stderr,
@@ -255,6 +258,11 @@ void Qwen4::load_geometry() {
     // Optional PLE (Per-Layer Embedding) n-gram engram
     has_ple_ = false;
     ple_layer_ = -1;
+    ple_direct_ = false;
+    ple_table_ = nullptr;
+    ple_gg_.reset();
+    ple_gg_bytes_ = 0;
+    gg_shadowed_ple_bytes_ = 0;
     if (const MetaValue* pl = find("ple.layers"); pl && pl->type == MetaType::ARRAY && !pl->items.empty()) {
         need(pl->items.size() == 1, "only single-layer PLE is supported");
         ple_layer_ = (int) pl->items[0].u;
@@ -297,13 +305,29 @@ void Qwen4::load_geometry() {
         // straight off the disk through the same Direct n-gram row reader the Flash Next engine uses for its own
         // PLE: unbuffered reads, a ~100 MB row cache, a keep-alive for the SSD - a few tens of MB of host RAM for a
         // 150M-row table instead of paging a full map.  A reader that cannot open the file falls back to the map.
-        const TensorInfo* pt = gg_->find("per_layer_token_embd.weight");
-        need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
-             "missing or bad per_layer_token_embd.weight");
+        // With --ple-gguf PATH (opt-in), per_layer_token_embd.weight is taken from that GGUF instead of gg_.
+        const TensorInfo* pt = nullptr;
+        const uint8_t* table_bytes = nullptr;
+        size_t payload = 0;
+        if (!opt_.ple_gguf.empty()) {
+            ple_gg_ = std::make_unique<strata::GgufFile>(opt_.ple_gguf);
+            ple_gg_bytes_ = (size_t) ple_gg_->file_size();
+            pt = ple_gg_->find("per_layer_token_embd.weight");
+            need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
+                 "missing or bad per_layer_token_embd.weight in --ple-gguf");
+            table_bytes = ple_gg_->tensor_data(*pt);
+            payload = Shards::tensor_payload(*ple_gg_, *pt);
+            if (const TensorInfo* shadowed = gg_->find("per_layer_token_embd.weight"))
+                gg_shadowed_ple_bytes_ = gg_->payload(*shadowed);
+        } else {
+            pt = gg_->find("per_layer_token_embd.weight");
+            need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
+                 "missing or bad per_layer_token_embd.weight");
+            table_bytes = gg_->data(*pt);
+            payload = gg_->payload(*pt);
+        }
         ple_type_ = pt->type;
         ple_table_rows_ = pt->shape[1];
-        const uint8_t* table_bytes = gg_->data(*pt);
-        const size_t payload = gg_->payload(*pt);
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
         ple_table_bytes_ = payload;
@@ -319,14 +343,38 @@ void Qwen4::load_geometry() {
         // Metal keeps the map: its unified-memory path writes small gathers into ple_emb_'s host view with no
         // copy at all, and there the map costs nothing extra.  Everywhere else the reader's own reads replace it.
         if (opt_.ple_direct) {
-            const auto [file, off] = gg_->place(table_bytes);
-            if (file >= 0) {
+            std::string ple_path;
+            uint64_t ple_off = 0;
+            bool have_loc = false;
+            if (ple_gg_) {
+                ple_path = ple_gg_->path();
+                ple_off = ple_gg_->data_start() + pt->offset;
+                have_loc = true;
+            } else {
+                const auto [file, off] = gg_->place(table_bytes);
+                if (file >= 0) {
+                    ple_path = gg_->paths()[(size_t) file];
+                    ple_off = off;
+                    have_loc = true;
+                }
+            }
+            if (have_loc) {
                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
                 std::string err;
-                if (ple_reader_->open(gg_->paths()[(size_t) file], (uint64_t) off, ple_table_rows_, 256, 1u << 20,
-                                      err, true, (uint32_t) ple_row_bytes_)) {
+                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, 1u << 20, err, true,
+                                      (uint32_t) ple_row_bytes_)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
+                    const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+#ifdef _WIN32
+                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
+                    // with it, and its chunks made 15% more SSD reads)
+                    ple_ahead_ = ahead && ahead[0] == '1';
+#else
+                    ple_ahead_ = !(ahead && ahead[0] == '0');
+#endif
+                    if (ple_ahead_)
+                        ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
                 } else {
                     std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
                                          "mapping the table instead\n",
@@ -337,7 +385,14 @@ void Qwen4::load_geometry() {
         }
 #endif
         if (!ple_direct_) ple_table_ = table_bytes;
+        if (ple_gg_) {
+            std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
+                         ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
+                         (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : "mmap");
+        }
         has_ple_ = true;
+    } else if (!opt_.ple_gguf.empty()) {
+        throw std::runtime_error("--ple-gguf: this model has no PLE n-gram table");
     }
 
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -513,7 +568,9 @@ void Qwen4::load_layer(int il) {
         B.k_norm = f32("attn_k_norm.weight", head_dim_);
         B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
         const int passes = (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? loop_n_pass_ : 1;
-        if (B.idx_block > 0 && !basinkv_on()) {
+        // Under --basinkv-qsa, keep the trained QSA indexer resident on trunk attention layers (il < n_layer_) only;
+        // exclude the MTP draft block (blk.40) so it does not spend indexer weight/pool VRAM.
+        if (B.idx_block > 0 && (!basinkv_on() || (basinkv_qsa_on() && il < n_layer_))) {
             B.idx_q_proj = mat("indexer.q_proj.weight", n_embd_, (int64_t) idx_heads_ * idx_dim_);
             B.idx_k_proj = mat("indexer.k_proj.weight", n_embd_, idx_dim_);
             B.idx_q_norm = f32("indexer.q_norm.weight", idx_dim_);
@@ -918,6 +975,15 @@ void Qwen4::alloc_caches() {
             st += s_n;
         } else if (basinkv_on()) {
             S.basin_layer = basin_idx++;
+            // --basinkv-qsa: keep the trunk QSA indexer's raw ring and pooled block keys resident across full context.
+            // Excludes the MTP draft block (S.il == n_layer_), which uses BasinKV's lightweight Quest/Sphere lookahead.
+            if (layer_uses_basinkv_qsa(S.il)) {
+                S.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
+                                                    "QSA indexer raw ring (BasinKV)");
+                const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                S.idx_pool = (float*) seq_alloc(qsa_blocks * (size_t) idx_dim_ * sizeof(float),
+                                                "QSA indexer pool (BasinKV)");
+            }
         } else {
             if (codes) {
                 S.k_codes = codes;
@@ -1004,6 +1070,7 @@ void Qwen4::alloc_caches() {
         cfg.sphere_beta  = opt_.basinkv_beta;
         cfg.index_mode   = basinkv_parse_index_mode(opt_.basinkv_index);
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        cfg.external_scores = basinkv_qsa_on() && idx_dim_ > 0 && n_qsa_ > 0;
         cfg.device_id    = device_;
         basinkv_ = std::make_unique<BasinKvPool>();
         basinkv_->init(cfg);
@@ -1022,6 +1089,24 @@ void Qwen4::alloc_caches() {
         basin_stage_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
         basin_stage_k_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage K");
         basin_stage_v_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage V");
+
+        // --basinkv-qsa: working plane for one QSA score per index block on st_ (per-layer reduced [n_kv, max_blocks]
+        // score planes live inside BasinKvPool so background selection across layers never aliases).
+        if (cfg.external_scores) {
+            int min_idx_block = 0;
+            for (int il = 0; il < n_layer_; ++il) {
+                const int r = blocks_[(size_t) il].idx_block;
+                if (r > 0 && (min_idx_block == 0 || r < min_idx_block)) min_idx_block = r;
+            }
+            if (min_idx_block > 0) {
+                const int max_qsa_blocks = (opt_.max_context + min_idx_block - 1) / min_idx_block;
+                basin_bscore_blocks_ = basinkv_->config().max_blocks();
+                basin_qsa_buf_ = (float*) dmalloc((size_t) max_qsa_blocks * sizeof(float), "BasinKV QSA block scores");
+                std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d)\n",
+                             max_qsa_blocks, idx_dim_,
+                             std::max(1, basinkv_->config().block_size / min_idx_block));
+            }
+        }
     }
 
     // Ensure score_ holds both dense attention scores and QSA split-K partial buffers (<= 16 rows).
@@ -1201,8 +1286,9 @@ void Qwen4::assign_scratch() {
         n * (size_t) v_heads_,                 // beta_
         n * (size_t) d_inner_                  // gated_
     };
-    const size_t idx_q_sz = (idx_dim_ > 0 && !basinkv_on()) ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
-    const size_t idx_k_sz = (idx_dim_ > 0 && !basinkv_on()) ? n * (size_t) idx_dim_ : 0;
+    const bool need_idx_proj = idx_dim_ > 0 && (!basinkv_on() || (basinkv_qsa_on() && n_qsa_ > 0));
+    const size_t idx_q_sz = need_idx_proj ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
+    const size_t idx_k_sz = need_idx_proj ? n * (size_t) idx_dim_ : 0;
     const size_t sel_sz = (qsa_sel_cap_ > 0 && !basinkv_on()) ? n * (size_t) qsa_sel_cap_ : 0;
     const std::array<size_t, 12> attention = {
         2 * heads,                                                                  // qg_
@@ -1544,6 +1630,28 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
         // Flash Next engine runs for its own n-gram PLE, over the same table layout
+        ple_drain_ahead();   // the rows read ahead are in the row cache now
+        // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
+        // the read's (a read given up, then another request), and what it asked for is dropped
+        if (!ple_pr_tok_.empty()) {
+            const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+            bool same = !rows_of_ && bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
+            for (int t = 0; same && t < n; ++t) {
+                const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
+                same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
+            }
+            if (!same) ple_ahead_reset();
+        }
+        if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
+            ple_prompt_drain(pos_ + n);
+            const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+            if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
+            if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
+                ple_pr_tok_.clear();
+                ple_pr_asked_.clear();
+                ple_pr_seq_ = -1;
+            }
+        }
         std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
         const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
@@ -1589,6 +1697,137 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ple_wait_needed_ = false;
     }
 }
+
+#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
+void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
+    if (!ple_direct_ || !ple_ahead_ || rows_of_ || ple_ahead_raw_.empty()) return;
+    const int64_t at = pos - pos_;
+    if (at < 0 || at >= kPleAhead) return;   // (the window's first kPleAhead tokens only)
+    const int i = (int) at;
+    if (i == 0) {   // a new window: whatever the last round asked for has been taken or is not wanted
+        ple_drain_ahead();
+        ple_ahead_next_ = 0;
+    }
+    // the window's tokens in order, from its first: the rows of each need the two before it
+    if (i != ple_ahead_next_ || ple_ahead_n_ >= kPleAhead) return;
+    const int32_t cur = image_at(pos) ? ple_img_ : token;
+    ple_ahead_tok_[i] = cur;
+    ++ple_ahead_next_;
+    // prepare_ple()'s hash of a token, its earlier tokens from the window read ahead so far and then the ring
+    const auto& rg = ple_ring_[(size_t) bound_];
+    int64_t ctx[8];
+    ctx[0] = (int64_t) cur;
+    bool cut = false;
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int64_t pp = pos - s;
+        int32_t pt = -1;
+        if (pp >= pos_) pt = ple_ahead_tok_[(size_t) (pp - pos_)];
+        else if (pp >= 0) pt = rg[(size_t) (pp & (kPleRing - 1))];
+        pt = cut ? -1 : pt;
+        cut = cut || pt < 0 || pt == ple_eos_;
+        ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+    }
+    uint32_t asked[64];
+    if (ple_n_heads_ > 64) return;
+    for (int ng = 2; ng <= ple_ngram_; ++ng) {
+        uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+        const int base = (ng - 2) * ple_per_gram_;
+        for (int g = 0; g < ple_per_gram_; ++g) {
+            const int h = base + g;
+            asked[h] = (uint32_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+        }
+    }
+    uint8_t* land = ple_ahead_raw_.data() + (size_t) ple_ahead_n_ * (size_t) ple_n_heads_ * ple_row_bytes_;
+    ple_ahead_tk_[ple_ahead_n_++] = ple_reader_->issue(asked, (size_t) ple_n_heads_, land);
+}
+
+// A prompt read's rows: read() hands over all its tokens before the first call, and the reader fetches them in
+// chunks while the first layers run; each call's prepare_ple() waits for the chunks it needs and finds the rows in the
+// row cache.  Only with the Direct reader and one sequence (read() has no co-reads then).
+
+void Qwen4::read_begins(const int32_t* tokens, int n) {
+    if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
+    ple_ahead_reset();
+    ple_pr_seq_ = bound_;
+    ple_pr_tok_.resize((size_t) n);
+    for (int t = 0; t < n; ++t) ple_pr_tok_[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+    ple_pr_pos0_ = ple_pr_next_ = pos_;
+    ple_prompt_issue(pos_ + std::min(n, kPleAheadToks));
+}
+
+void Qwen4::ple_prompt_issue(int64_t to) {
+    const int64_t end = std::min<int64_t>(to, ple_pr_pos0_ + (int64_t) ple_pr_tok_.size());
+    const auto& rg = ple_ring_[(size_t) bound_];
+    std::vector<uint32_t> asked;
+    while (ple_pr_next_ < end) {
+        const int64_t p0 = ple_pr_next_;
+        const int m = (int) std::min<int64_t>(kPleChunk, end - p0);
+        asked.clear();
+        asked.reserve((size_t) m * (size_t) ple_n_heads_);
+        for (int t = 0; t < m; ++t) {   // prepare_ple()'s hash, the earlier tokens from the read and then the ring
+            const int64_t p = p0 + t;
+            int64_t ctx[8];
+            ctx[0] = (int64_t) ple_pr_tok_[(size_t) (p - ple_pr_pos0_)];
+            bool cut = false;
+            for (int s = 1; s < ple_ngram_; ++s) {
+                const int64_t pp = p - s;
+                int32_t pt = -1;
+                if (pp >= ple_pr_pos0_) pt = ple_pr_tok_[(size_t) (pp - ple_pr_pos0_)];
+                else if (pp >= 0) pt = rg[(size_t) (pp & (kPleRing - 1))];
+                pt = cut ? -1 : pt;
+                cut = cut || pt < 0 || pt == ple_eos_;
+                ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+            }
+            for (int ng = 2; ng <= ple_ngram_; ++ng) {
+                uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+                for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+                const int base = (ng - 2) * ple_per_gram_;
+                for (int g = 0; g < ple_per_gram_; ++g) {
+                    const int h = base + g;
+                    const uint32_t row = (uint32_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+                    // each row once a read: the reader merges the reads of one issue() only, and a chunk's rows reach
+                    // the row cache when it is collected, so rows the chunks before asked for would be read again
+                    if (ple_pr_asked_.insert(row).second) asked.push_back(row);
+                }
+            }
+        }
+        ple_pr_next_ = p0 + m;
+        if (asked.empty()) continue;   // every row asked for by an earlier chunk
+        PleChunk& c = ple_pr_.emplace_back();
+        c.p0 = p0;
+        c.raw.resize(asked.size() * ple_row_bytes_);
+        c.tk = ple_reader_->issue(asked.data(), asked.size(), c.raw.data());
+    }
+}
+
+void Qwen4::ple_prompt_drain(int64_t end) {
+    std::string err;   // a failed read fails the reader: the call's own read reports it
+    while (!ple_pr_.empty() && ple_pr_.front().p0 < end) {
+        (void) ple_reader_->collect(ple_pr_.front().tk, err);
+        ple_pr_.pop_front();
+    }
+}
+
+void Qwen4::ple_drain_ahead() {
+    std::string err;   // a failed read fails the reader: the window's own read reports it
+    const int n = ple_ahead_n_;
+    ple_ahead_n_ = 0;
+    for (int k = 0; k < n; ++k) (void) ple_reader_->collect(ple_ahead_tk_[k], err);
+}
+
+void Qwen4::ple_ahead_reset() {
+    if (ple_reader_) {
+        ple_drain_ahead();
+        ple_prompt_drain(INT64_MAX);
+    }
+    ple_ahead_next_ = 0;
+    ple_pr_tok_.clear();
+    ple_pr_asked_.clear();
+    ple_pr_pos0_ = ple_pr_next_ = 0;
+    ple_pr_seq_ = -1;
+}
+#endif
 
 void Qwen4::ple(Block& B, int n) {
     if (!recording_) {
@@ -2564,7 +2803,9 @@ void Qwen4::on_after_keep(int64_t new_pos) {
 
 bool Qwen4::can_record(int n) const {
     if (!basinkv_on()) return true;
-    return n == 1 && basinkv_ && basinkv_->is_using_uva();
+    // --basinkv-qsa scores blocks with the resident indexer right after each append, which cannot be captured
+    // inside a graph on the background stream: run eager instead.
+    return n == 1 && !basinkv_qsa_on() && basinkv_ && basinkv_->is_using_uva();
 }
 
 void Qwen4::on_before_capture() {
@@ -2580,6 +2821,40 @@ void Qwen4::on_graph_launch() {
         basinkv_->join_all_pending(st_);
         basinkv_->mark_device_state_dirty();
     }
+}
+
+// --basinkv-qsa: score every complete index block of the history with the model's own QSA indexer and hand the
+// reduction onto BasinKV's 16-token blocks straight to its selector (into this layer's private score plane so
+// background selection across layers never aliases).
+void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap) {
+    if (!basinkv_qsa_on() || !basinkv_ || S.basin_layer < 0 || B.idx_block <= 0 || !basin_qsa_buf_ || !S.idx_pool) return;
+    float* dst = basinkv_->external_scores_buffer(S.basin_layer);
+    if (!dst) return;
+    const int ratio = std::max(1, basinkv_->config().block_size / B.idx_block);
+    const int nb4 = (int) ((pos + n) / B.idx_block);
+    const int nb16 = nb4 / ratio;
+    const int eff_cap = cap >= 0 ? cap : opt_.basinkv_cap;
+    if (nb16 <= 0 || pos + n <= basinkv_->resident_tokens()) {
+        // Short context (all blocks linearly resident): skip QSA scoring, still advance BasinKV step counter.
+        basinkv_->submit_select_from_scores(S.basin_layer, dst, st_, eff_cap);
+        return;
+    }
+    int64_t first;
+    const int32_t* axes = turns(pos, n, &first);
+    head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                   first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+    const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
+    const float* q1 = idx_q_ + (size_t) (n - 1) * iq;
+    // Wait for any previous background select on THIS layer before writing its private score buffer on st_.
+    basinkv_->wait_layer_ready(S.basin_layer, st_);
+    // One row: the last token of this step decides what the next step's working set must hold.
+    q4_qsa_score(q1, S.idx_pool, basin_qsa_buf_, nb4, nb4, idx_heads_, idx_dim_, B.idx_block,
+                 pos + n - 1, 1, st_, nullptr);
+    // Fill the whole [n_kv, max_blocks] plane: blocks past nb4 (an incomplete tail, and anything the pool never
+    // reaches) come out -inf, which makes the selector leave them where they are.
+    basinkv_qsa_reduce_blocks(basin_qsa_buf_, nb4, dst, basin_bscore_blocks_, basin_bscore_blocks_,
+                              ratio, n_kv_, st_);
+    basinkv_->submit_select_from_scores(S.basin_layer, dst, st_, eff_cap);
 }
 
 void Qwen4::attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out) {
@@ -2622,12 +2897,25 @@ void Qwen4::attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q,
     }
 }
 
-void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
+void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
-    lin(B.wq, xn_, qg_, n, xq_);
+    // --basinkv-qsa (trunk QSA layers only; blk.40 keeps lightweight Quest/Sphere lookahead): project indexer q/k
+    // alongside attention q/k/v in one five-way GEMM (or fall back to lin + lin_pair for long prompts) and pool keys.
+    const bool use_qsa_sel = layer_uses_basinkv_qsa(il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
+    bool kvp_done = false;
+    if (use_qsa_sel) {
+        const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+        float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+        kvp_done = lin_mixed(ws5, ys5, 5, n);
+    }
+    if (!kvp_done) lin(B.wq, xn_, qg_, n, xq_);
+    if (use_qsa_sel) {
+        if (!kvp_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+        idx_store_pool(B, S, pos, n);
+    }
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
@@ -2637,7 +2925,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
 
     if (graph_cap) {
         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-        attn_store(B, S, pos, 1);
+        attn_store(B, S, pos, 1, kvp_done);
         const long long* d_epos = basinkv_->d_eff_pos(S.basin_layer);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
@@ -2648,16 +2936,17 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
                    d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
         basinkv_->submit_lookahead_graph_f32(S.basin_layer, q_, st_);
     } else if (n == 1) {
-        attn_store(B, S, pos, 1);
+        attn_store(B, S, pos, 1, kvp_done);
         const int64_t epos = basinkv_->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                        score_floats_, st_)))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
-        basinkv_->submit_lookahead_f32(S.basin_layer, q_, st_);
+        if (use_qsa_sel) basin_qsa_select(B, S, pos, 1);
+        else basinkv_->submit_lookahead_f32(S.basin_layer, q_, st_);
     } else if (pos + n <= res) {
-        attn_store(B, S, pos, n);
+        attn_store(B, S, pos, n, kvp_done);
         if (n >= kStageRows) {
             if (!(fattn_ && fattn_f16(q_, hk, hv, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                       score_floats_, st_)))
@@ -2672,7 +2961,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
     } else if (n < kStageRows && (windowed_ || in_keep_replay_)) {
         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
         // block segments so every token attends over the zero-hole sparse hot slab with exact causal ordering.
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!kvp_done) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = basinkv_->config().block_size;
@@ -2698,15 +2987,19 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
+        if (use_qsa_sel) basin_qsa_select(B, S, pos, n);
+        else basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
-        attn_store(B, S, pos, n);
+        attn_store(B, S, pos, n, kvp_done);
         attn_basinkv_exact(S, pos, n, q_, att_);
         const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
         const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
-        if (prime_cap > 0) basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
+        if (prime_cap > 0) {
+            if (use_qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap);
+            else basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
+        }
     }
 
 #if !defined(STRATA_GPU_METAL)
@@ -3259,6 +3552,9 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+#if !defined(STRATA_GPU_METAL)
+    ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+#endif
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
@@ -3495,6 +3791,9 @@ void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
+#if !defined(STRATA_GPU_METAL)
+    ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
+#endif
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
@@ -3703,7 +4002,11 @@ void Qwen4::sync_hot_ring(int64_t pos) {
 }
 
 size_t Qwen4::card_row_bytes() const {
-    if (basinkv_on()) return (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    if (basinkv_on()) {
+        const size_t kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * (size_t) idx_dim_ * sizeof(float) : 0;
+        return kv_b + idx_b;
+    }
     size_t kv_b = 0;
     if (nvfp4_kv())
         kv_b = (size_t) n_attn_slots_ * 2 * nvfp4_row_bytes();
@@ -3725,6 +4028,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
     if (n == 0) return;
 
+    const int ring = kv_ring();
     if (basinkv_on()) {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
         for (const CacheSlot& B : slots_) {
@@ -3733,11 +4037,8 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                                       (uint16_t*) dst, (uint16_t*) (dst + bytes), st_);
             dst += 2 * bytes;
         }
-        return;
-    }
-
-    const int ring = kv_ring();
-    if (nvfp4_kv()) {
+        if (!basinkv_qsa_on()) return;
+    } else if (nvfp4_kv()) {
         const size_t row = nvfp4_row_bytes();
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;
         for (const CacheSlot& B : slots_) {
@@ -3770,7 +4071,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         const size_t at_c = (size_t) first * pc, at_s = (size_t) first * ps;
         const auto save = [&](const void* cache, bool host, size_t at, size_t pitch, size_t width) {
             if (host) std::memcpy(dst, (const uint8_t*) cache + at, (size_t) n * width);
-            else copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost, "save rows");
+            else copy_rows_2d(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * width;
         };
         for (const CacheSlot& B : slots_) {
@@ -3806,9 +4107,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         const int64_t b1 = (first + n) / r;
         std::memset(dst, 0, (size_t) n * key_b);
         if (b1 > b0) {
-            ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                            (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
-                            cudaMemcpyDeviceToHost), "save idx_pool");
+            copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
+                         (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                         cudaMemcpyDeviceToHost, "save idx_pool");
         }
         dst += (size_t) n * key_b;
     }
@@ -3823,6 +4124,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     prefetched_il_ = -1;
     if (n == 0) return;
 
+    const int ring = kv_ring();
     if (basinkv_on()) {
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
@@ -3833,11 +4135,8 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             basinkv_->import_rows_f16(B.basin_layer, k_src, v_src, (int32_t) first, (int32_t) n, st_);
             src += 2 * all;
         }
-        return;
-    }
-
-    const int ring = kv_ring();
-    if (nvfp4_kv()) {
+        if (!basinkv_qsa_on()) return;
+    } else if (nvfp4_kv()) {
         const size_t row = nvfp4_row_bytes();
         const size_t at = (size_t) first * row, bytes = (size_t) n * row;
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
@@ -3881,8 +4180,8 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const size_t at_c = (size_t) first * pc, at_s = (size_t) first * ps;
         const auto load = [&](void* cache, bool host, size_t at, size_t pitch, size_t width) {
             if (host) std::memcpy((uint8_t*) cache + at, src + (size_t) (first - from) * width, (size_t) n * width);
-            else copy_rows((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width,
-                           (size_t) n, cudaMemcpyHostToDevice, "load rows");
+            else copy_rows_2d((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width,
+                              (size_t) n, cudaMemcpyHostToDevice, "load rows");
             src += (size_t) count * width;
         };
         for (const CacheSlot& B : slots_) {
@@ -3917,13 +4216,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         if (b1 > b0) {
-            ck(cudaMemcpy2D((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
-                            src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
-                            key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice), "load idx_pool");
+            copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
+                         src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
+                         key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
         }
         src += (size_t) count * key_b;
     }
-    if (ring > 0) sync_hot_ring(first + n);
+    if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
 }
 
 }  // namespace strata::poly

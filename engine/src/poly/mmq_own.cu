@@ -287,7 +287,8 @@ bool nvfp4_w4a8() {
 }
 
 #ifdef STRATA_MMQ_OWN_HIP
-// The int8 kernel on RDNA3's and RDNA4's matrix cores (i8_mma.cuh's i8m_wmma) and RDNA2's dot4, for the types and
+// The int8 kernel on RDNA3's and RDNA4's matrix cores (i8_mma.cuh's i8m_wmma) and RDNA2's dot4 (gfx1010's too:
+// i8m_gfx1010()), for the types and
 // rows it takes, in place of the FP16 tiles and the per-expert dequantize + rocBLAS loop.  On by default;
 // --no-prompt-int8 (Inkling 2) or STRATA_PF_I8MMA=0 (every model) turns it off: the FP16 tiles and the BLAS loop, 0.2.20-poly.4's path.  The
 // activations are int8 a 32 values there where the halves keep 11 bits, as on CUDA's Ampere and newer by default (the

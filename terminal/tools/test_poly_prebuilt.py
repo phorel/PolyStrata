@@ -313,6 +313,79 @@ class FromARelease(unittest.TestCase):
             self.assertTrue(setup.get_poly_prebuilt(GPU))
         self.assertIn("NOT verified", out.getvalue())
 
+    def test_404_prints_latest_release_checkout_hint_and_never_installs_mismatched(self):
+        """#516: HTTP 404 on a checkout ahead of the latest GitHub release prints the 1-command git checkout fix
+        and never silently installs a binary from another source."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            self.asked.append(req.full_url)
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.12"}).encode()
+            return r
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                mock.patch.object(setup, "_urlopen", api_latest), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt(GPU))
+        text = out.getvalue()
+        self.assertIn("404", text)
+        self.assertIn("git checkout v0.2.20-poly.12", text)
+        self.assertIn("START-HERE.bat", text)
+        self.assertFalse((self.eng / setup.POLY_EXE).exists())
+        self.assertEqual(self.asked, ["https://api.github.com/repos/simplexai-labs/PolyStrata/releases/latest"])
+
+    def test_404_when_github_api_unreachable_prints_releases_fallback_hint(self):
+        """#516: when the latest-release API lookup fails/is rate-limited on 404, still give an actionable hint."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                self.api(None), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt(GPU))
+        text = out.getvalue()
+        self.assertIn("newer than the latest release", text)
+        self.assertIn("releases/latest", text)
+        self.assertFalse((self.eng / setup.POLY_EXE).exists())
+
+    def test_404_hip_prints_latest_release_checkout_hint(self):
+        """#516: HIP prebuilt lookup on 404 also prints the exact git checkout command."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.12"}).encode()
+            return r
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                mock.patch.object(setup, "WIN", False), \
+                mock.patch("sys.platform", "linux"), \
+                mock.patch.object(setup, "is_arm64", lambda: False), \
+                mock.patch("urllib.request.urlopen", head_404), \
+                mock.patch.object(setup, "_urlopen", api_latest), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(setup.get_poly_prebuilt_hip({"arch": "gfx1100"}))
+        text = out.getvalue()
+        self.assertIn("git checkout v0.2.20-poly.12", text)
+        self.assertIn("./setup.sh", text)
+
 
 def hip_release_zip(folder: Path, family="rdna3", src=SRC, archs=None, backend="hip", extra_members=()) -> Path:
     archs = list(archs if archs is not None else setup.POLY_HIP_FAMILIES[family])

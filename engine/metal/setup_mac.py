@@ -514,7 +514,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *fam["sha256"][path.name])
+        S.verify_sha256(path, *S.shard_pin(fam, path.name))
         return path
 
     S.step(5, f"{fam['title']} {model}")
@@ -538,13 +538,17 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             S.ok(f"using custom GGUF: {file}")
     else:
         for file in files:
-            pin = fam["sha256"].get(file.name)
+            pin = S.shard_pin(fam, file.name)
             if (fam.get("arch") == "qwen4exp" and file.name.endswith("00002-of-00002.gguf")
                     and pin is not None and not a.gguf_dir and not file.is_file()):
                 # Share the identical 11.52 GB IQ4_NL or 21.76 GB Q8_0 PLE shard across Qwen4 tiers via hardlink
+                # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
+                #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
                 other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
-                         if p.name in same_names and (S.done(p) or S.whole_shard(p))]
+                         if p.name != file.name
+                         and ((p.name in same_names and (S.done(p) or S.whole_shard(p)))
+                              or f"sha256 {pin[1]}" in (S.mark_text(p) or ""))]
                 if other:
                     try:
                         file.parent.mkdir(parents=True, exist_ok=True)
@@ -555,7 +559,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                         continue
                     except OSError:
                         pass
-            asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
+            asset(file, S.shard_url(fam, model, file.name) if fam.get("shard2_file")
+                  else base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
     dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))

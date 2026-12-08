@@ -373,9 +373,9 @@ void Glm5Next::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         dst += rows * lat;
         std::memset(dst, 0, rows * key);
         if (p1 > p0)
-            ck(cudaMemcpy2D(dst + (size_t) (p0 * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
-                            B.pool + (size_t) p0 * idx_dim_, key, key, (size_t) (p1 - p0), cudaMemcpyDeviceToHost),
-               "save rows");
+            copy_rows_2d(dst + (size_t) (p0 * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
+                         B.pool + (size_t) p0 * idx_dim_, key, key, (size_t) (p1 - p0), cudaMemcpyDeviceToHost,
+                         "save rows");
         dst += rows * key;
     }
 }
@@ -393,10 +393,9 @@ void Glm5Next::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
         ck(cudaMemcpy((uint8_t*) B.lat + at * lat, src + skip * lat, rows * lat, cudaMemcpyHostToDevice), "load rows");
         src += all * lat;
         if (p1 > p0)
-            ck(cudaMemcpy2D(B.pool + (size_t) p0 * idx_dim_, key,
-                            src + (size_t) (p0 * kpool_ + kpool_ - 1 - from) * key, kpool_ * key, key,
-                            (size_t) (p1 - p0), cudaMemcpyHostToDevice),
-               "load rows");
+            copy_rows_2d(B.pool + (size_t) p0 * idx_dim_, key,
+                         src + (size_t) (p0 * kpool_ + kpool_ - 1 - from) * key, kpool_ * key, key,
+                         (size_t) (p1 - p0), cudaMemcpyHostToDevice, "load rows");
         src += all * key;
     }
 }

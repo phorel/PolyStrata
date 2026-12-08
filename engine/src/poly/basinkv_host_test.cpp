@@ -150,6 +150,17 @@ void test_footprint() {
     // Total GPU VRAM for 10 layers at 128K is tiny (< 140 MiB Quest, < 70 MiB Sphere)
     expect_true(qfp.gpu_total_bytes < 140ULL * 1024ULL * 1024ULL, "Quest GPU total < 140 MiB at 128K");
     expect_true(sfp.gpu_total_bytes < 70ULL * 1024ULL * 1024ULL, "Sphere GPU total < 70 MiB at 128K");
+
+    // external_scores adds exact L * H_kv * max_blocks * sizeof(float) to gpu_meta_bytes
+    BasinKvConfig ext_cfg = q_cfg;
+    ext_cfg.external_scores = true;
+    const BasinKvFootprint efp = basinkv_estimate_footprint(ext_cfg);
+    const size_t ext_delta = static_cast<size_t>(ext_cfg.n_layers) * static_cast<size_t>(ext_cfg.n_head_kv) *
+                             static_cast<size_t>(ext_cfg.max_blocks()) * sizeof(float);
+    expect_true(efp.gpu_meta_bytes == qfp.gpu_meta_bytes + ext_delta,
+                "external_scores adds exact per-layer score plane bytes to meta footprint");
+    expect_true(efp.gpu_hot_kv_bytes == qfp.gpu_hot_kv_bytes && efp.gpu_index_bytes == qfp.gpu_index_bytes,
+                "external_scores leaves hot KV and index footprints unchanged");
 }
 
 void test_wht_signs() {

@@ -36,16 +36,6 @@ constexpr size_t kScoreFloats = size_t(16) << 20;  // the attention's scores of 
 // about 16/3 * head_dim rows, well under this, so real prompts take the same products the fp16 path takes.
 constexpr size_t kQ8WorkRows = 2048;
 
-// n rows of `width` bytes, dpitch apart at dst and spitch apart at src (the Metal shim has no cudaMemcpy2D, and
-// there the rows of a cache are always back to back)
-void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n, cudaMemcpyKind kind,
-               const char* what) {
-#if !defined(STRATA_GPU_METAL)
-    if (dpitch != width || spitch != width) return ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
-#endif
-    ck(cudaMemcpy(dst, src, n * width, kind), what);
-}
-
 }  // namespace
 
 void Qwen35::begin_pass() {
@@ -575,8 +565,8 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (host) {
                 std::memcpy(dst, (const uint8_t*) cache + at, (size_t) n * width);
             } else {
-                copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost,
-                          "save rows");
+                copy_rows_2d(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost,
+                             "save rows");
             }
             dst += (size_t) n * width;
         };
@@ -739,8 +729,8 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
             if (host) {
                 std::memcpy((uint8_t*) cache + at, src + (size_t) (first - from) * width, (size_t) n * width);
             } else {
-                copy_rows((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width, (size_t) n,
-                          cudaMemcpyHostToDevice, "load rows");
+                copy_rows_2d((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width, (size_t) n,
+                             cudaMemcpyHostToDevice, "load rows");
             }
             src += (size_t) count * width;
         };

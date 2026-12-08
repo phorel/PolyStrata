@@ -2085,6 +2085,7 @@ struct LayerState {
     uint8_t*  admit_valid        = nullptr; // [H_kv, C]
     uint64_t* admitted_counter   = nullptr; // [1]
     float*    q_staging          = nullptr; // [H_q, D]
+    float*    ext_scores         = nullptr; // [H_kv, M] per-layer external scores (--basinkv-qsa)
 
     cudaEvent_t q_ready_event = nullptr;
     cudaEvent_t ready_event   = nullptr;
@@ -2829,6 +2830,9 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
             bck(cudaMalloc(&st.admit_valid,        static_cast<size_t>(Hk) * plan_cap * sizeof(uint8_t)), "admit_valid");
             bck(cudaMalloc(&st.admitted_counter,   sizeof(uint64_t)), "admitted_counter");
             bck(cudaMalloc(&st.q_staging,          static_cast<size_t>(Hq) * D * sizeof(float)), "q_staging");
+            if (cfg.external_scores) {
+                bck(cudaMalloc(&st.ext_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "ext_scores");
+            }
 
             bck(cudaEventCreateWithFlags(&st.q_ready_event, cudaEventDisableTiming), "q_ready_event");
             bck(cudaEventCreateWithFlags(&st.ready_event,   cudaEventDisableTiming), "ready_event");
@@ -2884,6 +2888,7 @@ void BasinKvPool::destroy() {
         if (st.admit_valid) cudaFree(st.admit_valid);
         if (st.admitted_counter) cudaFree(st.admitted_counter);
         if (st.q_staging) cudaFree(st.q_staging);
+        if (st.ext_scores) cudaFree(st.ext_scores);
         if (st.q_ready_event) cudaEventDestroy(st.q_ready_event);
         if (st.ready_event) cudaEventDestroy(st.ready_event);
     }
@@ -2919,6 +2924,10 @@ const long long* BasinKvPool::d_eff_pos(int32_t layer) const noexcept {
 }
 const int32_t* BasinKvPool::d_gpu_to_cpu(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].gpu_to_cpu;
+}
+float* BasinKvPool::external_scores_buffer(int32_t layer) const noexcept {
+    if (!impl_ || !impl_->initialized || layer < 0 || layer >= impl_->cfg.n_layers) return nullptr;
+    return impl_->layers[static_cast<size_t>(layer)].ext_scores;
 }
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept {
     const int32_t W = impl_->cfg.resident_blocks();
@@ -3465,6 +3474,108 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
         impl_->cfg.sink_blocks, impl_->cfg.local_slot_start(), elig_start, elig_end,
         nullptr, nullptr, eff_cap, st.step, impl_->cfg.successor_cofetch);
     bck(cudaGetLastError(), "topk_evict_rebind_kernel");
+
+    if (impl_->use_uva) {
+        impl_->launch_uva_gather(st, eff_cap, impl_->bg_stream);
+    } else {
+        impl_->run_non_uva_gather(st, eff_cap, impl_->bg_stream);
+    }
+    bck(cudaEventRecord(st.ready_event, impl_->bg_stream), "ready_event record");
+    st.lookahead_pending = true;
+}
+
+namespace {
+
+// QSA index-block scores -> this pool's block scores, broadcast over the KV heads. The QSA indexer already
+// sums its query heads into one scalar per idx_block tokens, so a block only needs the max of the `ratio`
+// index blocks that tile it (16 / 4 = 4 for Qwen4).
+__global__ void qsa_to_basin_blocks_kernel(const float* __restrict__ qsa, int32_t n_qsa_blocks,
+                                           float* __restrict__ out, int32_t n_out_blocks,
+                                           int32_t out_stride, int32_t ratio, int32_t n_kv) {
+    const int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= n_out_blocks) return;
+    const int64_t lo = static_cast<int64_t>(b) * ratio;
+    int64_t hi = lo + ratio;
+    if (hi > n_qsa_blocks) hi = n_qsa_blocks;
+    float m = -INFINITY;
+    for (int64_t i = lo; i < hi; ++i) {
+        const float v = qsa[i];
+        if (v > m) m = v;
+    }
+    for (int32_t h = 0; h < n_kv; ++h) out[static_cast<size_t>(h) * out_stride + b] = m;
+}
+
+// The lookahead path bumps the pool's device-side step inside stage_q_and_inc_step_kernel; the QSA path stages no
+// query, so it writes the same value here instead of leaving the appending kernels one step behind.
+__global__ void set_device_step_kernel(int64_t* __restrict__ d_step, int64_t v) {
+    if (d_step) *d_step = v;
+}
+
+}  // namespace
+
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream) {
+    if (!qsa_scores || !out || n_out_blocks <= 0 || n_qsa_blocks <= 0 || ratio <= 0 || n_kv <= 0 ||
+        out_stride < n_out_blocks)
+        return;
+    const int32_t threads = 256;
+    const int32_t grid = (n_out_blocks + threads - 1) / threads;
+    qsa_to_basin_blocks_kernel<<<static_cast<unsigned>(grid), static_cast<unsigned>(threads), 0,
+                                 to_stream(stream)>>>(qsa_scores, n_qsa_blocks, out, n_out_blocks,
+                                                      out_stride, ratio, n_kv);
+    bck(cudaGetLastError(), "qsa_to_basin_blocks_kernel");
+}
+
+void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_dev,
+                                            void* main_stream, int32_t cap_override) {
+    impl_->validate_layer(layer);
+    if (!scores_dev) throw std::invalid_argument("BasinKV: null score plane for select");
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
+                                                : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
+    ++st.step;
+    if (st.d_step) {
+        set_device_step_kernel<<<1, 1, 0, ms>>>(st.d_step, st.step);
+        bck(cudaGetLastError(), "set_device_step_kernel(qsa)");
+    }
+
+    const int32_t W = impl_->cfg.resident_blocks();
+    const int32_t B = impl_->cfg.block_size;
+    // Short context (<= W * B): every block is resident linearly, nothing to select or fetch.
+    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+
+    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t elig_start = impl_->cfg.sink_blocks;
+    const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
+    if (elig_end <= elig_start) return;
+
+    // Ensure bg_stream reads from a layer-private score plane so subsequent layers on `ms` can never race with it.
+    const size_t score_bytes =
+        static_cast<size_t>(impl_->cfg.n_head_kv) * static_cast<size_t>(impl_->cfg.max_blocks()) * sizeof(float);
+    if (!st.ext_scores) {
+        bck(cudaMalloc(&st.ext_scores, score_bytes), "ext_scores");
+    }
+    if (scores_dev != st.ext_scores) {
+        bck(cudaMemcpyAsync(st.ext_scores, scores_dev, score_bytes, cudaMemcpyDeviceToDevice, ms), "copy ext_scores");
+    }
+
+    // The score plane is now ready in st.ext_scores on `ms`: order the background select behind it.
+    bck(cudaEventRecord(st.q_ready_event, ms), "score_ready_event record");
+    bck(cudaStreamWaitEvent(impl_->bg_stream, st.q_ready_event, 0), "bg wait score_ready");
+
+    topk_evict_rebind_kernel<<<static_cast<unsigned>(impl_->cfg.n_head_kv), 256, 0, impl_->bg_stream>>>(
+        st.ext_scores, st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+        st.src_cpu_blocks, st.dst_gpu_slots, st.admit_valid, st.admitted_counter,
+        impl_->cfg.n_head_kv, impl_->cfg.max_blocks(), W, B, impl_->cfg.local_blocks,
+        impl_->cfg.sink_blocks, impl_->cfg.local_slot_start(), elig_start, elig_end,
+        nullptr, nullptr, eff_cap, st.step, impl_->cfg.successor_cofetch);
+    bck(cudaGetLastError(), "topk_evict_rebind_kernel(qsa)");
 
     if (impl_->use_uva) {
         impl_->launch_uva_gather(st, eff_cap, impl_->bg_stream);

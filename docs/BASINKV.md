@@ -68,6 +68,7 @@ Via run config (`strata-*.json` read by `terminal/serve/server.py`):
 | `--basinkv-cap N` | `8` | Maximum cold blocks admitted from RAM per KV head per decode step (`1..64`). |
 | `--basinkv-index quest\|sphere` | `quest` | GPU block summary index: `quest` (outward-rounded INT8 min/max bounds, `2*D + 8` B/block) or `sphere` (WHT-rotated INT4 centroid + `(r_rope, r_nope)` radii, `D/2 + 8` B/block). |
 | `--basinkv-kv-quant int8\|wht_int4` | `int8` | Pinned host RAM KV storage: `int8` (per-token symmetric INT8) or `wht_int4` (randomized Walsh-Hadamard + symmetric INT4, ~2x smaller host RAM). |
+| `--basinkv-qsa` | off | Qwen4 (`qwen4exp`) only: select BasinKV blocks with the model's trained QSA indexer (trunk layers) instead of Quest/Sphere. Keeps trunk indexer weights and pooled keys resident; runs eager decode (no CUDA Graph). |
 | `--basinkv-alpha F` | `-1` (auto) | Quest Shrunk-Box radius weight in `[0, 1]`. Auto picks `0.25` for `head_dim >= 256` (partial-RoPE hybrids) and `1.0` below. |
 | `--basinkv-beta F` | `0.10` | SphereIndex subspace radius weight (`>= 0`). |
 

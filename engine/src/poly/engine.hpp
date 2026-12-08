@@ -38,6 +38,7 @@
 namespace strata {
 struct TensorInfo;
 struct MetaValue;
+class GgufFile;
 }
 
 namespace strata::poly {
@@ -68,6 +69,8 @@ struct Options {
     bool metal_balanced = true;
 #endif
     std::string model;
+    std::vector<std::string> shards;  ///< --shard PATH (repeatable): further GGUF files of the
+                                      ///< model, for renamed or metadata-stripped splits
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"
@@ -77,6 +80,9 @@ struct Options {
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
+    bool vram_pool_physical = false; ///< opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size --vram-pool
+                                     ///< and its runtime guard from physical free VRAM (cudaMemGetInfo) rather than
+                                     ///< the Windows OS DXGI budget; meant for dedicated GPUs that drive no display
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
@@ -98,7 +104,10 @@ struct Options {
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
-                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before)
+                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before).
+                                  ///< Without stage_ring: a read's layer copies the next layer's experts that go
+                                  ///< ahead behind its last call, from two pinned buffers a thread fills meanwhile
+                                  ///< where the experts have no pinned copy (Engine::next_copy())
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -132,9 +141,13 @@ struct Options {
     std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
     float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
+    bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
+                                  ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own); by default the
                                   ///< table is mapped on host, as before
+    std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
+                                  ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
@@ -260,7 +273,9 @@ struct Stats {
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
-    double cpu_ms = 0, route_wait_ms = 0;
+    int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
+    int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -270,7 +285,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 4;
+constexpr uint32_t kPolyEngineAbiRev = 8;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -661,6 +676,9 @@ protected:
     virtual void reset_call() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
+    /// fetching what the calls will need of them.
+    virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
@@ -716,6 +734,9 @@ protected:
     /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
     /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
     virtual size_t direct_file_bytes() const { return 0; }
+    /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
+    /// accounts for them in RAM-tightness checks.
+    virtual size_t extra_file_bytes() const { return 0; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -1301,6 +1322,7 @@ protected:
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
+    bool pool_physical_ = false; ///< pool_on_ with opt-in physical VRAM sizing (ignores Windows DXGI budget)
     size_t pg_ = 0;              ///< the pool's handle size
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
     std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
@@ -1513,6 +1535,24 @@ protected:
     size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
     bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
     bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    // --stage-next without the ring (next_copy()): a layer's last call of a read copies the next layer's experts that go
+    // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
+    // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.
+    friend struct StageNextTestAccess;
+    bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
+    uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
+    size_t next_pin_bytes_ = 0;
+    void* next_ev_[2] = {nullptr, nullptr};       ///< the card's copy out of a buffer is done
+    int next_il_[2] = {-1, -1};                   ///< the layer a buffer is gathered for, or -1
+    std::vector<int32_t> next_ex_[2];             ///< its experts, in plan_ahead()'s order
+    std::thread next_th_[2];                      ///< the gathers
+    bool next_ok_[2] = {false, false};            ///< true when next_th_[b] completed without CUDA/host error
+    int next_up_il_ = -1;                         ///< the layer whose experts the upload stream copies into the buffer
+    void next_gather(int b, int il);
+    void next_join(int b) noexcept { if (next_th_[b].joinable()) next_th_[b].join(); }
+    void drop_next_gather() noexcept;
+    void free_next_pin() noexcept;
+    void next_copy(int il, int j);
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
@@ -1564,6 +1604,8 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    std::atomic<int64_t> swap_htod_bytes_{0};
+    std::atomic<int64_t> swap_htod_count_{0};
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())

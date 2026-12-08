@@ -11316,6 +11316,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_PAIR",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 5655,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:236"
+   ],
+   "first_commit": "48892ffa55",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "48892ffa55",
+   "last_date": "2026-12-07",
+   "status": "default",
+   "owner": "poly/hip",
+   "note": "HIP prompt GDN state scan runs two columns per wave (8 per block), bitwise identical to the one-column kernel; =0 restores the one-column kernel (engine/src/poly/kernels.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_PARITY_TRACE",
    "backends": [
     "cuda-hip"
@@ -16682,13 +16717,20 @@
   {
    "name": "STRATA_IDS_GROUP",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
      "line": 6042,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 677,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17010,7 +17052,8 @@
    "name": "STRATA_INK_DOWN_ROWS",
    "backends": [
     "cuda-hip",
-    "metal"
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
@@ -17023,6 +17066,12 @@
      "file": "engine/metal/src/poly/inkling.cpp",
      "line": 340,
      "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling.cpp",
+     "line": 1211,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17049,13 +17098,20 @@
   {
    "name": "STRATA_INK_FAST_CTRL",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cu",
      "line": 805,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling.cpp",
+     "line": 470,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17083,7 +17139,8 @@
    "name": "STRATA_INK_FLASH",
    "backends": [
     "cuda-hip",
-    "hip"
+    "hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -17108,6 +17165,12 @@
      "file": "engine/src/poly/inkling2_test.cu",
      "line": 1447,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling_attend.cpp",
+     "line": 957,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -17404,13 +17467,20 @@
   {
    "name": "STRATA_INK_SCORE_STEPS",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cu",
      "line": 4398,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/inkling_attend.cpp",
+     "line": 490,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -36027,7 +36097,7 @@
    "last_date": "2026-12-05",
    "status": "opt-in",
    "owner": "poly",
-   "note": "1 (--stage-next 1), with the staging ring (--stage-ring 1) and an architecture whose prompt row tables go to the card by a kernel (kernel_tables_: Inkling 2, Qwen4 with STRATA_QWEN4_KERNEL_TABLES): a prompt read of one or two calls through the layers in turn widens the staging buffer to two layers' experts, and each layer's call copies the next MoE layer's experts into the half it does not use while it multiplies (moe_rows()), so the uploads do not wait for the host to reach the next layer. Not in reads of three or more calls (their packs' rows come from pinned memory through the same upload copy engine) nor in read_groups(); one layer's width when two do not fit (a frozen cache). Off by default",
+   "note": "1 (--stage-next 1): with the staging ring (--stage-ring 1) and an architecture whose prompt row tables go to the card by a kernel (kernel_tables_: Inkling 2, Qwen4 with STRATA_QWEN4_KERNEL_TABLES), a prompt read of one or two calls widens the staging buffer to two layers' experts and copies the next MoE layer's experts into the unused half while the current layer multiplies (moe_rows()). Without --stage-ring 1, each MoE layer's last call in a read copies the next MoE layer's ahead experts into the staging buffer on the upload stream (next_copy()), using two background-gathered pinned buffers where no pinned expert mirror exists (HIP, Windows without STRATA_POLY_MIRROR=1). Off by default",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42461,6 +42531,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_TILED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 2167,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:255"
+   ],
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Qwen4 (qwen4exp) long-prompt QSA indexer scoring (q4_qsa_score_tiled_kernel, 32x64 shared-memory tiles) and coalesced radix top-k (q4_qsa_topk_coal_kernel). Bit-identical to the prior kernels (poly_qwen4_test: qsa_score_bits, qsa_topk_bits). Default on; =0 restores the warp-per-block scoring and per-thread-range top-k kernels (engine/src/poly/qwen4.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_WARP",
    "backends": [
     "cuda-hip",
@@ -42788,6 +42888,36 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Qwen4 (qwen4exp) on CUDA: in a prompt read of several calls, moe_rows() hands a call's row tables to the card by a kernel (copy2) that reads them from pinned memory, as Inkling 2's STRATA_INK_KERNEL_TABLES, instead of a copy that waits behind the layer's expert uploads on the card's one upload copy engine. Same bits, no extra VRAM. Default on; =0 keeps the copies, as before. HIP and Metal never take it (engine/src/poly/qwen4.cpp, engine.cpp moe_rows())",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_PLE_AHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 289,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/qwen4.md:66"
+   ],
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct; not Metal): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct; =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49332,6 +49462,97 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_ATTN_DEC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 1107,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:411",
+    "docs/INTEL.md:434"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the earlier decode attention kernel for 2,048 keys or more (its bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_ATTN_FUSED",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/blas.cpp",
+     "line": 343,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:399"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 keeps a prompt's attention scores in memory (oneMKL S)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_ATTN_MKL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/blas.cpp",
+     "line": 321,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:398"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the decode attention kernel for a prompt batch",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_BF16_DET",
    "backends": [
     "sycl"
@@ -49431,6 +49652,66 @@
    "status": "rollback",
    "owner": "sycl/prefill",
    "note": "PR #6567: Battlemage grouped routed-expert prefill path (auto/on/off)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_CARD_ROUTE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 562,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:397"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 routes the experts on the host",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_DENSE_DPAS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1751,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:396"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes oneMKL for all of a prompt's dense products",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49563,6 +49844,96 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: static type dispatch in the tiled IQ gate/up dequantization; only read when STRATA_SYCL_DEQUANT_GU_SG is not 1 (sycl/src/kernels/cuda/iq_kernels.dp.cpp:6646). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_EXIT_DRAIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 149,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:402"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 lets a signal end the process at once, without waiting for the GPU's work",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_EXIT_SETTLE_MS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 177,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:404"
+   ],
+   "status": "default",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: ms to wait after the queues empty on a signal (1000)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_EXIT_WAIT_S",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 158,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:404"
+   ],
+   "status": "default",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: s after a signal when the process ends anyway (10)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49734,6 +50105,36 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: FP16 expert pair kernel in the prompt path; needs a native layout, no MMQ and XMX mode 0 (sycl/src/prefill/prefill.cpp:4309). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GDN_CHUNK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 615,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:400"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 runs a prompt's delta net token by token",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49910,6 +50311,36 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[reviewed] Documented, off on Battlemage; =1 forces staging (hardware workaround). [docs/INTEL.md:402]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GRAPHS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 399,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:401"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 records no launches (no SYCL graphs)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50246,6 +50677,156 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: adaptive routing mirror on the SYCL verify path (sycl_mirror_adapt, sycl/src/core/verify.cpp:75). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_DENSE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1732,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:394"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the integer kernel for a prompt's dense products",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_F16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1736,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:395"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 keeps no fp16 copies of the dense matrices",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_PARTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1600,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:393"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 decodes the K formats' blocks a step at a time",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1635,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:391"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the integer kernel for the experts' prompt products",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_XMX_REG",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 1592,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:392"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 the XMX products read B through local memory",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52100,6 +52681,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TRACE_EVENTS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 2504,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/server.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    "terminal/serve/server.py"
+   ],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in structured TTRACE control lines (pin_restore, prefill_chunk, decode_window, request_done) in strata-poly for GET /v1/trace and external profilers, plus same-UID Linux Yama prctl(PR_SET_PTRACER_ANY). Default off (engine/src/poly/main.cpp, terminal/serve/server.py)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TSUM",
    "backends": [
     "cuda-hip",
@@ -52244,6 +52858,12 @@
      "line": 72,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 131,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -52359,11 +52979,17 @@
      "line": 91,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 152,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -54055,6 +54681,39 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1541), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VRAM_POOL_PHYSICAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4367,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "strata-poly: opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1); with --vram-pool, sizes the pool and runtime pressure guard from physical free VRAM (cudaMemGetInfo) instead of the Windows DXGI budget; meant for dedicated GPUs that drive no display (default off, engine/src/poly/engine.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

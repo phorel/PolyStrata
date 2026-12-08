@@ -261,6 +261,149 @@ void test_small_card_deadband_avoids_false_panic_shrink() {
     CHECK(d_grow.grow_budget_bytes == 140 * MiB);   // 300 - (128 + 2*16) = 140 MiB
 }
 
+void test_vpool_claim_step_dxgi_vs_physical() {
+    // Issue #534 scenario: 8188 MiB display-less dGPU (e.g. RTX 4060 Laptop with display on iGPU).
+    // Windows DXGI reports a 7188 MiB budget; model + dense weights already occupy 3260 MiB (cuda_free = 4928 MiB).
+    // With reserve = 256 MiB, default DXGI budget stops at 7188 - 3260 - 256 = 3672 MiB;
+    // opt-in physical mode claims up to 4928 - 256 = 4672 MiB (+1000 MiB) while strictly keeping 256 MiB free.
+    auto simulate_claim = [](bool ignore_dxgi, uint64_t initial_cuda_free, uint64_t dxgi_budget,
+                             uint64_t initial_dxgi_usage, uint64_t margin, uint64_t limit) -> uint64_t {
+        constexpr uint64_t kPage = 2 * MiB;
+        constexpr uint64_t kStep = 256 * MiB;
+        uint64_t pool = 0;
+        uint64_t cuda_free = initial_cuda_free;
+        uint64_t dxgi_usage = initial_dxgi_usage;
+        for (int iter = 0; iter < 128; ++iter) {
+            VpoolClaimStepInput in{};
+            in.ignore_dxgi_budget = ignore_dxgi;
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = dxgi_budget;
+            in.dxgi_usage_bytes = dxgi_usage;
+            in.cuda_free_bytes = cuda_free;
+            in.margin_bytes = margin;
+            in.page_bytes = kPage;
+            in.step_bytes = kStep;
+            in.current_pool_bytes = pool;
+            in.limit_bytes = limit;
+            const uint64_t room = compute_vpool_claim_step(in);
+            if (room == 0) break;
+            CHECK(room <= kStep);
+            const uint64_t got = (room / kPage) * kPage;
+            CHECK(got >= kPage);
+            CHECK(got <= cuda_free);
+            pool += got;
+            cuda_free -= got;
+            dxgi_usage += got;
+        }
+        // Physical margin invariant must ALWAYS hold in both modes.
+        CHECK(cuda_free >= margin);
+        CHECK(pool <= limit);
+        return pool;
+    };
+
+    const uint64_t model_limit = 19374 * MiB;
+    const uint64_t dxgi_claimed =
+        simulate_claim(/*ignore_dxgi=*/false, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, model_limit);
+    // Exact match to Issue #534 log: 7188 - 3260 - 256 = 3672 MiB claimed under DXGI budget.
+    CHECK(dxgi_claimed == 3672 * MiB);
+
+    const uint64_t phys_claimed =
+        simulate_claim(/*ignore_dxgi=*/true, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, model_limit);
+    // Physical mode claims 4928 - 256 = 4672 MiB (+1000 MiB over DXGI), leaving exact 256 MiB physical margin.
+    CHECK(phys_claimed == 4672 * MiB);
+    CHECK(phys_claimed == dxgi_claimed + 1000 * MiB);
+
+    // Model limit smaller than physical free caps the claim even in physical mode.
+    const uint64_t capped_claimed =
+        simulate_claim(/*ignore_dxgi=*/true, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, 1024 * MiB);
+    CHECK(capped_claimed == 1024 * MiB);
+
+    // Exact page boundary: cuda_free == margin + page returns 0; margin + 2*page returns 2*page.
+    VpoolClaimStepInput edge{};
+    edge.ignore_dxgi_budget = true;
+    edge.cuda_free_bytes = 258 * MiB;   // == margin (256) + page (2)
+    edge.margin_bytes = 256 * MiB;
+    edge.page_bytes = 2 * MiB;
+    edge.step_bytes = 256 * MiB;
+    edge.limit_bytes = 4096 * MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 260 * MiB;   // margin (256) + 4 MiB -> claims 4 MiB, leaves 256 MiB
+    CHECK(compute_vpool_claim_step(edge) == 4 * MiB);
+
+    edge.cuda_free_bytes = 256 * MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 100 * MiB;   // below margin
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 2000 * MiB;
+    edge.margin_bytes = std::numeric_limits<uint64_t>::max() - MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.margin_bytes = 256 * MiB;
+    edge.page_bytes = 0;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+}
+
+void test_evaluate_vram_budget_ignore_dxgi_physical_mode() {
+    // Issue #534 runtime guard: once physical pool fills above DXGI budget (7930 MiB > 7188 MiB),
+    // default mode would immediately ShrinkAndFree back to DXGI budget; opt-in physical mode holds
+    // while physical cuda_free stays above margin, still shrinks on real physical VRAM pressure,
+    // and recovers when physical cuda_free returns.
+    VramBudgetConfig default_cfg{};
+    default_cfg.wddm_active = true;
+    default_cfg.reserve_bytes = 128 * MiB;
+    default_cfg.grow_reserve_bytes = 256 * MiB;
+    default_cfg.wddm_floor_bytes = 128 * MiB;
+    default_cfg.arena_hysteresis_bytes = 64 * MiB;
+    default_cfg.ignore_dxgi_budget = false;
+
+    VramBudgetConfig phys_cfg = default_cfg;
+    phys_cfg.ignore_dxgi_budget = true;
+
+    VramBudgetSnapshot over_dxgi{};
+    over_dxgi.dxgi_valid = true;
+    over_dxgi.dxgi_budget_bytes = 7188 * MiB;
+    over_dxgi.dxgi_usage_bytes = 7930 * MiB;   // 742 MiB over DXGI budget
+    over_dxgi.cuda_free_bytes = 200 * MiB;     // healthy physical headroom (>= 128 MiB shrink floor)
+    over_dxgi.kv_step_bytes = 16 * MiB;
+
+    const VramPressureDecision d_def = evaluate_vram_budget(default_cfg, over_dxgi);
+    CHECK(d_def.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d_def.can_cover_need);
+    CHECK(d_def.shrink_target_bytes == 870 * MiB);   // 7930 + 128 - 7188
+
+    const VramPressureDecision d_phys_hold = evaluate_vram_budget(phys_cfg, over_dxgi);
+    CHECK(d_phys_hold.action == VramPressureAction::Hold);
+    CHECK(d_phys_hold.can_cover_need);
+
+    // Real physical VRAM pressure (another process takes 120 MiB on the dGPU) still triggers ShrinkAndFree.
+    VramBudgetSnapshot phys_pressure = over_dxgi;
+    phys_pressure.cuda_free_bytes = 80 * MiB;   // below 128 MiB floor
+    const VramPressureDecision d_phys_shrink = evaluate_vram_budget(phys_cfg, phys_pressure);
+    CHECK(d_phys_shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d_phys_shrink.can_cover_need);
+    CHECK(d_phys_shrink.shrink_target_bytes == 48 * MiB);   // 128 - 80
+
+    // KV growth covered from vpool_ handles succeeds in physical mode even while dxgi_usage > dxgi_budget.
+    VramBudgetSnapshot kv_from_pool = over_dxgi;
+    kv_from_pool.vpool_bytes = 128 * MiB;
+    kv_from_pool.extra_need_bytes = 64 * MiB;
+    const VramPressureDecision d_kv_def = evaluate_vram_budget(default_cfg, kv_from_pool);
+    CHECK(!d_kv_def.can_cover_need);
+    const VramPressureDecision d_kv_phys = evaluate_vram_budget(phys_cfg, kv_from_pool);
+    CHECK(d_kv_phys.can_cover_need);
+    CHECK(d_kv_phys.action != VramPressureAction::ShrinkAndFree);
+
+    // Physical headroom recovery allows GrowCache even while dxgi_usage remains above dxgi_budget.
+    VramBudgetSnapshot phys_recover = over_dxgi;
+    phys_recover.cuda_free_bytes = 400 * MiB;   // > 256 + 2*16 + 64 = 352 MiB
+    const VramPressureDecision d_phys_grow = evaluate_vram_budget(phys_cfg, phys_recover);
+    CHECK(d_phys_grow.action == VramPressureAction::GrowCache);
+    CHECK(d_phys_grow.grow_budget_bytes == 112 * MiB);   // 400 - (256 + 32)
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +414,8 @@ int main() {
     test_kv_step_and_overflow_safety();
     test_separate_grow_reserve_honored_over_shrink_cap();
     test_small_card_deadband_avoids_false_panic_shrink();
+    test_vpool_claim_step_dxgi_vs_physical();
+    test_evaluate_vram_budget_ignore_dxgi_physical_mode();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

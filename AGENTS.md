@@ -41,6 +41,13 @@ backend compatible.
   packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
+- **Zero-byte diff on the Strata project's core.** Keep upstream [Strata](https://github.com/Niko1221/Strata) core engine
+  files byte-identical (0-byte diff) so merges from upstream stay clean: do not edit `engine/src/` outside
+  `engine/src/poly/`, `engine/include/`, or upstream `strata` core files in `engine/cmake/`, `engine/metal/`, or
+  `engine/sycl/`. Fixes for the upstream `strata` core go to [Strata](https://github.com/Niko1221/Strata)
+  first and come here on the next merge. Put PolyStrata and `strata-poly` changes in `engine/src/poly/` (and
+  `engine/cmake/strata_poly.cmake`), PolyStrata's `strata-poly` paths in `engine/metal/` and `engine/sycl/`,
+  `terminal/`, and `docs/`.
 - Text taken from the Strata project names that project. After merging from it,
   `python terminal/tools/polystrata_names.py` writes PolyStrata again; its first lines say what it leaves alone.
 - Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,
@@ -64,6 +71,9 @@ follow it whether a person or an agent writes the text. The short version:
 - One problem per pull request. Lead with the problem and the result, then the approach, then the validation
   (passed, failed and not run, kept apart) and the limits.
 - A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
+- Keep a 0-byte diff against the Strata project's core files; put `strata-poly` changes in `engine/src/poly/`,
+  `engine/metal/`, `engine/sycl/`, `terminal/`, and `docs/`, and send upstream `strata` core fixes to
+  [Strata](https://github.com/Niko1221/Strata) first.
 - Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
 - Change a default only where you measured it faster, and show the numbers with what they were measured on.
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as

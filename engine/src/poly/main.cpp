@@ -49,6 +49,8 @@
 #endif
 #include <windows.h>
 #undef far   // a word of this file's
+#elif defined(__linux__)
+#include <sys/prctl.h>
 #endif
 
 #include "strata/core/vision_shm.hpp"
@@ -68,6 +70,47 @@ using strata::poly::Options;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+int64_t unix_ms_now() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool env_flag_truthy(const char* name) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return false;
+    std::string v(raw);
+    for (char& c : v) c = (char) std::tolower((unsigned char) c);
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const strata::poly::Stats& cur,
+                       const strata::poly::Stats& prev, const char* extra_fields) {
+    const int64_t gpu_exp = std::max<int64_t>(0, cur.gpu_experts - prev.gpu_experts);
+    const int64_t cpu_exp = std::max<int64_t>(0, cur.cpu_experts - prev.cpu_experts);
+    const int64_t tmac_exp = std::max<int64_t>(0, cur.tmac_cpu_experts - prev.tmac_cpu_experts);
+    const int64_t b_cached = std::max<int64_t>(0, cur.batch_cached - prev.batch_cached);
+    const int64_t b_staged = std::max<int64_t>(0, cur.batch_staged - prev.batch_staged);
+    const int64_t swapped = std::max<int64_t>(0, cur.swapped_experts - prev.swapped_experts);
+    const int64_t a_sent = std::max<int64_t>(0, cur.ahead_sent - prev.ahead_sent);
+    const int64_t a_used = std::max<int64_t>(0, cur.ahead_used - prev.ahead_used);
+    const int64_t htod_b = std::max<int64_t>(0, cur.htod_bytes - prev.htod_bytes);
+    const int64_t htod_n = std::max<int64_t>(0, cur.htod_count - prev.htod_count);
+    const double cpu_ms = std::max(0.0, cur.cpu_ms - prev.cpu_ms);
+    const double rw_ms = std::max(0.0, cur.route_wait_ms - prev.route_wait_ms);
+    const double sw_ms = std::max(0.0, cur.stage_wait_ms - prev.stage_wait_ms);
+    std::printf(
+        "TTRACE {\"kind\":\"%s\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
+        "\"gpu_experts\":%lld,\"cpu_experts\":%lld,\"tmac_cpu_experts\":%lld,"
+        "\"batch_cached\":%lld,\"batch_staged\":%lld,\"swapped_experts\":%lld,"
+        "\"ahead_sent\":%lld,\"ahead_used\":%lld,\"htod_bytes\":%lld,\"htod_count\":%lld,"
+        "\"cpu_ms\":%.2f,\"route_wait_ms\":%.2f,\"stage_wait_ms\":%.2f%s%s}\n",
+        kind, (long long) ts_ms, dur_ms, (long long) gpu_exp, (long long) cpu_exp, (long long) tmac_exp,
+        (long long) b_cached, (long long) b_staged, (long long) swapped, (long long) a_sent, (long long) a_used,
+        (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms,
+        (extra_fields && *extra_fields) ? "," : "", extra_fields ? extra_fields : "");
+}
 
 // serve() saves the experts' use after its first answer and then after an answer when the last save is this long
 // ago, and not only when it is told to quit: a server that is ended on Windows takes its engine with it at once.
@@ -461,6 +504,7 @@ struct Session {
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
+    bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
@@ -537,6 +581,13 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
+        const double resume_ms = ms_since(t0);
+        if (trace_events && r.resume > 0) {
+            std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
+                        "\"reused\":%lld,\"prompt_tokens\":%lld}\n",
+                        (long long) unix_ms_now(), resume_ms, (long long) r.resume, (long long) n);
+            std::fflush(stdout);
+        }
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -639,6 +690,25 @@ struct Session {
         }
 
         t0 = Clock::now();
+        Clock::time_point dec_win_t0 = t0;
+        strata::poly::Stats dec_win_st = trace_events ? engine.stats() : strata::poly::Stats{};
+        int64_t dec_win_tok0 = 0;
+        const auto flush_decode_window = [&](bool force) {
+            if (!trace_events) return;
+            const double wms = ms_since(dec_win_t0);
+            const int64_t dtok = r.produced - dec_win_tok0;
+            if (!force && wms < 250.0) return;
+            if (dtok <= 0) return;
+            const strata::poly::Stats cur = engine.stats();
+            char extra[96];
+            std::snprintf(extra, sizeof(extra), "\"tokens\":%lld,\"total_generated\":%lld",
+                          (long long) dtok, (long long) r.produced);
+            emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, dec_win_st, extra);
+            std::fflush(stdout);
+            dec_win_t0 = Clock::now();
+            dec_win_st = cur;
+            dec_win_tok0 = r.produced;
+        };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         if (look) {
@@ -654,6 +724,7 @@ struct Session {
         const auto show = [&](int32_t t) {
             on_token(t);
             ++r.produced;
+            flush_decode_window(false);
             history.push_back(t);
             if (look) repeats.append(t);
             if (is_eos(t)) r.finish = "stop";
@@ -781,6 +852,7 @@ struct Session {
                 }
             }
         }
+        flush_decode_window(true);
         r.decode_ms = ms_since(t0);
         return r;
     }
@@ -1836,6 +1908,9 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
+                strata::poly::Stats pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
+                Clock::time_point pp_chunk_t0 = Clock::now();
+                int64_t pp_prev_at = 0;
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -1846,8 +1921,28 @@ int serve(Session& ss) {
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
                             resume = at;
+                            pp_prev_at = at;
+                            if (ss.trace_events) {
+                                pp_prev_st = engine.stats();
+                                pp_chunk_t0 = Clock::now();
+                            }
                             std::printf("RESUME %lld\n", (long long) at);
                         } else {
+                            if (ss.trace_events) {
+                                const strata::poly::Stats cur = engine.stats();
+                                const double dms = ms_since(pp_chunk_t0);
+                                const int64_t dtok = std::max<int64_t>(0, at - pp_prev_at);
+                                char extra[160];
+                                std::snprintf(extra, sizeof(extra),
+                                              "\"tokens_done\":%lld,\"tokens_total\":%lld,"
+                                              "\"chunk_tokens\":%lld,\"reused\":%lld",
+                                              (long long) at, (long long) total, (long long) dtok,
+                                              (long long) resume);
+                                emit_ttrace_stats("prefill_chunk", unix_ms_now(), dms, cur, pp_prev_st, extra);
+                                pp_prev_st = cur;
+                                pp_chunk_t0 = Clock::now();
+                                pp_prev_at = at;
+                            }
                             std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
                                         ms > 0.0 ? 1000.0 * (double) (at - resume) / ms : 0.0);
                         }
@@ -1889,6 +1984,15 @@ int serve(Session& ss) {
         // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
         //      <experts from VRAM> <experts> <RAM blobs> <file blobs> <file MB> <prompt tokens read> <offloaded>
         const strata::poly::Stats& now = engine.stats();
+        if (ss.trace_events) {
+            char extra[256];
+            std::snprintf(extra, sizeof(extra),
+                          "\"prompt_tokens\":%lld,\"reused\":%lld,\"prompt_read\":%lld,"
+                          "\"prompt_ms\":%.2f,\"generated\":%lld,\"decode_ms\":%.2f,\"finish\":\"%s\"",
+                          (long long) n, (long long) r.resume, (long long) r.read, r.prompt_ms,
+                          (long long) r.produced, r.decode_ms, r.finish ? r.finish : "");
+            emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
+        }
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
@@ -2154,6 +2258,9 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
+                 "                         metadata-stripped split the loader cannot derive from the\n"
+                 "                         split metadata (each named file is opened as a shard)\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -2165,6 +2272,10 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
+                 "  --vram-pool-physical   opt-in, with --vram-pool: size the pool and runtime pressure guard from\n"
+                 "                         physical free VRAM (cudaMemGetInfo) rather than the Windows DXGI budget\n"
+                 "                         (also STRATA_VRAM_POOL_PHYSICAL=1); meant for dedicated GPUs that drive no\n"
+                 "                         display (default off)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -2210,12 +2321,16 @@ void usage() {
                  "  --basinkv-cap N        BasinKV max cold blocks admitted per KV head per step, 1..64 (default 8)\n"
                  "  --basinkv-index M      BasinKV GPU block index: quest (INT8 shrunk-box, default) or sphere (INT4 WHT)\n"
                  "  --basinkv-kv-quant Q   BasinKV host KV storage format: int8 (default) or wht_int4\n"
+                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
+                 "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
                  "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
                  "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads, a ~100 MB\n"
                  "                         row cache, SSD keep-alive) in place of a host map of its file; not on Metal\n"
+                 "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
+                 "                         this GGUF instead of the model shards (format and width read from the file)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
@@ -2255,7 +2370,10 @@ void usage() {
                  "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
                  "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
                  "                         to two layers' experts, and the next layer's are copied while a layer is\n"
-                 "                         multiplied (default 0; also STRATA_POLY_STAGE_NEXT=1)\n"
+                 "                         multiplied; without it, a read's layer copies the next layer's experts\n"
+                 "                         behind its last batch, gathered meanwhile into pinned memory where there is\n"
+                 "                         no pinned copy of them (about 2x the staging buffer of RAM) (default 0;\n"
+                 "                         also STRATA_POLY_STAGE_NEXT=1)\n"
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"
                  "                         most a layer's experts, two with --stage-next 1) with VRAM the expert cache\n"
                  "                         lends it until the answer starts (default 2048 with the 128 MiB --stage-mib\n"
@@ -2397,6 +2515,7 @@ int main(int argc, char** argv) {
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
+    bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -2409,6 +2528,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") o.model = val();
+        else if (a == "--shard") o.shards.push_back(val());
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -2426,6 +2546,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
+        else if (a == "--vram-pool-physical") o.vram_pool_physical = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
@@ -2436,6 +2557,7 @@ int main(int argc, char** argv) {
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
+        else if (a == "--trace-events") want_trace_events = true;
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
@@ -2444,6 +2566,7 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") o.basinkv_index = val();
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
+        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;
@@ -2465,6 +2588,7 @@ int main(int argc, char** argv) {
             o.basinkv_beta = x;
         }
         else if (a == "--ple-direct") o.ple_direct = true;
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
@@ -2568,13 +2692,26 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else {
-            if (a != "--help" && a != "-h") std::fprintf(stderr, "strata-poly: unknown option %s\n", a.c_str());
-            usage();
+            if (a == "--help" || a == "-h") {
+                usage();
+                return 2;
+            }
+            std::fprintf(stderr, "strata-poly: unknown option %s (run with --help to list supported options)\n", a.c_str());
             return 2;
         }
     }
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
-        usage();
+        if (argc <= 1) {
+            usage();
+            return 2;
+        }
+        if (o.model.empty()) {
+            std::fprintf(stderr, "strata-poly: missing --model FILE.gguf (run with --help for usage)\n");
+        } else if (!want_serve && ids.empty()) {
+            std::fprintf(stderr, "strata-poly: pass --serve or --tokens ID,ID,... (run with --help for usage)\n");
+        } else {
+            std::fprintf(stderr, "strata-poly: --max-new must be at least 1\n");
+        }
         return 2;
     }
     if (o.batch < 0 || o.batch > 16 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
@@ -2583,6 +2720,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+#if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)
+    if (want_trace_events) (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     // The cache moves between prompts too, --expert-swaps 0 or not: it takes a prompt's buffers between reads
@@ -2695,6 +2835,7 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+        ss.trace_events = want_trace_events;
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);

@@ -82,6 +82,14 @@ cache. A prompt's rows then come from the SSD while it is read: on a Windows PC 
 about 3.4 times slower than with the map (PR #440's report), so it is not the default. Apple Silicon always keeps the
 map (its gathers need no copy at all).
 
+With `--ple-direct` the reader also reads ahead on Linux (`STRATA_QWEN4_PLE_AHEAD=0` turns it off; on Windows it is
+off by default and `STRATA_QWEN4_PLE_AHEAD=1` turns it on): a verify window's rows are asked for while its guesses are
+drafted, and a prompt's rows in chunks of 1,024 tokens up to 4,096 tokens ahead of the call being read. On an RTX 4060
+Laptop 8 GB with an RS1D0TSSD710 SSD and UD-IQ4_XS, `--kv q8_0`, decode went from 82.88 ± 2.86 to 86.05 ± 1.00
+tokens/s (6 interleaved runs, 500 tokens) and a 6,000-token prompt from 1,088.7 to 1,138.7 tokens/s (frozen experts),
+the same tokens. The reader's reads run on `STRATA_IO_THREADS` threads (16 by default on Linux); 64 read a long prompt
+at 1,012.8 tokens/s against 977.8 with 16 on that SSD.
+
 | Size | Download (GB) | Routed experts (GB) | Dense weights (GB) | PLE table (GB) | Estimated RAM floor (GB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **UD-IQ2_XS** | 24.5 | 10.18 | 2.27 | 11.52 (IQ4_NL) | 16 |
@@ -102,6 +110,32 @@ Optional helper files (all pinned and SHA-256 verified):
 - **DFlash2 drafter:** `model.safetensors` (790,326,352 bytes) + `config.json` (2,072 bytes) from
   [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) commit
   `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`.
+
+## GSQ-RCO builds (--family qwen4-gsq)
+
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) publishes the
+same model in 2-3 bit builds (commit `59927ab1c064e8e822557d052bc92023ec7e26c3`, every file pinned by size and
+SHA-256). Each size is **one file** plus a Q8_0 n-gram table that every size uses. The table is in the repository's
+`ngram/` folder and is the same file as Unsloth's `UD-Q6_K_XL` / `UD-Q8_K_XL` shard 2 (one SHA-256), so setup keeps it
+on the disk once, as `<build>-00002-of-00002.gguf` -- the second file `strata-poly` looks for beside shard 1 -- and
+links it into each size's folder from whichever Qwen4 tier already has it. A first download of it (21,760,487,616
+bytes) comes from `ngram/`. The BF16 table (40,960,917,696 bytes) is pinned but never downloaded.
+
+| Size | File (GB) | Download with the table (GB) | Routed experts (GB) | Dense + embed (GB) | Estimated RAM floor (GB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **IQ2_S** | 13.39 | 35.1 | 10.08 | 3.30 | 16 |
+| **Q2_K_XL** | 14.46 | 36.2 | 11.08 | 3.37 | 20 |
+| **IQ3_XXS** (recommended) | 15.54 | 37.3 | 12.11 | 3.42 | 24 |
+| **IQ3_S** | 16.61 | 38.4 | 13.12 | 3.48 | 32 |
+
+The GPU holds the routed experts it has room for (10.1-13.1 GB at the four sizes) and the rest comes from RAM, so the
+sizes fit 8 GB cards with partial offloading and get faster as VRAM grows. The table stays in RAM beside the OS, as with
+every Qwen4 size. Each build carries its MTP layer inside shard 1 (`blk.40`, `nextn_predict_layers = 1`), so drafting is
+on by default with no extra download; `--drafter dflash2` still works. `IQ2_S`, `Q2_K_XL`, `IQ3_XXS` and `IQ3_S` are
+the IQ2_S / IQ3_XXS / IQ3_S types `strata-poly` dequantizes natively, so no engine change was needed. The model card's
+measured task averages: IQ2_S 95.3%, Q2_K_XL 96.0%, IQ3_XXS 100.2%, IQ3_S 98.4% of the BF16 model.
+
+    python terminal/setup.py --family qwen4-gsq --model IQ3_XXS --yes --no-start
 
 ## Tokenizer, thinking and API behavior
 
@@ -227,6 +261,26 @@ All numbers below were measured directly on `strata-poly` with greedy decoding u
 | Apple M5 Ultra (256 GB, macOS 27.2.1) | Metal | UD-Q4_K_XL | 8K → 256K NIAH | `--no-draft` (FP16 KV) | 1,235.0 (256K) | 63.8 / 77.7 / 92.0 / 87.1 / 75.3 | 100% PASS (8K/32K/64K/128K/256K; 256K `AMBER-4921`) |
 | AMD HIP (not yet measured on hardware) | HIP | — | — | ROCm `10.2.0a20260930` build verified | — | — | Compiled and linked cleanly; not yet run on physical AMD GPU |
 
+## GDN prompt scan on AMD
+
+On HIP a prompt's GDN state scan runs token by token (the chunked `STRATA_GDN_MMA` path is CUDA's). Each wave walks two
+columns of a head's state, 8 to a block, where it walked one, 32 to a block: the two walks interleave and share the
+token's query and key reads, and each column's arithmetic is the same, so the result is the same bits. On an RX 5700 XT
+(Windows 11, ROCm 7.2, UD-IQ4_XS, a 6,000-token prompt) the scans of the 30 GDN layers took 386 to 405 ms, against 769.
+`STRATA_GDN_PAIR=0` keeps the one-column kernel.
+
+## RX 5700 / 5700 XT (gfx1010)
+
+Measured on an RX 5700 XT 8 GB (Windows 11, ROCm 7.2, Ryzen 5 3600X, 32 GB) with UD-IQ4_XS and
+`--max-context 262144 --kv q8_0 --threads 8 --vram-pool --vram-reserve-mib 384 --ram-experts-mib -1 --expert-profile …`,
+a 6,000-token prompt.
+
+- A prompt's quantized products (the experts and projections of 32 rows or more) run on the int8 kernel's RDNA2 body,
+  its dot products the SDWA sequence of `STRATA_AMD_COMMUNITY_TUNING`'s change 1, where gfx1010 dequantized each matrix
+  to halves for a rocBLAS product: 206 -> 451 tokens/s (the experts' share of the read 28.7 -> 6.1 s). The activations
+  are int8 a 32 values, as on every other card with the kernel. `STRATA_PF_I8MMA=0` or
+  `STRATA_AMD_COMMUNITY_TUNING=0` keeps the halves.
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a
@@ -239,3 +293,31 @@ three runs each, the same tokens in every run): 1,040 tokens/s with `--stage-rin
 `--stage-ring 1 --stage-next 1`, where the row tables of a prompt call go to the card by a kernel
 (`STRATA_QWEN4_KERNEL_TABLES`, on by default); without that, the tables' own copy waits behind the next layer's
 experts and `--stage-next` stays off. A 6,000-token prompt (six calls) reads as with the ring alone.
+
+Without the ring, `--stage-next 1` copies a read's next layer's experts (the ones that go ahead of the routing) into
+the staging buffer on the upload stream behind each layer's last call, so the next layer's first call finds them and
+the copy runs while that layer's attention or recurrent part is computed. Where the experts have no pinned copy (HIP,
+and Windows without `STRATA_POLY_MIRROR=1`), a thread gathers them into one of two pinned buffers the size of the
+staging buffer while the layer before is multiplied; without it the engine's thread made that copy itself, about 45 ms
+a layer on an RX 5700 XT, with the card idle. On that card (Windows 11, ROCm 7.2, Ryzen 5 3600X, 32 GB; UD-IQ4_XS,
+`--kv q8_0 --vram-pool --vram-reserve-mib 384 --ram-experts-mib -1`, 262K context, a 6,000-token prompt, three
+interleaved runs each) the prompt read at 493.3 to 493.8 tokens/s without it and 551.8 to 552.6 with it, the same
+tokens out. On an RTX 4060 (Linux, a pinned copy of the experts) the same prompt read as fast either way.
+
+## Long prompts: the sparse-attention indexer
+
+Past 2,048 tokens every attention layer scores each prompt token against every pooled 4-token block before it (the
+QSA indexer) and keeps the best 512 blocks. That work grows with the square of the prompt: at 158K tokens it was the
+largest single cost of a prompt. Two kernels, on by default, give the same scores and the same selection, bit for bit
+(`poly_qwen4_test`: `qsa_score_bits`, `qsa_topk_bits`): the scoring kernel takes 32 tokens against 64 blocks from
+shared memory at a time instead of reading every block once a token, and the top-k reads its scores coalesced.
+`STRATA_QSA_TILED=0` keeps the kernels before them. Measured with a 157,755-token prompt (UD-IQ4_XS, `--kv q8_0`,
+`--vram-pool`, 16 tokens generated, the same tokens either way):
+
+| Card | Indexer score + top-k before | after | Prompt before | after |
+|---|---|---|---|---|
+| RTX 4060 (8 GB, Linux, CUDA) | 42.7 s | 18.1 s | 1,085.7 tok/s | 1,309.2 tok/s (+20.6%) |
+| RX 5700 XT (8 GB, Windows, HIP) | 104.3 s | 30.4 s | 462.6 tok/s | 589.5 tok/s (+27.4%) |
+
+The times are by the host's clock after a synchronize at each step (`STRATA_Q4_KTIME=3`, a test build), so the prompt
+speeds are a little below a normal run's. Prompts under 2,048 tokens do not use the indexer and are unchanged.

@@ -32,6 +32,7 @@ struct VramBudgetConfig {
     uint64_t arena_hysteresis_bytes = kDefaultArenaHysteresisBytes;
     int64_t poll_interval_ms = kDefaultVramPollIntervalMs;
     bool wddm_active = false;
+    bool ignore_dxgi_budget = false;  // opt-in (--vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): ignore DXGI budget
 };
 
 struct VramBudgetSnapshot {
@@ -72,12 +73,13 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
 
     // Unmapped vpool_ handles are already allocated from CUDA free VRAM, so only the shortfall beyond vpool_bytes
     // reduces cuda_free_bytes; however cuMemMap on Windows WDDM commits into DXGI CurrentUsage up to extra_need_bytes.
+    const bool use_dxgi = snap.dxgi_valid && !cfg.ignore_dxgi_budget;
     const uint64_t from_vpool = std::min(snap.vpool_bytes, snap.extra_need_bytes);
     const uint64_t cuda_new_need = vram_saturating_sub(snap.extra_need_bytes, from_vpool);
 
     const uint64_t dxgi_req = vram_saturating_add(
         snap.dxgi_usage_bytes, vram_saturating_add(base_margin, snap.extra_need_bytes));
-    const uint64_t dxgi_over = snap.dxgi_valid ? vram_saturating_sub(dxgi_req, snap.dxgi_budget_bytes) : 0;
+    const uint64_t dxgi_over = use_dxgi ? vram_saturating_sub(dxgi_req, snap.dxgi_budget_bytes) : 0;
 
     const uint64_t cuda_req = vram_saturating_add(base_margin, cuda_new_need);
     const uint64_t cuda_over = vram_saturating_sub(cuda_req, snap.cuda_free_bytes);
@@ -97,9 +99,9 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     const uint64_t keep_with_slack = vram_saturating_add(grow_margin, slack);
 
     const uint64_t dxgi_headroom =
-        snap.dxgi_valid ? vram_saturating_sub(snap.dxgi_budget_bytes,
-                                              vram_saturating_add(snap.dxgi_usage_bytes, keep_with_slack))
-                        : std::numeric_limits<uint64_t>::max();
+        use_dxgi ? vram_saturating_sub(snap.dxgi_budget_bytes,
+                                       vram_saturating_add(snap.dxgi_usage_bytes, keep_with_slack))
+                 : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
     const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, keep_with_slack);
     const uint64_t headroom = std::min(dxgi_headroom, cuda_headroom);
@@ -114,6 +116,39 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
         d.action = VramPressureAction::Hold;
     }
     return d;
+}
+
+struct VpoolClaimStepInput {
+    bool ignore_dxgi_budget = false;  // opt-in: size from physical cudaMemGetInfo free VRAM, ignoring DXGI budget
+    bool dxgi_valid = false;
+    uint64_t dxgi_budget_bytes = 0;
+    uint64_t dxgi_usage_bytes = 0;
+    uint64_t cuda_free_bytes = 0;
+    uint64_t margin_bytes = 0;
+    uint64_t page_bytes = 0;
+    uint64_t step_bytes = 0;
+    uint64_t current_pool_bytes = 0;
+    uint64_t limit_bytes = 0;
+};
+
+// One claim step for --vram-pool.  Always preserves `margin_bytes` of physical free VRAM (`cuda_free_bytes`) and never
+// exceeds `limit_bytes`.  By default (ignore_dxgi_budget == false), also stays `margin_bytes` under the Windows DXGI
+// budget when `dxgi_valid` is true.  Returns 0 when no further `page_bytes`-sized handle can be claimed safely.
+inline uint64_t compute_vpool_claim_step(const VpoolClaimStepInput& in) {
+    if (in.page_bytes == 0 || in.step_bytes == 0) return 0;
+    const uint64_t keep = vram_saturating_add(in.margin_bytes, in.page_bytes);
+    if (in.cuda_free_bytes <= keep) return 0;
+    if (vram_saturating_add(in.current_pool_bytes, in.page_bytes) > in.limit_bytes) return 0;
+    const uint64_t cuda_room = in.cuda_free_bytes - in.margin_bytes;
+    const uint64_t cap_room = in.limit_bytes - in.current_pool_bytes;
+    uint64_t room = std::min({cuda_room, in.step_bytes, cap_room});
+    if (!in.ignore_dxgi_budget && in.dxgi_valid) {
+        const uint64_t dxgi_need = vram_saturating_add(in.dxgi_usage_bytes, keep);
+        if (in.dxgi_budget_bytes <= dxgi_need) return 0;
+        const uint64_t dxgi_room = in.dxgi_budget_bytes - in.dxgi_usage_bytes - in.margin_bytes;
+        room = std::min(room, dxgi_room);
+    }
+    return room < in.page_bytes ? 0 : room;
 }
 
 class VramBudgetRateLimiter {

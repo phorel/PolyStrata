@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <deque>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::poly {
@@ -86,6 +88,7 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
 #if !defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
+    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
@@ -103,7 +106,8 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
-    size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
+    size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
+    size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
@@ -236,6 +240,13 @@ private:
     };
 
     bool basinkv_on() const { return opt_.basinkv; }
+    /// --basinkv-qsa: BasinKV selects trunk blocks with the model's own QSA indexer instead of Quest/Sphere.
+    bool basinkv_qsa_on() const { return opt_.basinkv && opt_.basinkv_qsa; }
+    /// True when layer `il` uses Qwen4's own QSA indexer under BasinKV (excludes the MTP draft block `blk.40`).
+    bool layer_uses_basinkv_qsa(int il) const {
+        return basinkv_qsa_on() && il >= 0 && il < n_layer_ && il < (int) blocks_.size() &&
+               blocks_[(size_t) il].idx_block > 0;
+    }
     bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
@@ -272,6 +283,20 @@ private:
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
+    /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
+    /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
+    /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
+    void ple_read_ahead(int32_t token, int64_t pos);
+    /// Waits for the reads ple_read_ahead() asked for (before the window's own read, and before the reader closes).
+    void ple_drain_ahead();
+    /// A prompt's rows read ahead (read_begins()): the chunks from ple_pr_next_ up to `to` (positions) asked for.
+    void ple_prompt_issue(int64_t to);
+    /// Waits for the prompt chunks that start before `end` (all of them: INT64_MAX).
+    void ple_prompt_drain(int64_t end);
+    /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
+    void ple_ahead_reset();
+#endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -288,6 +313,7 @@ private:
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
+    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
@@ -340,10 +366,35 @@ private:
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
+    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
+    size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
+    size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
 #if !defined(STRATA_GPU_METAL)
+    static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
+    std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
+    strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
+    int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
+    int ple_ahead_n_ = 0;                                        ///< tickets out
+    int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
+    bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
+    struct PleChunk {
+        int64_t p0 = 0;                           ///< its first position
+        strata::ngram::PleReader::Ticket tk;
+        std::vector<uint8_t> raw;                 ///< the reads' landing place
+    };
+    static constexpr int kPleChunk = 1024;        ///< a prompt's tokens a chunk of reads (read_begins())
+    static constexpr int kPleAheadToks = 4096;    ///< a prompt's tokens asked for ahead of the call being read
+    std::deque<PleChunk> ple_pr_;                 ///< a prompt's chunks asked for and not yet waited for (a deque: the
+                                                  ///< reader writes into their `raw` while more are added)
+    std::vector<int32_t> ple_pr_tok_;             ///< the read's tokens (images as ple_img_), from ple_pr_pos0_
+    int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
+    int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
+    std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
+    /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
+    /// (ple_ahead_raw_, ple_pr_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
 #endif
-    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -420,6 +471,10 @@ private:
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
     bool in_keep_replay_ = false;
+    // --basinkv-qsa: block selection from the model's own QSA indexer (trunk layers only; per-layer reduced score
+    // planes live inside BasinKvPool so background selection across layers never aliases)
+    float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
+    int basin_bscore_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;

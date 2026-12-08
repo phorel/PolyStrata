@@ -3299,6 +3299,93 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
     gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
 }
 
+// gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
+// interleave, and they share the token's query and key reads.  Each column's products and sums are gdn_state_reg_body's,
+// in its order, so the result is the same bits.  On an RX 5700 XT (HIP, gfx1010) Qwen4-35B-A3B's 30 GDN layers' scans of
+// a 6,000-token prompt took 386-405 ms with two columns a warp and 8 a block, 769 ms with one and 32 (gdn_step_impl()).
+template <int PER, int NC>
+__global__ void __launch_bounds__(1024)
+gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+                       float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
+                       float* __restrict__ snap, size_t stride, unsigned snaps) {
+    const int nw = int(blockDim.x / WARP), per_head = dim / (NC * nw);
+    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((blockIdx.x % per_head) * nw + int(threadIdx.x / WARP)) * NC;   // this warp's columns: j .. j + NC - 1
+    const int lane = threadIdx.x & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
+    const size_t mine = (size_t(h) * dim + j) * dim;   // column u's state at mine + u * dim
+    float c[NC][PER];
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[u][k] = s[mine + size_t(u) * dim + lane + k * WARP];
+    float qa[PER], ka[PER], va[NC], da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float* v, float& dc, float& sh) {
+        const float* x = qkv + size_t(row) * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[size_t(hk) * dim + lane + k * WARP];
+            kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+        }
+#pragma unroll
+        for (int u = 0; u < NC; ++u) v[u] = x[2 * keys + size_t(h) * dim + j + u];
+        dc = decay[size_t(row) * n_head + h];
+        sh = share[size_t(row) * n_head + h];
+    };
+#pragma unroll
+    for (int u = 0; u < NC; ++u) va[u] = 0.0f;
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb[NC], db = 0.0f, sb = 0.0f;
+#pragma unroll
+        for (int u = 0; u < NC; ++u) vb[u] = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) {
+            sk[u] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) sk[u] = __fmaf_rn(__fmul_rn(da, c[u][k]), ka[k], sk[u]);
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)   // warp_sum() of each, interleaved
+#pragma unroll
+            for (int u = 0; u < NC; ++u) sk[u] += __shfl_xor_sync(0xffffffff, sk[u], o, WARP);
+        float d[NC], ov[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) d[u] = __fmul_rn(__fsub_rn(va[u], sk[u]), sa), ov[u] = 0.0f;
+        float* m = snap_of(snap, stride, snaps, row);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int i = lane + k * WARP;
+#pragma unroll
+            for (int u = 0; u < NC; ++u) {
+                const float n = __fmaf_rn(da, c[u][k], __fmul_rn(ka[k], d[u]));
+                c[u][k] = n;
+                if (m) m[mine + size_t(u) * dim + i] = n;
+                ov[u] = __fmaf_rn(n, qa[k], ov[u]);
+            }
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) ov[u] += __shfl_xor_sync(0xffffffff, ov[u], o, WARP);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) out[size_t(row) * d_inner + size_t(h) * dim + j + u] = ov[u];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) va[u] = vb[u];
+        da = db, sa = sb;
+    }
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) s[mine + size_t(u) * dim + lane + k * WARP] = c[u][k];
+}
+
+
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
 template <int PER>
@@ -5563,6 +5650,12 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
+    static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
+#else
+    constexpr bool pairs = false;
+#endif
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
@@ -5572,7 +5665,13 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
                                                                           rows, snap, stride, sn); break;
     case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
-    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 4:
+        if (pairs && dim % 16 == 0) {
+            gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
+                                                                                          k_heads, rows, snap, stride, sn);
+            break;
+        }
+        gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
     case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn); break;
