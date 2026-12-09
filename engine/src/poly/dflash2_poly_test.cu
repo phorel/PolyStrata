@@ -66,6 +66,29 @@ struct Rng {
     }
 };
 
+void set_env_var(const char* name, const char* val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val && *val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct ScopedEnv {
+    std::string key;
+    bool had = false;
+    std::string old_val;
+    ScopedEnv(const char* k, const char* v) : key(k) {
+        if (const char* cur = std::getenv(k)) {
+            had = true;
+            old_val = cur;
+        }
+        set_env_var(k, v);
+    }
+    ~ScopedEnv() { set_env_var(key.c_str(), had ? old_val.c_str() : nullptr); }
+};
+
 // Write a minimal safetensors file from named BF16 tensors
 struct StTensor {
     std::string name;
@@ -792,6 +815,7 @@ bool run_synthetic_suite() {
             }
             // Verify head_q4 alone (full vocab, no draft_vocab subset) + verify target d_phead untouched bit-for-bit
             {
+                ScopedEnv env_ft_off("STRATA_POLY_DF2_FUSED_TOPK", "0");
                 DFlash2Drafter df_full;
                 std::string err;
                 DFlash2Drafter::LoadOptions opt;
@@ -823,6 +847,16 @@ bool run_synthetic_suite() {
                     cudaFree(d_taps);
                     return false;
                 }
+                std::vector<int32_t> unfused_tok;
+                std::vector<float> unfused_val;
+                if (!df_full.debug_topk(unfused_tok, unfused_val, err)) {
+                    std::fprintf(stderr, "FAIL full_vocab_head_q4 debug_topk: %s\n", err.c_str());
+                    cudaFree(d_phead);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
                 for (int i = 0; i < 7; ++i) {
                     if (ft[i] != planted_hi[(size_t) i]) {
                         std::fprintf(stderr, "FAIL full_vocab_head_q4 pos %d: got=%d want=%d\n",
@@ -845,9 +879,288 @@ bool run_synthetic_suite() {
                     return false;
                 }
                 std::fprintf(stderr, "[PASS] full_vocab_head_q4: 7/7 high-ID tokens matched, target head 100%% untouched\n");
+
+                // Fused Q4 head + per-CTA top-16 parity (STRATA_POLY_DF2_FUSED_TOPK=1 + STRATA_POLY_DF2_PDL=1)
+                {
+                    ScopedEnv env_ft("STRATA_POLY_DF2_FUSED_TOPK", "1");
+                    ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", "1");
+                    DFlash2Drafter df_fused;
+                    if (!df_fused.load(tmpdir.string(), 0, err, opt) ||
+                        !df_fused.bind_device_embed(d_emb, 0u, ref.V, err) ||
+                        !df_fused.bind_head(d_phead, 0u, ref.V, {}, err) ||
+                        !df_fused.prepare(df_fused.landing(), err) ||
+                        !df_fused.context(d_taps, n_pre, 0, err)) {
+                        std::fprintf(stderr, "FAIL fused_topk setup: %s\n", err.c_str());
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    cudaMemcpy(df_fused.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                               cudaMemcpyHostToDevice);
+                    int32_t ftok[7] = {};
+                    float fprob[7] = {};
+                    if (!df_fused.draft(df_fused.landing(), n_new, n_pre, anchor, ftok, fprob, err)) {
+                        std::fprintf(stderr, "FAIL fused_topk draft: %s\n", err.c_str());
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    std::vector<int32_t> fused_tok;
+                    std::vector<float> fused_val;
+                    if (!df_fused.debug_topk(fused_tok, fused_val, err)) {
+                        std::fprintf(stderr, "FAIL fused_topk debug_topk: %s\n", err.c_str());
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    bool topk_exact = (fused_tok == unfused_tok) && (fused_val.size() == unfused_val.size()) &&
+                                      (std::memcmp(fused_val.data(), unfused_val.data(), fused_val.size() * 4) == 0);
+                    for (int i = 0; i < 7; ++i) topk_exact = topk_exact && (ftok[i] == ft[i]);
+                    if (!topk_exact) {
+                        std::fprintf(stderr, "FAIL: fused Q4 head top-16 mismatch vs unfused!\n");
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    if (!(df_fused.vram_bytes() < df_full.vram_bytes())) {
+                        std::fprintf(stderr, "FAIL: fused Q4 head did not skip logits buffer allocation\n");
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    std::fprintf(stderr, "[PASS] fused Q4 head top-16 + PDL: 112/112 top-k entries bit-exact, "
+                                         "VRAM saved=%llu B\n",
+                                 (unsigned long long) (df_full.vram_bytes() - df_fused.vram_bytes()));
+                }
+
+                // Direct stress test of q4_draft_head_gemv_topk at N=2048, V=4096, ncols=7, n_blocks=16 with exact ties
+                {
+                    constexpr int kN = 2048;
+                    constexpr int64_t kV = 4096;
+                    constexpr int kC = 7;
+                    constexpr int kBlk = 16;
+                    Rng trng(777);
+                    std::vector<float> h_w((size_t) kV * kN);
+                    std::vector<float> h_x((size_t) kC * kN);
+                    for (float& v : h_w) v = trng.uniform(-0.25f, 0.25f);
+                    // Plant exact duplicate rows to test tie-breaking (smaller row ID wins)
+                    std::memcpy(&h_w[(size_t) 2050 * kN], &h_w[(size_t) 17 * kN], (size_t) kN * sizeof(float));
+                    for (float& v : h_x) v = trng.uniform(-0.5f, 0.5f);
+
+                    float *d_w = nullptr, *d_x = nullptr, *d_y = nullptr, *d_cval = nullptr;
+                    int32_t* d_cidx = nullptr;
+                    void *d_q4 = nullptr, *d_act = nullptr;
+                    cudaMalloc(&d_w, h_w.size() * sizeof(float));
+                    cudaMalloc(&d_x, h_x.size() * sizeof(float));
+                    cudaMalloc(&d_y, (size_t) kC * (size_t) kV * sizeof(float));
+                    cudaMalloc(&d_cval, (size_t) kC * kBlk * 16 * sizeof(float));
+                    cudaMalloc(&d_cidx, (size_t) kC * kBlk * 16 * sizeof(int32_t));
+                    cudaMalloc(&d_q4, strata::poly::q4_draft_head_bytes(kN, kV));
+                    cudaMalloc(&d_act, strata::poly::q4_draft_head_act_bytes(kN, kC));
+                    cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                    strata::poly::q4_draft_head_pack(d_w, 0u, kN, kV, nullptr, kV, d_q4, nullptr);
+                    strata::poly::q4_draft_head_gemv(d_q4, d_x, d_act, d_y, kN, kV, kC, 0.75f, nullptr);
+                    strata::poly::q4_draft_head_gemv_topk(d_q4, d_x, d_act, d_cval, d_cidx, kN, kV, kC, kBlk, 0.75f,
+                                                          nullptr);
+                    cudaDeviceSynchronize();
+
+                    std::vector<float> h_y((size_t) kC * (size_t) kV);
+                    std::vector<float> h_cv((size_t) kC * kBlk * 16);
+                    std::vector<int32_t> h_ci((size_t) kC * kBlk * 16);
+                    cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h_cv.data(), d_cval, h_cv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h_ci.data(), d_cidx, h_ci.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+                    bool ok_big = true;
+                    for (int c = 0; c < kC && ok_big; ++c) {
+                        std::vector<int32_t> ref_ids((size_t) kV);
+                        std::iota(ref_ids.begin(), ref_ids.end(), 0);
+                        std::partial_sort(ref_ids.begin(), ref_ids.begin() + 16, ref_ids.end(), [&](int32_t a, int32_t b) {
+                            const float va = h_y[(size_t) c * (size_t) kV + a];
+                            const float vb = h_y[(size_t) c * (size_t) kV + b];
+                            return va != vb ? va > vb : a < b;
+                        });
+                        std::vector<std::pair<float, int32_t>> merged;
+                        merged.reserve(kBlk * 16);
+                        for (int i = 0; i < kBlk * 16; ++i) {
+                            const int32_t id = h_ci[(size_t) c * (kBlk * 16) + i];
+                            if (id >= 0) merged.push_back({h_cv[(size_t) c * (kBlk * 16) + i], id});
+                        }
+                        std::partial_sort(merged.begin(), merged.begin() + 16, merged.end(),
+                                          [](const auto& a, const auto& b) {
+                                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                          });
+                        for (int k = 0; k < 16; ++k) {
+                            const float want_v = h_y[(size_t) c * (size_t) kV + ref_ids[(size_t) k]];
+                            if (merged[(size_t) k].second != ref_ids[(size_t) k] ||
+                                std::memcmp(&merged[(size_t) k].first, &want_v, sizeof(float)) != 0) {
+                                std::fprintf(stderr, "FAIL q4_draft_head_gemv_topk col=%d k=%d: got (%d, %g) want (%d, %g)\n",
+                                             c, k, merged[(size_t) k].second, merged[(size_t) k].first,
+                                             ref_ids[(size_t) k], want_v);
+                                ok_big = false;
+                                break;
+                            }
+                        }
+                    }
+                    cudaFree(d_w);
+                    cudaFree(d_x);
+                    cudaFree(d_y);
+                    cudaFree(d_cval);
+                    cudaFree(d_cidx);
+                    cudaFree(d_q4);
+                    cudaFree(d_act);
+                    if (!ok_big) {
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    std::fprintf(stderr, "[PASS] q4_draft_head_gemv_topk (N=2048, V=4096, C=7, ties): 112/112 bit-exact\n");
+                }
             }
 #endif
             cudaFree(d_phead);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // Test warm_commit() + commit_after() (with extra rejected rows!) vs standard draft() bit-exact parity
+            {
+                ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", "1");
+                DFlash2Drafter df_ref, df_ec;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kQ8_0;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = ref.V;
+                if (!df_ref.load(tmpdir.string(), 0, err, opt) ||
+                    !df_ref.bind_device_embed(d_emb, 0u, ref.V, err) ||
+                    !df_ref.bind_head(d_head, 0u, ref.V, {}, err) ||
+                    !df_ref.prepare(df_ref.landing(), err) ||
+                    !df_ec.load(tmpdir.string(), 0, err, opt) ||
+                    !df_ec.bind_device_embed(d_emb, 0u, ref.V, err) ||
+                    !df_ec.bind_head(d_head, 0u, ref.V, {}, err) ||
+                    !df_ec.prepare(df_ec.landing(), err) ||
+                    !df_ec.warm_commit(err)) {
+                    std::fprintf(stderr, "FAIL early_commit setup/warm: %s\n", err.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                if (!df_ref.context(d_taps, n_pre, 0, err) || !df_ec.context(d_taps, n_pre, 0, err)) {
+                    std::fprintf(stderr, "FAIL early_commit context: %s\n", err.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                // Reference: commit n_new rows inside draft()
+                cudaMemcpy(df_ref.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                           cudaMemcpyHostToDevice);
+                int32_t rt[7] = {}, et[7] = {};
+                float rp[7] = {}, ep[7] = {};
+                if (!df_ref.draft(df_ref.landing(), n_new, n_pre, anchor, rt, rp, err)) {
+                    std::fprintf(stderr, "FAIL early_commit ref draft: %s\n", err.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::vector<float> ref_h, ec_h;
+                df_ref.debug_final_hidden(ref_h, err);
+
+                // Early commit: populate n_new kept rows + 2 bogus rejected rows in landing, commit all (n_new + 2)
+                // via commit_after(ev), then draft(nullptr, 0, n_pre + n_new, anchor) — rejected rows MUST NOT leak!
+                std::vector<float> win_taps((size_t) (n_new + 2) * TAP_N, 99.0f);
+                std::memcpy(win_taps.data(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4);
+                cudaStream_t tst = nullptr;
+                cudaEvent_t tev = nullptr;
+                cudaStreamCreateWithFlags(&tst, cudaStreamNonBlocking);
+                cudaEventCreateWithFlags(&tev, cudaEventDisableTiming);
+                cudaMemcpyAsync(df_ec.landing(), win_taps.data(), win_taps.size() * 4, cudaMemcpyHostToDevice, tst);
+                cudaEventRecord(tev, tst);
+                const bool ec_ok = df_ec.commit_after(tev, df_ec.landing(), n_new + 2, n_pre, err) &&
+                                   df_ec.draft(nullptr, 0, n_pre + n_new, anchor, et, ep, err);
+                df_ec.wait_early_commit(tst);
+                cudaStreamSynchronize(tst);
+                cudaEventDestroy(tev);
+                cudaStreamDestroy(tst);
+                if (!ec_ok) {
+                    std::fprintf(stderr, "FAIL early_commit run: %s\n", err.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                df_ec.debug_final_hidden(ec_h, err);
+                bool exact_ec = (ref_h.size() == ec_h.size()) &&
+                                (std::memcmp(ref_h.data(), ec_h.data(), ref_h.size() * 4) == 0);
+                for (int i = 0; i < 7; ++i) exact_ec = exact_ec && (rt[i] == et[i]);
+                if (!exact_ec) {
+                    std::fprintf(stderr, "FAIL: warm_commit + commit_after mismatch vs standard draft()!\n");
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr, "[PASS] warm_commit + commit_after (n=%d, kept=%d, 2 rejected): bit-exact parity\n",
+                             n_new + 2, n_new);
+            }
+#endif
+
+            // Safetensors hardening: overlapping tensor byte ranges & byte-length mismatch MUST be rejected
+            {
+                const fs::path baddir = tmpdir / "bad_st";
+                fs::create_directories(baddir);
+                fs::copy_file(tmpdir / "config.json", baddir / "config.json", fs::copy_options::overwrite_existing);
+                auto write_raw_st = [&](const std::string& hdr_json, size_t payload_bytes) {
+                    std::string hs = hdr_json;
+                    while ((8 + hs.size()) % 8 != 0) hs.push_back(' ');
+                    const uint64_t hlen = (uint64_t) hs.size();
+                    std::ofstream f(baddir / "model.safetensors", std::ios::binary);
+                    f.write(reinterpret_cast<const char*>(&hlen), 8);
+                    f.write(hs.data(), (std::streamsize) hs.size());
+                    std::vector<uint8_t> zeros(payload_bytes, 0);
+                    f.write(reinterpret_cast<const char*>(zeros.data()), (std::streamsize) zeros.size());
+                };
+                write_raw_st("{\"a\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[0,16]},"
+                             "\"b\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[8,24]}}",
+                             32);
+                DFlash2Drafter bad;
+                std::string berr;
+                if (bad.load(baddir.string(), 0, berr)) {
+                    std::fprintf(stderr, "FAIL: overlapping safetensors ranges were not rejected\n");
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr, "[PASS] safetensors overlap rejection: %s\n", berr.c_str());
+
+                write_raw_st("{\"a\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[0,8]}}", 32);
+                berr.clear();
+                if (bad.load(baddir.string(), 0, berr)) {
+                    std::fprintf(stderr, "FAIL: safetensors byte-length mismatch was not rejected\n");
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr, "[PASS] safetensors byte-length mismatch rejection: %s\n", berr.c_str());
+            }
         }
 
         cudaFree(d_emb);

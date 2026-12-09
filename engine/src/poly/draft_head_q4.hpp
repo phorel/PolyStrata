@@ -137,6 +137,12 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream);
 
+/// Fused planar Q4_0 draft head GEMV + per-CTA top-16 extraction (eliminates writing/reading full `[ncols][n_rows]`
+/// FP32 logits to/from DRAM). Requires `1 <= ncols <= 8`, `n_in <= 2048` (`n_in % 32 == 0`), and `n_blocks >= 1`.
+/// Writes `cval[ncols][n_blocks][16]` and `cidx[ncols][n_blocks][16]` (exact match to `q4_draft_head_gemv` + `topk_part`).
+void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf, float* cval, int32_t* cidx, int n_in,
+                             int64_t n_rows, int ncols, int n_blocks, float scale, void* stream);
+
 /// Gathers `out_rows` raw rows of `row_bytes` bytes each from `src` indexed by `vocab_dev[0..out_rows-1]` into `dst`.
 void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t* vocab_dev, int64_t out_rows,
                                void* dst, void* stream);

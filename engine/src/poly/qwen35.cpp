@@ -476,7 +476,7 @@ void Qwen35::assign_scratch() {
     const char* fd = std::getenv("STRATA_FDEC");
     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
         fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, (size_t) chunk_ * n_head_ * opt_.max_context);
-        fdec_from_ = fd && std::atoi(fd) == 1 ? 0 : 4096;
+        fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
         if (fdec_ || (fd && std::atoi(fd) == 1))
             std::fprintf(stderr, "strata-poly: STRATA_FDEC: decode attention %s\n",
                          !fdec_ ? "unchanged (no kernel for it on this card)"

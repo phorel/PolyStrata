@@ -119,6 +119,20 @@ public:
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
 
+    /// Pre-warm early context commit kernels & graphs on an idle device (prevents CUDA_MODULE_LOADING=LAZY
+    /// deadlocks when commit_after() launches beside a live doorbell window; Basalt #1734). Resets the ring after.
+    bool warm_commit(std::string& err);
+
+    /// Launch async context commit for `n` rows (`1..kMaxRows`) at `[pos0, pos0 + n)` from `taps_dev` on the
+    /// drafter's dedicated early-commit stream once `ev_after` (cudaEvent_t) fires, overlapping target LM head.
+    bool commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err);
+
+    /// Queue a stream-ordered wait on `stream` (cudaStream_t) for any in-flight commit_after() before writing taps.
+    void wait_early_commit(void* stream);
+
+    /// Host-synchronize any in-flight commit_after() (no-op if idle).
+    bool early_commit_sync(std::string& err);
+
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).
     bool prepare(const float* taps_dev, std::string& err);
 

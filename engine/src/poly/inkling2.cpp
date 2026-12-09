@@ -269,14 +269,8 @@ void Inkling2::load_geometry() {
         }
     }
 #if !defined(STRATA_GPU_METAL)
-    // Turing's prompt products on the int8 kernel that Ampere and newer take by default (i8_mma.cuh), only with
-    // --prompt-int8: on Turing it gave the same most likely token as the halves at 560 of 576 steps (97.2%), under
-    // the 97.8% a default change needs, so the halves and cuBLAS stay Turing's default.  On AMD's RDNA3 / RDNA4 the
-    // kernel is the default and --no-prompt-int8 turns it off.  STRATA_PF_I8MMA=0 turns the kernel off on every card.
-#if defined(STRATA_USE_HIP)
-    if (opt_.prompt_int8 >= 0)   // on AMD the int8 kernel is the default: only --no-prompt-int8 (or --prompt-int8) says
-#endif
-        kernels::gemm_iq_i8_turing(opt_.prompt_int8 == 1);
+    // Engine::load() handles --prompt-int8 / --no-prompt-int8 (gemm_iq_i8_turing + Turing expert_tiles_) for Inkling 2,
+    // Gemma 4, and Qwen4. Here Inkling 2 enables its additional per-type int8 prefill opt-ins.
     // STRATA_PREFILL_IQ1S=int8: IQ1_S (UD-Q2_K_XL's gate|up in 6 layers) on the int8 prompt kernel, as the file's
     // other types are on Ampere and newer (i8_mma.cuh: activations int8 a 32 values).  Opt-in: on a 302-token prompt
     // it cost more KL a matrix than those types do.  Unset or =fp16: the FP16 kernel, as before.  Other models never
@@ -297,16 +291,6 @@ void Inkling2::load_geometry() {
     // types are (on Turing with --prompt-int8).  Other models never ask, so their Q2_0 rows of that kind stay on the
     // FP16 kernel.
     kernels::gemm_iq_i8_allow(42, true);
-    // On Turing, int8 products on (--prompt-int8): a prompt batch's cached experts in a launch a class of rows
-    // (Engine::expert_tiles_), the same numbers in fewer launches; STRATA_POLY_EXPERT_TILES=0: a launch a run of slots
-    // again.  Not from Ampere on, where the runs' launches were not measured slower.
-    if (const char* v = std::getenv("STRATA_POLY_EXPERT_TILES"); !(v && v[0] == '0') && opt_.prompt_int8 == 1) {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            expert_tiles_ = major == 7 && minor >= 5;
-    }
 #endif
     // --kv fp8: the attention caches in FP8 E4M3 with a scale a row's head, about half the bytes of fp16, as Strata
     // v0.2.19's Inkling engine has them on small cards (ink_cuda_backend.cu): at 32K tokens the eight full-attention

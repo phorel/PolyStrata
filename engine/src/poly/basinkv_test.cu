@@ -1197,6 +1197,321 @@ void test_qsa_external_scores_async_multilayer() {
     cudaStreamDestroy(st);
 }
 
+// ---- Test 10: externally scored layers keep no block summary index ----
+// Verifies:
+//   (a) the footprint charges a summary only to layers >= summary_first_layer, and nothing else moves
+//   (b) a summary-less layer still seals KV on append (the seal kernels see a null summary and skip
+//       the write), so block contents stay correct
+//   (c) its Quest lookahead degrades to a no-op instead of scoring a null index
+//   (d) score_layer_f32 / read_quest_index refuse such a layer instead of dereferencing null
+//   (e) a summary-owning layer above the boundary keeps a readable, populated index
+void test_summary_index_skip() {
+    std::printf("Test 10: externally scored layers skip the block summary index...\n");
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreate(&st), "t10 stream");
+
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 128;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 8;
+    cfg.local_blocks = 4;    // W = 14
+    cfg.max_seq_len = 1024;  // 64 blocks
+    cfg.transfer_cap = 4;
+    cfg.successor_cofetch = false;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.external_scores = true;  // as under --basinkv-qsa
+
+    const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const size_t M = static_cast<size_t>(cfg.max_blocks());
+    // One layer's Quest summary: idx_k_min + idx_k_max ([Hk, M, D] int8 each) + smin/smax + tail extrema.
+    const size_t per_layer_summary =
+        static_cast<size_t>(Hk) * M * (2u * static_cast<size_t>(D) + 2u * sizeof(float)) +
+        static_cast<size_t>(2) * static_cast<size_t>(Hk) * static_cast<size_t>(D) * sizeof(float);
+
+    // (a) skipping layers 0..1 removes exactly two layers' worth of summary bytes.
+    cfg.summary_first_layer = 0;
+    const BasinKvFootprint fp_all = basinkv_estimate_footprint(cfg);
+    cfg.summary_first_layer = 2;
+    const BasinKvFootprint fp_skip = basinkv_estimate_footprint(cfg);
+    expect_true(fp_all.gpu_index_bytes == 4u * per_layer_summary,
+                "default pool charges one summary per layer");
+    expect_true(fp_skip.gpu_index_bytes == 2u * per_layer_summary,
+                "summary_first_layer=2 charges only the two summary-owning layers");
+    expect_true(fp_all.gpu_hot_kv_bytes == fp_skip.gpu_hot_kv_bytes,
+                "skipping the summary leaves the hot KV slab unchanged");
+    expect_true(fp_all.gpu_meta_bytes == fp_skip.gpu_meta_bytes,
+                "skipping the summary leaves the metadata unchanged");
+    expect_true(fp_all.gpu_total_bytes - fp_skip.gpu_total_bytes == 2u * per_layer_summary,
+                "the entire saving is the summary index of the skipped layers");
+
+    BasinKvPool pool;
+    pool.init(cfg);
+
+    const int32_t L = cfg.n_layers;
+    const int32_t kv_stride = Hk * D;
+    const int32_t seq_len = 640;   // 40 blocks > 14 resident -> cold blocks exist
+    const int32_t n_blocks = seq_len / cfg.block_size;
+    // Distinct V per layer and block: V[0] of block b on layer l = 100*l + b.
+    std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.25f);
+    std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+    float *d_k = nullptr, *d_v = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t10 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t10 dv");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t10 h2d k");
+    for (int32_t l = 0; l < L; ++l) {
+        for (int32_t b = 0; b < n_blocks; ++b) {
+            const float val = static_cast<float>(100 * l + b);
+            for (int32_t t = 0; t < cfg.block_size; ++t)
+                for (int32_t h = 0; h < Hk; ++h)
+                    h_v[(static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D] = val;
+        }
+        check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t10 h2d v");
+        pool.append_prefill_chunk_f32(l, d_k, d_v, 0, seq_len, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t10 prefill sync");
+
+    // (b) Layer 0 has no summary: its seal kernels must have skipped the summary write and still sealed KV.
+    const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * kv_stride;
+    std::vector<uint16_t> h_hot(hot_elems, 0);
+    check_cuda(cudaMemcpy(h_hot.data(), pool.hot_v(0), hot_elems * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost), "t10 d2h hot_v");
+    std::vector<int32_t> g2c0, c2g0;
+    pool.read_page_tables(0, g2c0, c2g0, st);
+    int bad_vals = 0, checked = 0;
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        const int32_t slot = c2g0[static_cast<size_t>(b)];
+        if (slot < 0 || slot >= cfg.resident_blocks()) continue;
+        const size_t hot_idx = (static_cast<size_t>(slot * cfg.block_size) * Hk + 0) * D;
+        const float got = __half2float(*reinterpret_cast<const half*>(&h_hot[hot_idx]));
+        if (std::fabs(got - static_cast<float>(b)) > 1.0f) ++bad_vals;
+        ++checked;
+    }
+    expect_true(checked > 0, "layer 0 has resident blocks to check after prefill");
+    expect_true(bad_vals == 0, "a layer without a summary index still seals KV into the hot slab");
+
+    // (c) Quest lookahead on a summary-less layer must be a no-op, not a null score.
+    std::vector<float> h_q(static_cast<size_t>(cfg.n_head_q) * D, 0.05f);
+    float *d_q = nullptr, *d_scores = nullptr;
+    check_cuda(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "t10 dq");
+    check_cuda(cudaMalloc(&d_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t10 dscores");
+    check_cuda(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "t10 h2d q");
+    {
+        std::vector<int32_t> g2c_before, c2g_before;
+        pool.read_page_tables(0, g2c_before, c2g_before, st);
+        pool.submit_lookahead_f32(0, d_q, st);
+        check_cuda(cudaStreamSynchronize(st), "t10 lookahead sync");
+        std::vector<int32_t> g2c_after, c2g_after;
+        pool.read_page_tables(0, g2c_after, c2g_after, st);
+        expect_true(g2c_before == g2c_after && c2g_before == c2g_after,
+                    "lookahead on a summary-less layer runs no selection (page tables untouched)");
+    }
+
+    // (d) Both summary readers must refuse instead of dereferencing null.
+    bool score_threw = false;
+    try {
+        pool.score_layer_f32(0, d_q, d_scores, st);
+    } catch (const std::logic_error&) {
+        score_threw = true;
+    }
+    expect_true(score_threw, "score_layer_f32 refuses a layer without a summary index");
+
+    bool read_threw = false;
+    {
+        std::vector<int8_t> kmin, kmax;
+        std::vector<float> smin, smax;
+        try {
+            pool.read_quest_index(0, kmin, kmax, smin, smax, st);
+        } catch (const std::logic_error&) {
+            read_threw = true;
+        }
+    }
+    expect_true(read_threw, "read_quest_index refuses a layer without a summary index");
+
+    // (e) Layer 2 owns a summary (2 >= summary_first_layer) and must still seal and expose it.
+    {
+        std::vector<int8_t> kmin, kmax;
+        std::vector<float> smin, smax;
+        bool ok = true;
+        try {
+            pool.read_quest_index(2, kmin, kmax, smin, smax, st);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        expect_true(ok && !kmin.empty() && kmin.size() == kmax.size() && !smin.empty(),
+                    "a summary-owning layer keeps a readable, populated summary index");
+        bool finite = true;
+        for (float v : smin)
+            if (!std::isfinite(v)) finite = false;
+        expect_true(finite, "the summary-owning layer's scales seal to finite values");
+    }
+
+    cudaFree(d_scores);
+    cudaFree(d_q);
+    cudaFree(d_v);
+    cudaFree(d_k);
+    cudaStreamDestroy(st);
+}
+
+// SphereIndex (`--basinkv-index sphere`) allocates three per-layer buffers (packed WHT-INT4 key,
+// per-block scale, per-block radii). Under --basinkv-qsa those layers are scored externally and never
+// read them, so the same summary gate skips the allocation. This test pins the consequence that
+// matters: the seal kernels and read_sphere_index must cope with the null plane instead of
+// dereferencing it (the quest variant of them is covered by Test 10).
+void test_summary_index_skip_sphere() {
+    std::printf("Test 11: SphereIndex + external scores skip the block summary index...\n");
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreate(&st), "t11 stream");
+
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 128;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 8;
+    cfg.local_blocks = 4;    // W = 14
+    cfg.max_seq_len = 1024;  // 64 blocks
+    cfg.transfer_cap = 4;
+    cfg.successor_cofetch = false;
+    cfg.sphere_beta = 0.10f;
+    cfg.index_mode = BasinIndexMode::kSphereInt4;
+    cfg.host_quant = BasinHostQuant::kWhtInt4;
+    cfg.external_scores = true;  // as under --basinkv-qsa
+
+    const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const size_t M = static_cast<size_t>(cfg.max_blocks());
+    const size_t per_layer_sphere =
+        static_cast<size_t>(Hk) * M * (static_cast<size_t>(D) / 2u + sizeof(float) + 2u * sizeof(uint16_t));
+    const size_t tail_extrema = static_cast<size_t>(D) * sizeof(float);
+
+    // (a) footprint charges only the sphere-owning layers.
+    cfg.summary_first_layer = 0;
+    const BasinKvFootprint fp_all = basinkv_estimate_footprint(cfg);
+    cfg.summary_first_layer = 2;
+    const BasinKvFootprint fp_skip = basinkv_estimate_footprint(cfg);
+    expect_true(fp_all.gpu_index_bytes == 4u * per_layer_sphere + tail_extrema,
+                "default sphere pool charges one summary per layer");
+    expect_true(fp_skip.gpu_index_bytes == 2u * per_layer_sphere + tail_extrema,
+                "summary_first_layer=2 charges only the two sphere-owning layers");
+    expect_true(fp_all.gpu_total_bytes - fp_skip.gpu_total_bytes == 2u * per_layer_sphere,
+                "the entire sphere-mode saving is the skipped layers' index");
+
+    BasinKvPool pool;
+    pool.init(cfg);
+
+    const int32_t L = cfg.n_layers;
+    const int32_t kv_stride = Hk * D;
+    const int32_t seq_len = 640;   // 40 blocks > 14 resident -> cold blocks and seals
+    const int32_t n_blocks = seq_len / cfg.block_size;
+    std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.25f);
+    std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+    float *d_k = nullptr, *d_v = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t11 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t11 dv");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t11 h2d k");
+    for (int32_t l = 0; l < L; ++l) {
+        for (int32_t b = 0; b < n_blocks; ++b) {
+            const float val = static_cast<float>(100 * l + b);
+            for (int32_t t = 0; t < cfg.block_size; ++t)
+                for (int32_t h = 0; h < Hk; ++h)
+                    h_v[(static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D] = val;
+        }
+        check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t11 h2d v");
+        // (b) The SPHERE seal kernels run for layer 0 with sphere_packed == nullptr; they must skip
+        //     the index write and still seal KV into the hot slab.
+        pool.append_prefill_chunk_f32(l, d_k, d_v, 0, seq_len, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t11 prefill sync");
+
+    const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * kv_stride;
+    std::vector<uint16_t> h_hot(hot_elems, 0);
+    check_cuda(cudaMemcpy(h_hot.data(), pool.hot_v(0), hot_elems * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost), "t11 d2h hot_v");
+    std::vector<int32_t> g2c0, c2g0;
+    pool.read_page_tables(0, g2c0, c2g0, st);
+    int bad_vals = 0, checked = 0;
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        const int32_t slot = c2g0[static_cast<size_t>(b)];
+        if (slot < 0 || slot >= cfg.resident_blocks()) continue;
+        const size_t hot_idx = (static_cast<size_t>(slot * cfg.block_size) * Hk + 0) * D;
+        const float got = __half2float(*reinterpret_cast<const half*>(&h_hot[hot_idx]));
+        if (std::fabs(got - static_cast<float>(b)) > 1.0f) ++bad_vals;
+        ++checked;
+    }
+    expect_true(checked > 0, "sphere layer 0 has resident blocks to check after prefill");
+    expect_true(bad_vals == 0, "a sphere layer without an index still seals KV into the hot slab");
+
+    // (c) Sphere lookahead without an index must be a no-op.
+    std::vector<float> h_q(static_cast<size_t>(cfg.n_head_q) * D, 0.05f);
+    float *d_q = nullptr, *d_scores = nullptr;
+    check_cuda(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "t11 dq");
+    check_cuda(cudaMalloc(&d_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t11 dscores");
+    check_cuda(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "t11 h2d q");
+    {
+        std::vector<int32_t> g2c_before, c2g_before;
+        pool.read_page_tables(0, g2c_before, c2g_before, st);
+        pool.submit_lookahead_f32(0, d_q, st);
+        check_cuda(cudaStreamSynchronize(st), "t11 lookahead sync");
+        std::vector<int32_t> g2c_after, c2g_after;
+        pool.read_page_tables(0, g2c_after, c2g_after, st);
+        expect_true(g2c_before == g2c_after && c2g_before == c2g_after,
+                    "sphere lookahead on an index-less layer runs no selection (page tables untouched)");
+    }
+
+    // (d) Both sphere readers must refuse instead of dereferencing null.
+    bool score_threw = false;
+    try {
+        pool.score_layer_f32(0, d_q, d_scores, st);
+    } catch (const std::logic_error&) {
+        score_threw = true;
+    }
+    expect_true(score_threw, "sphere score_layer_f32 refuses a layer without an index");
+
+    bool read_threw = false;
+    {
+        std::vector<uint8_t> packed;
+        std::vector<float> scale;
+        std::vector<uint16_t> radii;
+        try {
+            pool.read_sphere_index(0, packed, scale, radii, st);
+        } catch (const std::logic_error&) {
+            read_threw = true;
+        }
+    }
+    expect_true(read_threw, "read_sphere_index refuses a layer without an index");
+
+    // (e) Layer 2 owns an index and must still expose a readable, finite one.
+    {
+        std::vector<uint8_t> packed;
+        std::vector<float> scale;
+        std::vector<uint16_t> radii;
+        bool ok = true;
+        try {
+            pool.read_sphere_index(2, packed, scale, radii, st);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        expect_true(ok && !packed.empty() && packed.size() == M * static_cast<size_t>(Hk) * static_cast<size_t>(D / 2),
+                    "an index-owning sphere layer keeps a readable index");
+        bool finite = true;
+        for (float v : scale)
+            if (!std::isfinite(v)) finite = false;
+        expect_true(finite, "the sphere-owning layer's scales seal to finite values");
+    }
+
+    cudaFree(d_scores);
+    cudaFree(d_q);
+    cudaFree(d_v);
+    cudaFree(d_k);
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -1221,6 +1536,8 @@ int main() {
     test_truncate_materialize_export_import();
     test_cap_override_exceeds_transfer_cap();
     test_qsa_external_scores_async_multilayer();
+    test_summary_index_skip();
+    test_summary_index_skip_sphere();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

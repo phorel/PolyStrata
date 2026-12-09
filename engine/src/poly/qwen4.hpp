@@ -15,6 +15,7 @@
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #if !defined(STRATA_GPU_METAL)
+#include "qwen4_lm_head_sm120.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #endif
 
@@ -50,6 +51,7 @@ protected:
     bool own_blocks() const override { return df2_ != nullptr; }
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
     void guess_block(int32_t token) override;
+    void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
     void on_keep(int64_t pos0, int n) override;
@@ -69,7 +71,16 @@ protected:
     void draft_step(int32_t token, int i) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
+    bool bells() const override { return bells_on_; }
+    bool bell_optin() const override { return bells_on_; }
+    bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }
+    bool card_route_supported() const override { return true; }
+    bool router_rows_to_host(int) const override {
+        return !(whole_rec_ && (bells_on_ || (full_graph_enabled() && !bell_)));
+    }
+    bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
+                                int* extra_words) override;
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
     void router_scores(const Layer& L, int n) override;
@@ -88,6 +99,8 @@ protected:
     void begin_step(const int32_t* tokens, int n) override;
 #if !defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
+    void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
     void on_copy_seq(int from, int to) override;
@@ -280,9 +293,12 @@ private:
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
+    bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                      float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
-    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
+                     bool upload_gpu = true);
 #if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
     /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
     /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
@@ -399,6 +415,9 @@ private:
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
+#if !defined(STRATA_GPU_METAL)
+    Q4BitplaneHead* lm_head_sm120_ = nullptr;   ///< opt-in 4-bit bit-plane LM head (STRATA_POLY_LM_HEAD_SM120=1)
+#endif
     std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
     std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
     bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
@@ -433,6 +452,7 @@ private:
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
+    float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
@@ -485,9 +505,13 @@ private:
     void* ev_df2_tap_ = nullptr;
     int64_t df2_pending_pos0_ = 0;
     int df2_pending_n_ = 0;
+    int64_t df2_early_pos0_ = 0;
+    int df2_early_n_ = 0;
     int df2_row_off_ = 0;
+    bool df2_early_commit_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;
 
     // Opt-in Looped Qwen4 state (--loop-adapter)

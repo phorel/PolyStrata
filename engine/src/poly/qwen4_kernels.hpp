@@ -183,6 +183,10 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
+/// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
+/// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_gr_fast_override(int mode);
+
 /// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
 /// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
@@ -270,6 +274,103 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
                      int dim, int n_head, int n_kv, float scale, void* stream,
                      bool whole = false, const long long* at = nullptr, int room = 0,
                      int ring = 0, float* ml_out = nullptr);
+
+// ---- 9. Opt-in Batched FP16 KV Append (STRATA_POLY_BATCH_KV_F16=1, ported from upstream 744b5d74b) ----
+
+/// True when STRATA_POLY_BATCH_KV_F16=1 is set (default OFF).
+bool q4_batch_kv_f16_enabled();
+
+/// Batched 2D-grid FP16 K+V append for `rows` contiguous tokens in one launch.
+/// Bitwise identical to `store_f16` / `store_f16_at` for both K and V (using `__float2half`).
+/// - When `at != nullptr`, reads base position from device `*at` (CUDA Graph capturable); else uses `pos`.
+/// - When `ring > 0`, VRAM destination row is `(base_pos + t) % ring`; caller ensures `rows <= ring`.
+/// - When `h_keys != nullptr` and `h_vals != nullptr` (CUDA UVA pinned host pools), writes linear row `base_pos + t`
+///   to host pools in the same launch.
+void q4_kv_append_f16_steps(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                            int kv_stride, int64_t pos, int rows, int ring, void* stream,
+                            const long long* at = nullptr,
+                            uint16_t* h_keys = nullptr, uint16_t* h_vals = nullptr);
+
+/// Multi-sequence FP16 K+V append table for Qwen4::attn_rows (--batch step).
+struct Q4KvF16Seqs {
+    static constexpr int kMax = 32;
+    uint16_t* keys[kMax] = {};
+    uint16_t* vals[kMax] = {};
+};
+
+/// Batched 2D-grid FP16 K+V append across `rows` (<= 32) multi-sequence rows in one launch.
+/// Row `t` reads its destination row index from `at[2 * t]` (Engine::at_ layout `{pos, turn}`)
+/// and writes K/V to `seqs.keys[t]` / `seqs.vals[t]` at row `at[2 * t]`.
+void q4_kv_append_f16_seqs(const float* k, const float* v, const Q4KvF16Seqs& seqs,
+                           const long long* at, int kv_stride, int rows, void* stream);
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// ---- 9. Opt-in CUDA SM80+ QSA v3 Warp-Specialized TC Attention & TC verify_attn (STRATA_QSA_V3=1; qwen4_qsa_tc.cu) ----
+
+/// Returns true when STRATA_QSA_V3 is enabled (default OFF).
+bool q4_qsa_v3_enabled();
+
+/// Test override for STRATA_QSA_V3: -1 = read env, 0 = force off, 1 = on (verify_attn + prompt warp), 2 = attn_chunk_v2.
+void q4_qsa_v3_override(int mode);
+
+/// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
+/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                      const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                      const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                      float* out, float* part_buf, size_t part_floats,
+                      int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                      const float* qg = nullptr, void* q8_out = nullptr);
+
+/// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
+/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).
+bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
+                       float* out, int dim, int n_head, int n_kv, float scale, void* stream,
+                       const float* qg = nullptr, void* q8_out = nullptr);
+
+// ---- 10. Opt-in CUDA SM80+ NInfer-Style Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
+
+/// Returns true when STRATA_POLY_GDN_PROMPT is enabled (default OFF).
+bool q4_gdn_prompt_enabled();
+
+/// Test override for STRATA_POLY_GDN_PROMPT: -1 = read env, 0 = force off, 1 = force on.
+void q4_gdn_prompt_override(int mode);
+
+/// Scratch workspace bytes required by q4_gdn_prompt_fused() for `rows` tokens and `v_heads` value heads.
+size_t q4_gdn_prompt_work_bytes(int rows, int v_heads);
+
+/// Fused chunk-16 GDN prompt recurrence (4-tap conv1d+SiLU + L2 norm + BF16/TF32 MMA chunk recurrence +
+/// conv hist update + gated output RMSNorm). Reads strided qkv/z/alpha/beta directly (skipping split_2d)
+/// and updates PolyStrata's state[v_heads, s_dim, s_dim] in place. Returns true if launched, false to fall back.
+bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                         const float* alpha_in, const float* beta_in, int ab_stride,
+                         const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                         float* state, const float* o_norm, float* out,
+                         float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                         int s_dim, int v_heads, int k_heads, int rows, float eps,
+                         bool sigmoid_gate, void* stream);
+
+// ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
+
+/// Returns true when STRATA_QSA_SELECT_V2 is enabled (default OFF).
+bool q4_qsa_select_v2_enabled();
+
+/// Test override for STRATA_QSA_SELECT_V2: -1 = read env, 0 = off, 1 = BF16 TC + cluster/reg,
+/// 2 = 3xTF32 TC + cluster/reg, 3 = BF16 TC + force non-cluster reg/wide decode top-k.
+void q4_qsa_select_v2_override(int mode);
+
+/// Opt-in QSA block scorer: register-resident decode (rows <= 8) or BF16 / 3xTF32 TC prompt scorer (rows > 8).
+/// Returns true if launched, false to fall back to stock q4_qsa_score.
+bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
+                     int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
+/// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
+bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                    int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
+                    const long long* at = nullptr);
 #endif
 
 }  // namespace strata::poly

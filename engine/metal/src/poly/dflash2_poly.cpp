@@ -2110,6 +2110,20 @@ bool DFlash2Drafter::draft(const float* taps_dev, int n_new, int64_t pos0, int32
     return draft_launch(taps_dev, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
+bool DFlash2Drafter::warm_commit(std::string& err) {
+    err = "dflash2_poly: early commit is CUDA/HIP-only";
+    return false;
+}
+
+bool DFlash2Drafter::commit_after(void*, const float*, int, int64_t, std::string& err) {
+    err = "dflash2_poly: early commit is CUDA/HIP-only";
+    return false;
+}
+
+void DFlash2Drafter::wait_early_commit(void*) {}
+
+bool DFlash2Drafter::early_commit_sync(std::string&) { return true; }
+
 void DFlash2Drafter::set_max_drafts(int n) {
     const int lim = impl_->loaded ? (impl_->cfg.block_size - 1) : kMaxDrafts;
     n = std::max(1, std::min(n, lim));

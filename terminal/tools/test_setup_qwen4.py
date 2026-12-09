@@ -1017,5 +1017,58 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
             self.assertNotIn("--kv", cfg["args"])
 
 
+class Qwen4WindowsReserveGuardTests(unittest.TestCase):
+    """#8413: install_qwen4 writes the Windows WDDM VRAM floor on discrete cards (e.g. 640 MiB on 8 GB RTX 5060
+    Laptop) while keeping Linux, UMA iGPUs, and explicit --vram-reserve-mib untouched."""
+
+    GPU_5060_8G = {"index": 0, "name": "RTX 5060 Laptop", "vram_gb": 8.0, "arch": "120", "driver": "595.0", "count": 1}
+    GPU_UMA = {"index": 0, "name": "Radeon 8060S", "vram_gb": 64.0, "arch": "gfx1151", "archs": ["gfx1151"], "uma": True, "count": 1}
+
+    def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
+        return InstallQwen4OnStrataPoly._base_args(self, t, **overrides)
+
+    def _run_install(self, t: Path, a: argparse.Namespace, *, gpu=None, hip: bool = False):
+        return InstallQwen4OnStrataPoly._run_install(self, t, a, gpu=gpu, hip=hip)
+
+    def test_windows_discrete_sets_wddm_floor_and_honors_explicit_override(self):
+        for vram, want in ((8.0, "640"), (12.0, "960"), (16.0, "1280")):
+            with self.subTest(vram=vram), mock.patch.object(setup.sys, "platform", "win32"), \
+                    tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                gpu = dict(self.GPU_5060_8G, vram_gb=vram)
+                a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+                rc, out, _, _, _ = self._run_install(t, a, gpu=gpu, hip=False)
+                self.assertEqual(rc, 0, out)
+                cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertIn("--vram-reserve-mib", cfg["args"])
+                self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], want)
+
+        # Explicit --vram-reserve-mib wins on Windows
+        with mock.patch.object(setup.sys, "platform", "win32"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=512)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_5060_8G, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], "512")
+
+    def test_linux_and_uma_igpu_do_not_get_windows_wddm_reserve(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_5060_8G, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--vram-reserve-mib", cfg["args"])
+
+        with mock.patch.object(setup.sys, "platform", "win32"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", vram_reserve_mib=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_UMA, hip=True)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--vram-reserve-mib", cfg["args"])
+
+
 if __name__ == "__main__":
     unittest.main()

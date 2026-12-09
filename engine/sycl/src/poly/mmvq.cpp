@@ -2484,6 +2484,8 @@ bool Mmq::split_exact(int, int64_t) { return true; }
 bool Mmq::reads_by_index(int, int64_t) { return false; }
 // The rows swiglu_clamp_i8_rows() writes in quantize()'s place (the engine's fused swiglu) are this build's: halves.
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return mmq_block(ggml_type) && w_cols % 32 == 0; }
+bool Mmq::nvfp4(int, int64_t) { return false; }
+bool Mmq::nvfp4_fast() { return false; }
 
 // The rows as halves (the XMX and dense products' input) at xq_halves_at(); the Q8_1 blocks before them are written
 // only for the integer kernel, from the halves (q8_1_from_halves), by the product that takes it.

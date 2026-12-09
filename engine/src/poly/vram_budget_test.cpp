@@ -404,6 +404,44 @@ void test_evaluate_vram_budget_ignore_dxgi_physical_mode() {
     CHECK(d_phys_grow.grow_budget_bytes == 112 * MiB);   // 400 - (256 + 32)
 }
 
+void test_wddm_vpool_kv_growth_no_dxgi_double_count() {
+    // Windows 11 8 GB WDDM scenario (7,131 MiB DXGI budget, 6,620 MiB DXGI usage including 386 MiB of arena_ handles
+    // just unmapped into vpool_ without cuMemRelease, 256 MiB runtime shrink reserve, growing KV by 384 MiB):
+    // subtracting from_pool = min(386, 384) = 384 MiB leaves ext_more = 0 and spare vpool = 2 MiB -> satisfies
+    // can_cover_need without false KvFull, whereas genuine external shortfall (only 128 MiB in vpool_, ext_more =
+    // 256 MiB -> 6620 + 256 + 256 = 7132 > 7131) still triggers ShrinkAndFree.
+    VramBudgetConfig wcfg{};
+    wcfg.wddm_active = true;
+    wcfg.reserve_bytes = 256 * MiB;
+    wcfg.grow_reserve_bytes = 512 * MiB;
+    wcfg.wddm_floor_bytes = 256 * MiB;
+    wcfg.arena_hysteresis_bytes = 64 * MiB;
+
+    const uint64_t more_b = 384 * MiB;
+    const uint64_t have_b = 386 * MiB;
+    const uint64_t from_pool_b = std::min(have_b, more_b);
+    VramBudgetSnapshot s_covered{};
+    s_covered.dxgi_valid = true;
+    s_covered.dxgi_budget_bytes = 7131 * MiB;
+    s_covered.dxgi_usage_bytes = 6620 * MiB;
+    s_covered.cuda_free_bytes = 1100 * MiB;
+    s_covered.vpool_bytes = have_b - from_pool_b;
+    s_covered.extra_need_bytes = more_b - from_pool_b;
+    const VramPressureDecision d_covered = evaluate_vram_budget(wcfg, s_covered);
+    CHECK(d_covered.can_cover_need);
+    CHECK(d_covered.action != VramPressureAction::ShrinkAndFree);
+
+    const uint64_t short_have_b = 128 * MiB;
+    const uint64_t short_from_b = std::min(short_have_b, more_b);
+    VramBudgetSnapshot s_short = s_covered;
+    s_short.vpool_bytes = short_have_b - short_from_b;
+    s_short.extra_need_bytes = more_b - short_from_b;
+    const VramPressureDecision d_short = evaluate_vram_budget(wcfg, s_short);
+    CHECK(!d_short.can_cover_need);
+    CHECK(d_short.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_short.shrink_target_bytes == 1 * MiB);   // 6620 + 256 + 256 - 7131 = 1 MiB
+}
+
 }  // namespace
 
 int main() {
@@ -416,6 +454,7 @@ int main() {
     test_small_card_deadband_avoids_false_panic_shrink();
     test_vpool_claim_step_dxgi_vs_physical();
     test_evaluate_vram_budget_ignore_dxgi_physical_mode();
+    test_wddm_vpool_kv_growth_no_dxgi_double_count();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                     std::copy_n(&y[(size_t) perm[(size_t) r] * kOut], kOut, &back[(size_t) (r * kOut)]);
                 }
             bool at_same = true;
-            if (int8) {   // the same experts stored in the other order and found by their offsets (mul_at()): mul()'s bits
+            if (int8 || Mmq::nvfp4(t, kIn)) {   // the same experts stored in the other order and found by their offsets (mul_at()): mul()'s bits
                 std::vector<uint8_t> rev(wq.size());
                 std::vector<int64_t> at((size_t) kExperts);
                 for (int e = 0; e < kExperts; ++e) {

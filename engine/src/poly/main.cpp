@@ -361,6 +361,22 @@ public:
         return out;
     }
 
+    /// Clear a stale STOP only when `line` is not a GEN / GENI (whose STOP was cleared in order as it was queued)
+    /// and no GEN / GENI already waits behind `line` in `q_` (Strata #8275: SAVE, GEN, STOP in one write).
+    void clear_stale_stop(const std::string& line) {
+        std::lock_guard<std::mutex> l(m_);
+        bool gen_waits = false;
+        for (const Item& it : q_) {
+            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+                gen_waits = true;
+                break;
+            }
+        }
+        if (!gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+            stop.store(false);
+        }
+    }
+
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> stop_seq{0};
 
@@ -395,6 +411,7 @@ private:
         while (read_line(l)) {
             quit = quit || l == "QUIT";
             if (l == "STOP") {
+                std::lock_guard<std::mutex> lk(m_);
                 stop.store(true);
                 stop_seq.fetch_add(1);
                 continue;
@@ -460,7 +477,15 @@ private:
         push(Item{"QUIT", {}});
     }
     void push(Item it) {
-        { std::lock_guard<std::mutex> l(m_); q_.push_back(std::move(it)); }
+        {
+            std::lock_guard<std::mutex> l(m_);
+            // A STOP read before this GEN / GENI line is stale; one read after it is for this request (#8275).
+            // BGEN / BGENI are not cleared here: in --batch they can be queued while another slot is stopping.
+            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+                stop.store(false);
+            }
+            q_.push_back(std::move(it));
+        }
         cv_.notify_one();
     }
 
@@ -829,7 +854,37 @@ struct Session {
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
                 }
-                engine.window(w, use.t);
+                bool fell_back_to_eval = false;
+                while (true) {
+                    try {
+                        engine.window(w, use.t);
+                        break;
+                    } catch (const std::exception& e) {
+                        const std::string msg = e.what();
+                        const bool is_oom = msg.find("out of memory") != std::string::npos ||
+                                            msg.find("Out of memory") != std::string::npos ||
+                                            msg.find("no VRAM") != std::string::npos;
+                        if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        --use.t;
+                        most = std::min(most, use.t);
+                        std::fprintf(stderr,
+                                     "strata-poly: not enough VRAM left for a %d-token verify window: "
+                                     "windows are %d tokens at most from here\n",
+                                     use.t + 1, use.t);
+                        if (use.t == 1) {
+                            engine.clear_fused_draft();
+                            if (card_picks) engine.eval_picks();
+                            engine.eval(&t, 1, true);
+                            kept.read(&t, 1);
+                            t = card_picks ? engine.picked(0) : pick(engine.logits());
+                            policy.observe(false, 1, 0, 0, count(1, 1));
+                            fell_back_to_eval = true;
+                            break;
+                        }
+                        if (card_picks) engine.eval_picks();
+                    }
+                }
+                if (fell_back_to_eval) continue;
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
@@ -1563,7 +1618,7 @@ int serve(Session& ss) {
             if (cr.slot >= 0 && cr.slot < (int) slots.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
             continue;
         }
-        lines.stop.store(false);   // a STOP that came between requests is stale
+        lines.clear_stale_stop(line);   // a STOP that came between requests is stale unless for a queued GEN (#8275)
         // BGEN <slot> <max_new> ... reads the prompt and picks its first token as GEN 1 does, then the request goes
         // on in that slot (BADM <slot> 1), or ends there (BADM <slot> 0)
         admit = -1;
@@ -2439,9 +2494,9 @@ void usage() {
                  "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
                  "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
                  "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
-                 "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
-                 "                         cores as on RTX 30 and newer, not as halves and cuBLAS (the default on\n"
-                 "                         Turing): faster prompts, and the answers move more, activations int8 a\n"
+                 "  --prompt-int8          Inkling 2, Gemma 4, or Qwen4 on an RTX 20 (Turing): prompt products on the\n"
+                 "                         int8 tensor cores as on RTX 30 and newer, not as halves and cuBLAS (default\n"
+                 "                         OFF on Turing): faster prompts, activations int8 per 32 values;\n"
                  "                         32 values; --no-prompt-int8 says the default (on an AMD RDNA3 / RDNA4\n"
                  "                         card the int8 kernel is the default and --no-prompt-int8 turns it off);\n"
                  "                         STRATA_PF_I8MMA=0 turns the int8 kernel off on every card; on\n"
@@ -2505,6 +2560,16 @@ int main(int argc, char** argv) {
         _putenv_s("STRATA_SLOTS_WARP", "1");
 #else
         setenv("STRATA_SLOTS_WARP", "1", 0);
+#endif
+    }
+    // STRATA_POLY_TRIM_STACK (default ON on CUDA; set =0 to roll back): shrink cuBLAS default workspace pool before
+    // any handle is created (every strata-poly cuBLAS handle attaches an explicit workspace after cublasSetStream).
+    if (const char* ts = std::getenv("STRATA_POLY_TRIM_STACK");
+        !(ts && ts[0] == '0') && !std::getenv("CUBLAS_WORKSPACE_CONFIG")) {
+#ifdef _WIN32
+        _putenv_s("CUBLAS_WORKSPACE_CONFIG", ":16:8");
+#else
+        setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8", 0);
 #endif
     }
 #endif

@@ -73,6 +73,10 @@ struct BasinKvConfig {
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
     bool    external_scores   = false; ///< Pre-allocate per-layer `[H_kv, max_blocks]` external score buffers (for --basinkv-qsa)
+    /// First layer that keeps its block summary index (Quest/Sphere) in GPU memory. Layers below it
+    /// are scored externally (`--basinkv-qsa` trunk layers), never read the summary, so the pool does
+    /// not allocate it for them. 0 (default) = every layer keeps it, i.e. byte-identical to before.
+    int32_t summary_first_layer = 0;
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
 
@@ -94,6 +98,11 @@ struct BasinKvConfig {
     int32_t effective_rope_dim() const noexcept {
         if (rope_dim < 0 || rope_dim > head_dim) return head_dim;
         return rope_dim;
+    }
+    /// True when layer `l` owns a block summary index. False for externally scored layers
+    /// (`--basinkv-qsa` trunk): their seal kernels skip the summary write and `launch_score` refuses.
+    bool layer_has_summary(int32_t l) const noexcept {
+        return l >= summary_first_layer;
     }
 };
 

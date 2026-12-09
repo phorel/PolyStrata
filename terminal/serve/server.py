@@ -4414,6 +4414,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    if is_qwen4_cfg(cfg):                            # #8413: Windows discrete Qwen4 keeps WDDM VRAM and host RAM free
+        engine_exe = exe or cfg.get("exe")
+        args = qwen4_with_windows_vram_rule(cfg, args, announce=announce)
+        args = qwen4_ram_floor_args(
+            cfg, args,
+            takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None,
+        )
     args = trace_events_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -4449,6 +4456,257 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
     if not exe or engine_has_text(exe, b"--conversation-cache-min-tokens") is not True:
         return args
     return [*args, "--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS_DEFAULT)]
+
+
+# ---- Windows Qwen4 WDDM VRAM & RAM reserve guard (#8413, the Strata project 0.2.29) ----
+QWEN4_GGUF_VRAM_RESERVE_MIB = 512
+QWEN4_RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"
+QWEN4_RAM_KEEP_MIN_GIB = 5
+QWEN4_RAM_KEEP_MAX_GIB = 8
+QWEN4_RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
+QWEN4_RAM_OWN_FLAGS = (
+    "--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--ram-experts-mib",
+    "--resident-experts", "--mmap-experts", "--ssd-experts",
+)
+QWEN4_NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"
+QWEN4_MEMORY_GUARD_ENV = "STRATA_QWEN4_MEMORY_GUARD"
+QWEN4_RESERVE_RAISED_NOTE = (
+    "Windows: {mib} MiB of video memory are kept free for the display and your programs "
+    "(below this floor the display driver pages GPU memory to RAM); "
+    "`--vram-reserve-mib N` in this model's options sets a number"
+)
+QWEN4_RAM_KEPT_NOTE = (
+    "The engine keeps {gib} GiB of RAM free for the system and your programs "
+    "(STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)"
+)
+_QWEN4_UNIFIED_NV_TOKENS = ("gb10", "grace", "tegra", "jetson")
+
+
+def qwen4_wddm_reserve_floor_mib(vram_gib) -> int | None:
+    """The video memory (MiB) the engine's own Windows WDDM rule keeps free on a discrete card of `vram_gib` GiB
+    (engine/include/strata/core/low_vram_rules.hpp wddm_vram_safety_floor_mib): 1280 from 15 GiB, 960 from 9.5 GiB,
+    640 from 5.5 GiB; None for a smaller card or an unknown size."""
+    try:
+        gib = float(vram_gib or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
+def qwen4_ram_keep_gib(ram_gib) -> int:
+    """The RAM (GiB) a Windows Qwen4 start asks the engine to keep free: a fifth of the PC's RAM rounded up,
+    clamped to [5, 8] GiB (7 on a 31 GB PC). 0 when the RAM is not known."""
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if ram <= 0:
+        return 0
+    return int(min(QWEN4_RAM_KEEP_MAX_GIB, max(QWEN4_RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
+
+
+def qwen4_raised_vram_reserve(args, vram_gib, mine=None, *, add_if_missing: bool = False) -> tuple[list[str], int | None]:
+    """(args, mib): raise Linux-tuned `--vram-reserve-mib 512` to the Windows WDDM floor for this card
+    (qwen4_wddm_reserve_floor_mib), or append `--vram-reserve-mib <floor>` when absent and `add_if_missing=True`
+    (for strata-poly, whose default reserve is 256 MiB on 8 GB cards). Any number the person set (`mine`), any other
+    explicit number, or an unknown/small card stays unchanged."""
+    out = [str(a) for a in (args or [])]
+    flag = "--vram-reserve-mib"
+    floor = qwen4_wddm_reserve_floor_mib(vram_gib)
+    mine_s = [str(a) for a in (mine or [])]
+    if floor is None or flag in mine_s or any(a.startswith(flag + "=") for a in mine_s):
+        return out, None
+    if flag in out[:-1]:
+        at = out.index(flag) + 1
+        if out[at].strip() != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+            return out, None
+        out[at] = str(floor)
+        return out, floor
+    for idx, tok in enumerate(out):
+        if tok.startswith(flag + "="):
+            val = tok.split("=", 1)[1].strip()
+            if val != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+                return out, None
+            out[idx] = f"{flag}={floor}"
+            return out, floor
+    if add_if_missing:
+        return [*out, flag, str(floor)], floor
+    return out, None
+
+
+def is_qwen4_cfg(cfg: dict | None) -> bool:
+    """True when `cfg` is a Qwen4-35B-A3B run config (arch qwen4exp or qwen4 model_name)."""
+    if not isinstance(cfg, dict):
+        return False
+    return str(cfg.get("arch") or "").lower() == "qwen4exp" or "qwen4" in str(cfg.get("model_name") or "").lower()
+
+
+def _qwen4_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _qwen4_guard_off(cfg: dict | None) -> bool:
+    return os.environ.get(QWEN4_NO_MEMORY_GUARD_ENV) == "1" or (cfg or {}).get("memory_guard") is False
+
+
+def _qwen4_guard_asked(cfg: dict | None) -> bool:
+    return (cfg or {}).get("memory_guard") is True or os.environ.get(QWEN4_MEMORY_GUARD_ENV) == "1"
+
+
+def qwen4_windows_discrete_card(cfg: dict | None) -> bool:
+    """True when this start runs on a discrete CUDA/HIP GPU (excludes UMA APUs and NVIDIA unified-memory chips).
+    False when it cannot be read so nothing is changed."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    if backend not in ("cuda", "hip"):
+        return False
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+            return bool(archs) and not any(a in HIP_IGPU_ARCHS for a in archs)
+        names = [str(n).lower() for n in engine_component._smi_query("name") if str(n).strip()]
+        if not names:
+            return False
+        gpus = (cfg or {}).get("gpu")
+        dev = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else 0)
+        name = names[dev] if isinstance(dev, int) and 0 <= dev < len(names) else names[0]
+        return not any(tok in name for tok in _QWEN4_UNIFIED_NV_TOKENS)
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return False
+
+
+def qwen4_windows_card_gib(cfg: dict | None) -> float | None:
+    """The video memory (GiB) of the discrete card this Windows start uses; None when it cannot be read."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            adapters = engine_component.windows_display_adapters()
+            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            return max(sizes) if sizes and max(sizes) > 0 else None
+        gl = gpu_list(cfg or {})
+        got = gpu_vram_mib(gl or [0], hip=False)
+        if got:
+            vals = [float(v) for v in got.values() if v and v > 0]
+            return min(vals) / 1024.0 if vals else None
+        return None
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return None
+
+
+def _qwen4_host_ram_gib() -> float:
+    """Total physical host RAM in GiB (0.0 when unavailable)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            *[(n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                                "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                                "ullAvailExtendedVirtual")]]
+            ms = _MemStat(dwLength=ctypes.sizeof(_MemStat))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                return float(ms.ullTotalPhys) / float(1 << 30)
+        from strata_control import cgroup_memory
+        total, _ = cgroup_memory.ram_bytes()
+        if total and total > 0:
+            return float(total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - fallback below
+        pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - unknown RAM keeps nothing
+        return 0.0
+
+
+def qwen4_memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: bool | None = None) -> bool:
+    """#8413: True when the Windows Qwen4 memory guard applies (CUDA/HIP discrete card, not disabled by
+    `"memory_guard": false` or STRATA_NO_QWEN4_MEMORY_GUARD=1). Default ON on Windows; opt-in on Linux via
+    `"memory_guard": true` or STRATA_QWEN4_MEMORY_GUARD=1 (RAM rules only; VRAM WDDM floor is Windows-only)."""
+    if not isinstance(cfg, dict) or _qwen4_guard_off(cfg) or not is_qwen4_cfg(cfg):
+        return False
+    if str(cfg.get("backend") or "cuda").lower() not in ("cuda", "hip"):
+        return False
+    if not (_qwen4_is_windows() if windows is None else windows) and not _qwen4_guard_asked(cfg):
+        return False
+    return qwen4_windows_discrete_card(cfg) if discrete is None else bool(discrete)
+
+
+def qwen4_with_windows_vram_rule(cfg: dict, args: list[str], *, windows: bool | None = None,
+                                 discrete: bool | None = None, vram_gib: float | None = None,
+                                 announce: bool = True) -> list[str]:
+    """Windows-only WDDM VRAM reserve guard for Qwen4 (#8413): raises Linux-tuned `--vram-reserve-mib 512` to the
+    card's WDDM floor (1280 / 960 / 640 MiB), and supplies that floor when omitted on strata-poly."""
+    if not (_qwen4_is_windows() if windows is None else windows) or not qwen4_memory_guard_on(
+        cfg, windows=windows, discrete=discrete
+    ):
+        return args
+    if vram_gib is None:
+        vram_gib = qwen4_windows_card_gib(cfg)
+    out, mib = qwen4_raised_vram_reserve(args, vram_gib, user_args.capture(cfg), add_if_missing=poly_engine(cfg))
+    if mib is None:
+        return args
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RESERVE_RAISED_NOTE.format(mib=mib)}", flush=True)
+    return out
+
+
+def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = None,
+                       windows: bool | None = None, discrete: bool | None = None) -> int:
+    """GiB of host RAM to keep free for a Qwen4 start (#8413), or 0 when off / overridden by explicit RAM flags."""
+    if not qwen4_memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return 0
+    arg_strs = [str(a) for a in (args or [])]
+    if any(f in arg_strs or any(a.startswith(f + "=") for a in arg_strs) for f in QWEN4_RAM_OWN_FLAGS):
+        return 0
+    own = (cfg.get("env") or {}).get(QWEN4_RAM_KEEP_ENV, os.environ.get(QWEN4_RAM_KEEP_ENV))
+    if own is not None and str(own).strip() != "":
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+    if ram_gib is None:
+        ram_gib = _qwen4_host_ram_gib()
+    return qwen4_ram_keep_gib(ram_gib)
+
+
+def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: float | None = None,
+                            windows: bool | None = None, discrete: bool | None = None,
+                            announce: bool = True) -> dict:
+    """Populate STRATA_RAM_KEEP_GIB in `env` for guarded Qwen4 starts when not already set."""
+    if QWEN4_RAM_KEEP_ENV in env:
+        return env
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0:
+        return env
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+    env[QWEN4_RAM_KEEP_ENV] = str(keep)
+    return env
+
+
+def qwen4_ram_floor_args(cfg: dict, args: list[str], *, takes_flag=None, ram_gib: float | None = None,
+                         windows: bool | None = None, discrete: bool | None = None) -> list[str]:
+    """Append `--conversation-cache-min-free-mib N` matching the RAM headroom floor when unset."""
+    flag = QWEN4_RAM_KEEP_FLOOR_FLAG
+    arg_strs = [str(a) for a in (args or [])]
+    if flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs):
+        return args
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0 or keep * 1024 <= 2560:
+        return args
+    if takes_flag is not None and takes_flag(flag) is False:
+        return args
+    return [*args, flag, str(keep * 1024)]
 
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()    # "draft_costs": true / false in a config overrides it
@@ -4690,6 +4948,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
+        qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -7258,6 +7518,16 @@ class Service:
             print("[strata] strata_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
+
+        def safe_head_ids(msgs):
+            """_head_prefix_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
+            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
+            try:
+                return self._head_prefix_ids(msgs, tools, kwargs)
+            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -7266,7 +7536,10 @@ class Service:
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
-            n = self._lcp_len(self._head_prefix_ids(messages[:k], tools, kwargs), ids)
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -7274,7 +7547,10 @@ class Service:
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            n = self._lcp_len(self._head_prefix_ids(cut, tools, kwargs), ids)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)

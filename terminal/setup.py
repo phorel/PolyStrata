@@ -6699,7 +6699,10 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
     """The picture readers beside the HIP engine: the CPU reader always (the fallback), and for "gpu" the HIP reader
     (tools/vision, STRATA_VISION_HIP) for the same architectures.  The HIP reader needs the ROCm environment the engine build
     sets; a build that fails leaves the CPU reader and says so (pictures still work, on the CPU)."""
-    if vision == "gpu" and not (shutil.which("hipconfig") or os.environ.get("ROCM_PATH")):
+    # The ROCm environment the engine build sets, again when this process has not set it (the engine was built earlier).  Not
+    # only when hipconfig is missing: a system ROCm older than ROCM_SYSTEM_MIN (6.2 here) has hipconfig while rocm_root picks
+    # the wheels in .venv, and cmake then stopped with "Unexpected HIP_PLATFORM:".
+    if vision == "gpu" and not os.environ.get("HIP_PLATFORM"):
         root, dirs = rocm_root(archs)                    # the engine was built earlier: set the same environment again
         os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                            "HIP_PATH": str(root)})
@@ -11016,11 +11019,35 @@ def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False
     return eng
 
 
+def poly_hip_pictures(asked) -> bool:
+    """Whether a poly family that reads pictures gets them on an AMD card: only when --vision asks for them (yes, gpu or
+    cpu), and only on Linux.  Opt-in, since the HIP picture reader has been checked on one card so far; without --vision
+    the model answers in text as before.  The Windows HIP build has no picture reader beside strata-poly yet."""
+    return not WIN and asked not in (None, "no", "none")
+
+
+def poly_hip_readers(eng: Path, vision: str, gpu: dict, llama):
+    """AMD on Linux: the picture readers beside strata-poly (tools/vision), as the HIP engine has them for its own-path families:
+    the CPU reader always, and the HIP reader for "gpu", built again only when tools/vision changed or one is missing.
+    Returns (vision, Reader) settled by hip_reader (the HIP reader, else the CPU one).  Inkling 2 Mini's inkling2v tower
+    is in vit_gpu.cu, which the HIP build compiles: on an RX 7900 XTX (gfx1100) the HIP reader matched the CPU reader on three
+    pictures (global cosine 0.999998, smallest per-token cosine 0.99973; compare_towers.py) in 0.26-0.40 s a picture
+    against 2.1-3.2 s, and the model described them correctly through the server."""
+    stamp = eng / "BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    vsrc = source_hash(VISION_SOURCES)
+    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    have = (eng / VEXE).exists() and meta.get("vision_src") == vsrc and (vision != "gpu" or (eng / HVEXE).exists())
+    if not have:
+        build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
+    return hip_reader(eng, vision, gpu)
+
+
 def build_engine_poly_hip(gpu, llama, portable=False, force_build=False) -> Path:
     """Compile strata-poly for this AMD GPU into engine-poly/ (again only when its source changed: a `git pull`).
     Windows: AMD's TheRock Windows wheels in .rocm-win (build_engine_poly_hip_win; portable: see that function).
     Linux: ROCm from rocm_root: a system ROCm 7 or AMD's TheRock wheels in .venv, as for the main engine's HIP
-    build.  There is no HIP image encoder: images stay off."""
+    build.  Its picture readers come from poly_hip_readers (Linux)."""
     if WIN:
         return build_engine_poly_hip_win(gpu, llama, portable, **({"force_build": True} if force_build else {}))
     eng = ROOT / ENGINE_POLY_DIR
@@ -11283,8 +11310,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         # so the size, the images and the small-card flags below are this card's
         warn(f"{title} runs on one card so far (--layer-split is not supported for it yet): using {gpu_name(gpu)}")
     sees = fam.get("vision") is True
-    if sees and hip:   # the image encoder is a CUDA program: no HIP build of it yet (as for the main engine)
-        say("  Images: the image encoder is a CUDA program: on the AMD card images are off (text answers).")
+    if sees and hip and not poly_hip_pictures(a.vision):
+        say("  Images: on Windows with an AMD card images are off for now (text answers)." if WIN else
+            "  Images: off on the AMD card unless asked (text answers); --vision gpu (or cpu) builds the picture reader.")
         sees = False
     unused = [flag for flag, given in (
         ("--vision", not sees and a.vision not in (None, "no", "none")),
@@ -11518,6 +11546,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
     eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
         build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+    reader = None
+    if hip and vision != "none":
+        vision, reader = poly_hip_readers(eng, vision, gpu, llama)
     lib_dirs = engine_lib_dirs(eng)
     ok(f"engine: {eng / POLY_EXE}")
 
@@ -11706,6 +11737,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                  "unless the engine is started with a larger --prompt-batch; a picture with more is refused")
         cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj), "model": str(gguf), "gpu": vision == "gpu",
                          "max_tokens": vt}
+        if reader is not None:                          # AMD: the HIP reader with the CPU reader behind it, or the CPU reader
+            from strata_control import vision_reader as VR
+            cfg["vision"] = VR.vision_section(reader, cfg["vision"])
         if vision == "cpu":
             cfg["vision"]["threads"] = max(1, (os.cpu_count() or 8) // 2)
     # requests at once: written only when given, else an earlier "parallel" is carried over (write_setup_config).
@@ -13009,6 +13043,22 @@ def qwen4_mtp_sidecar(shards: list[Path]) -> tuple[bool, Path | None]:
     return False, None
 
 
+def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
+    """Windows WDDM display-memory safety floor (MiB) matching engine/include/strata/core/low_vram_rules.hpp
+    (#8413): 1280 MiB on >=15 GiB cards, 960 on >=9.5 GiB, 640 on >=5.5 GiB (e.g. 8 GB RTX 5060 Laptop)."""
+    try:
+        gib = float(vram_gb or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
     """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq) on
     strata-poly: uses the standard strata-poly engine (prebuilt release archive or local --build), pinned 2-shard
@@ -13277,6 +13327,17 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += ["--kv", kv]
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
+    elif sys.platform.startswith("win") and not (
+        any(is_uma_igpu(cards[i]) for i in multi) if multi else is_uma_igpu(gpu)
+    ):
+        card_vram = (
+            min((float(cards[i].get("vram_gb") or 0.0) for i in multi), default=float(gpu.get("vram_gb") or 0.0))
+            if multi else float(gpu.get("vram_gb") or 0.0)
+        )
+        floor = qwen4_wddm_reserve_floor_mib(card_vram)
+        if floor is not None:
+            args += ["--vram-reserve-mib", str(floor)]
+            ok(f"Windows display memory reserve: {floor} MiB (--vram-reserve-mib; keeps WDDM from paging GPU memory to RAM)")
     cores = cpu_cores()
     threads = hybrid_pool_workers(cores)
     if threads is not None:

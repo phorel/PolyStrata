@@ -320,7 +320,7 @@ RX 9060 XT on Linux ([#309](https://github.com/simplexai-labs/PolyStrata/issues/
 
 Not run yet: `--expert-gpu` on two cards (built but not run), `--layer-split`
 on two unequal cards (below; it has run on two RTX 2070 Super), UD-Q4_K_XL on the 8 GB card and UD-Q4_K_XL on a Mac.
-Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA or Apple Silicon Metal) or on the CPU (`--vision cpu`).
+Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA, AMD HIP on Linux, or Apple Silicon Metal) or on the CPU (`--vision cpu`). On an AMD card on Linux pictures are opt-in: without `--vision` the model answers in text as before, and with `--vision gpu` (or `cpu`) setup builds the picture readers beside strata-poly (`tools/vision`: the HIP reader, and the CPU reader to fall back on), as for the own-path families. Measured on an RX 7900 XTX (gfx1100, ROCm 7 wheels, Linux): the HIP reader matched the CPU reader on three pictures (`compare_towers.py`: global cosine 0.999998, smallest per-token cosine 0.99973) in 0.26-0.40 s a picture against 2.1-3.2 s on the CPU, took 791 MiB of VRAM at 1,024 image tokens, and the model described an illustration and a Blender render correctly through the server (6-8 s a request). The Windows HIP build has no picture reader beside strata-poly yet.
 Setup downloads the DFlash2 drafter (`Inkling-2-Mini-DFlash2-mix.safetensors`, 0.55 GB) and enables `--draft-model` by default on
 a Mac or an NVIDIA card that holds all of the model's experts (`--no-draft` or `--mtp off` at setup leaves it off; on a
 card that holds only part of the experts it stays off by default so it does not crowd out cached experts, and `--mtp on`

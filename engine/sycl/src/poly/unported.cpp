@@ -62,7 +62,10 @@ auto strata::poly::fattn_fits(int, int, int, int, unsigned long) -> bool { retur
 auto strata::poly::fattn_q8(float const*, strata::poly::Kvq8, strata::poly::Kvq8, long, int, float*, int, int, int, float, float*, unsigned long, void*) -> bool { strata_poly_sycl_unported("poly::fattn_q8"); }
 auto strata::poly::fdec_f16(float const*, unsigned short const*, unsigned short const*, long, int, long long const*, int, float*, int, int, int, float, float*, unsigned long, void*, bool, float*) -> bool { strata_poly_sycl_unported("poly::fdec_f16"); }
 auto strata::poly::fdec_fits(int, int, int, int, unsigned long) -> bool { return false; }
+auto strata::poly::fdec_nvfp4(float const*, unsigned char const*, unsigned char const*, long, int, long long const*, int, float*, int, int, int, float, float*, unsigned long, void*, bool, float*) -> bool { return false; }
 auto strata::poly::fdec_q8(float const*, strata::poly::Kvq8, strata::poly::Kvq8, long, int, long long const*, int, float*, int, int, int, float, float*, unsigned long, void*, bool, float*) -> bool { strata_poly_sycl_unported("poly::fdec_q8"); }
+auto strata::poly::fdec_xor_enabled() -> bool { return false; }
+auto strata::poly::fdec_xor_override(int) -> void {}
 auto strata::poly::gdn_block(float*, float*, float*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::gdn_block"); }
 auto strata::poly::gdn_step_seqs(float*, float*, float*, float const*, float const*, strata::poly::SeqStates const&, float const*, float const*, float*, int, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::gdn_step_seqs"); }
 auto strata::poly::guard_half_sums(float*, long, int, int, float*, void*) -> void { strata_poly_sycl_unported("poly::guard_half_sums"); }

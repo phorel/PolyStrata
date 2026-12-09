@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -10,6 +11,7 @@
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/fp16.hpp"
+#include "strata/quant/isa.hpp"
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
@@ -72,6 +74,7 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
+    int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
@@ -81,6 +84,7 @@ struct Rows {
 
 Rows rows_of(int type) {
     Rows r;
+    r.weight_type = type;
     const Q::TypeInfo* t = Q::type_info(type);
     if (t == nullptr) return r;
     if (t->type == Q::Type::F32 || t->type == Q::Type::F16 || t->type == Q::Type::BF16) {
@@ -112,11 +116,19 @@ thread_local bool in_task = false;   // this thread is running a task of a batch
 
 constexpr int kUses = 8;   // an expert's uses taken together by the gate and up products
 
+std::atomic<int> g_cpu_iq8_override{-1};
+
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+    if (m >= 5 && (n % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(t.weight_type)) {
+        for (int q = 0; q < nr; ++q) {
+            cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
+        }
+        return;
+    }
     if (nr == 4 && t.x4 && !(m > 1 && t.dots)) {
         for (int k = 0; k < m; ++k) {
             float o[4];
@@ -133,6 +145,54 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 }
 
 }  // namespace
+
+bool cpu_iq8_enabled() noexcept {
+    const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+}
+
+void cpu_iq8_override(int mode) noexcept {
+    g_cpu_iq8_override.store(mode, std::memory_order_relaxed);
+}
+
+bool cpu_iq8_supported(int type) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    if (!Q::isa_ok(Q::Isa::Avx2)) return false;
+    switch (type) {
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 18:  // IQ3_XXS
+        case 21:  // IQ3_S
+        case 22:  // IQ2_S
+        case 23:  // IQ4_XS
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_iq8_dot_rows_avxvnni(type, n, m, out, w_row, act_rows);
+        return;
+    }
+#endif
+    detail::cpu_iq8_dot_rows_avx2(type, n, m, out, w_row, act_rows);
+#else
+    (void) type; (void) n; (void) m; (void) out; (void) w_row; (void) act_rows;
+#endif
+}
 
 CpuDotX4 cpu_dot_x4(int type) {
     const Rows r = rows_of(type);
@@ -740,10 +800,25 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
         one.resize((size_t) 4 * n);
+        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
         for (int r = r0; r < r1;) {
             const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
+                if (iq8_down && runp[u + 1] - runp[u] >= 5) {
+                    for (int i = runp[u]; i < runp[u + 1];) {
+                        const int m = std::min(kUses, runp[u + 1] - i);
+                        const void* a[kUses];
+                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            cpu_iq8_dot_rows(d_type, n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) q * n + byp[i + k]] = o[k];
+                        }
+                        i += m;
+                    }
+                    continue;
+                }
                 if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
                     for (int i = runp[u]; i < runp[u + 1];) {
                         const int m = std::min(kUses, runp[u + 1] - i);

@@ -66,4 +66,22 @@ bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
 
+/// Opt-in XOR-swizzled HD=256 NTL=2 decode kernel switch (`STRATA_POLY_FDEC_XOR=1`, default OFF).
+#if defined(STRATA_GPU_METAL)
+inline bool fdec_xor_enabled() { return false; }
+inline void fdec_xor_override(int) {}
+inline bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int,
+                       int, int, float, float*, size_t, void*, bool = false, float* = nullptr) {
+    return false;
+}
+#else
+bool fdec_xor_enabled();
+void fdec_xor_override(int mode);   // -1 = read env, 0 = force off, 1 = force on (tests)
+
+/// Opt-in XOR-swizzled Tensor Core decode over native unrotated NVFP4-G16 caches (`STRATA_POLY_FDEC_XOR=1`).
+bool fdec_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
+                const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale,
+                float* scratch, size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
+#endif
+
 }  // namespace strata::poly
