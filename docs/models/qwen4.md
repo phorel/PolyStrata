@@ -35,22 +35,24 @@ Useful options:
 - **Vision (images, NVIDIA CUDA):** pass `--vision yes` (or `--vision gpu` / `--vision cpu`) to fetch Unsloth's pinned
   `mmproj-BF16.gguf` (902.8 MB, `qwen3vl_merger`). Uses the GPU encoder at 15.5 GB+ VRAM and the CPU encoder below that.
 - **Speculative decoding:** embedded MTP (`blk.40`) is enabled by default on `strata-poly` (CUDA, HIP and Metal); pass
-  `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). Pass `--drafter dflash2` on Windows / Linux
-  (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
-  790 MB, passed via `--draft-model`). On Metal, DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set
-  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By default both drafters guess among the first 131,072 tokens;
-  three opt-in draft LM head modes are available (all off by default, target `output.weight` stays untouched so greedy
-  verification has zero quality loss):
+  `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). With `--batch N` (or `"parallel": N`), pass
+  `--batch-mtp` (or `STRATA_BATCH_MTP=1`) so concurrent batch slots also draft and verify embedded/standalone MTP
+  proposals. Pass `--drafter dflash2` on Windows / Linux (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional
+  DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, 790 MB, passed via `--draft-model`; solo decoding only). On Metal,
+  DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By
+  default both drafters guess among the first 131,072 tokens; three opt-in draft LM head modes are available (all off by
+  default, target `output.weight` stays untouched so greedy verification has zero quality loss):
   - **Curated EN+CJK draft vocabulary (`--draft-vocab-file PATH` or `STRATA_QWEN4_DRAFT_VOCAB_FILE`):** loads a raw
     little-endian `int32` token-ID list such as `terminal/data/draft_vocab.bin` (106,299 frequency-ranked EN+CJK tokens
     covering all 55,328 Han tokens in Qwen4's 99K–151K+ range plus control tokens `>= 248000`) and remaps draft hits
-    back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP and DFlash2, and on Metal for DFlash2.
-    Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, `STRATA_QWEN4_DRAFT_HEAD2=1`, or `--batch-mtp`.
+    back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP (solo and `--batch-mtp`) and DFlash2,
+    and on Metal for DFlash2. Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, or
+    `STRATA_QWEN4_DRAFT_HEAD2=1`.
   - **4-bit (`Q4_0`) draft LM head (`--draft-head-q4` or `STRATA_QWEN4_DRAFT_HEAD_Q4=1`, CUDA and HIP):** packs the
     selected draft rows (curated file or prefix) directly into planar `Q4_0` (`116.8 MiB` for 106,299 rows vs `170.3 MiB`
     gathered `Q6_K` or `220.6 MiB` gathered `Q8_0`; `144.0 MiB` for the 131,072 prefix) without touching target
-    `output.weight`. Orthogonal to `--draft-vocab-file`; cannot be combined with `STRATA_QWEN4_DRAFT_HEAD2=1` or
-    `--batch-mtp`. Measured on RTX 4090 D (`UD-IQ2_XS`, 256 tokens, `T=0`, 256/256 bit-exact with `--no-draft`):
+    `output.weight`. Orthogonal to `--draft-vocab-file` and compatible with `--batch-mtp`; cannot be combined with
+    `STRATA_QWEN4_DRAFT_HEAD2=1`. Measured on RTX 4090 D (`UD-IQ2_XS`, 256 tokens, `T=0`, 256/256 bit-exact with `--no-draft`):
     combining `draft_vocab.bin` + `--draft-head-q4` cuts DFlash2 round GPU time by 17–19% (`0.94 → 0.77 ms/round`),
     raises English DFlash2 from `225.0 → 238.4 tok/s` (`+6.0%`), raises Chinese MTP from `249.1 → 259.2 tok/s`
     (`+4.0%`, avoiding the `--draft-vocab 65536` collapse to `183.4 tok/s` / `25.9%` acceptance), and raises Code MTP
@@ -75,14 +77,15 @@ All downloads come from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsl
 and embedded MTP weights, and shard 2 holds the PLE n-gram table (shared by hardlink across tiers that use the same PLE
 table). `strata-poly` opens shard 1 via `--model` and maps shard 2 automatically.
 
-`--ple-direct` (opt-in, CUDA and HIP) reads the table's rows straight from disk instead of the map: the same Direct
-n-gram row reader the Flash Next engine uses for its own PLE (unbuffered reads, a ~100 MB row cache, an SSD
-keep-alive), so the table's bytes stay out of RAM and the VRAM reserve no longer counts them as files that need page
-cache. A prompt's rows then come from the SSD while it is read: on a Windows PC with a PCIe 3.0 SSD prompts were read
-about 3.4 times slower than with the map (PR #440's report), so it is not the default. Apple Silicon always keeps the
-map (its gathers need no copy at all).
+`--ple-direct` (opt-in on CUDA, HIP, and Metal) reads the table's rows straight from disk instead of the map: the same
+Direct n-gram row reader the Flash Next engine uses for its own PLE (unbuffered reads / `F_NOCACHE` on macOS, a bounded
+row cache sized by `STRATA_PLE_CACHE_ROWS`, default `1048576` / ~100 MB, `0` disables, and an SSD keep-alive), so the
+table's bytes stay out of RAM and the VRAM reserve no longer counts them as files that need page cache. A prompt's rows
+then come from the SSD while it is read: on a Windows PC with a PCIe 3.0 SSD prompts were read about 3.4 times slower
+than with the map (PR #440's report), so it is not the default. Without `--ple-direct`, Apple Silicon keeps the map
+(small gathers write straight into unified memory with no copy at all).
 
-With `--ple-direct` the reader also reads ahead on Linux (`STRATA_QWEN4_PLE_AHEAD=0` turns it off; on Windows it is
+With `--ple-direct` the reader also reads ahead on Linux and macOS (`STRATA_QWEN4_PLE_AHEAD=0` turns it off; on Windows it is
 off by default and `STRATA_QWEN4_PLE_AHEAD=1` turns it on): a verify window's rows are asked for while its guesses are
 drafted, and a prompt's rows in chunks of 1,024 tokens up to 4,096 tokens ahead of the call being read. On an RTX 4060
 Laptop 8 GB with an RS1D0TSSD710 SSD and UD-IQ4_XS, `--kv q8_0`, decode went from 82.88 ± 2.86 to 86.05 ± 1.00

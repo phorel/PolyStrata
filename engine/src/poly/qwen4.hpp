@@ -14,9 +14,9 @@
 #include "gdn_mma_control.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "qwen4_lm_head_sm120.hpp"
-#include "strata/ngram/ple_reader.hpp"
 #endif
 
 #include <array>
@@ -34,6 +34,7 @@ class Qwen4 final : public Engine {
 public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
@@ -44,6 +45,8 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
+    Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
+    Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
@@ -69,9 +72,16 @@ protected:
     bool draft_h_from_residual() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
-    bool bells() const override { return bells_on_; }
+    bool bells() const override {
+#if defined(STRATA_GPU_METAL)
+        return true;
+#else
+        return bells_on_;
+#endif
+    }
     bool bell_optin() const override { return bells_on_; }
     bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }
@@ -101,8 +111,8 @@ protected:
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
-    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
+    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -132,6 +142,7 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
@@ -299,7 +310,6 @@ private:
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
                      bool upload_gpu = true);
-#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
     /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
     /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
     /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
@@ -312,11 +322,10 @@ private:
     void ple_prompt_drain(int64_t end);
     /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
     void ple_ahead_reset();
-#endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
-    void attn_rows(Block& B, CacheSlot& S, int il, int n);
+    void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
@@ -386,7 +395,6 @@ private:
     std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
     size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
     size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
-#if !defined(STRATA_GPU_METAL)
     static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
     std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
     strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
@@ -410,7 +418,6 @@ private:
     /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
     /// (ple_ahead_raw_, ple_pr_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
-#endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -485,8 +492,12 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
-    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
@@ -536,6 +547,10 @@ private:
     std::vector<float*> loop_taps_, loop_taps_home_;
     std::vector<float*> loop_next_taps_, loop_next_taps_home_;
     float *loop_cat_ = nullptr, *loop_lo_ = nullptr, *loop_delta_ = nullptr, *loop_stats_ = nullptr;
+
+    // Opt-in load-time dense weight requantization (--dense-requant)
+    uint32_t dense_type_ = 0;
+    bool dense_requant_head_ = false;
 };
 
 }  // namespace strata::poly

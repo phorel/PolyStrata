@@ -2953,7 +2953,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     if (threadIdx.x != 0) return;
     for (int k = 1; k < int(blockDim.x) / WARP; ++k) at = min(at, first[k]);
     out->token = at < n ? at : 0;
-    out->prob = 1.0f / sum;
+    out->prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
@@ -4413,7 +4413,13 @@ void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream,
 }
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt) {
+    (void) gpu_skip_min;
+    (void) tail_renorm;
+    (void) skip_cnt;
+    if (gpu_route_top > 0 || gpu_skip_weight > 0.f)
+        throw std::invalid_argument("route_rows: GPU-native pruning is currently supported on Metal only");
     if (rows <= 0) return;
     if (n_expert > ROUTE_PER * WARP || n_used > WARP)
         throw std::invalid_argument("route_rows: more than 512 experts, or more than 32 a token");
