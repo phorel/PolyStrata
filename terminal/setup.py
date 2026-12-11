@@ -8913,19 +8913,19 @@ def choices_from_config(cfg_path: Path) -> dict:
                 vis is None or int(val("--vram-reserve-mib")) != VISION["gpu"]["reserve_mib"]) else None}
 
 
+def _calibration_match(ch: dict, model: str | None, family: str | None) -> bool:
+    if model and (not ch["model"] or ch["model"].casefold() != model.casefold()):
+        return False
+    if family and (not ch["family"] or ch["family"].casefold() != family.casefold()):
+        return False
+    return True
+
+
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
     skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)
-    if not (model or family):
-        return [c for c in have if choices_from_config(c)["family"] not in skip]
-    out = []
-    for c in have:
-        ch = choices_from_config(c)
-        if ch["family"] in skip:                         # the tuning measures Flash-Next's engine settings
-            continue
-        if (not model or ch["model"] == model) and (not family or ch["family"] == family):
-            out.append(c)
-    return out
+    return [c for c in have
+            if (ch := choices_from_config(c))["family"] not in skip and _calibration_match(ch, model, family)]
 
 
 def find_in(roots: list, rel: str):
@@ -14324,16 +14324,16 @@ def main() -> int:
                  "change them: " + ("START-HERE.bat" if WIN else "./setup.sh") + " --setup --model NAME "
                  + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
-        matched = [c for c in have
-                   if (not a.model or choices_from_config(c)["model"] == a.model)
-                   and (not a.family or choices_from_config(c)["family"] == a.family)]
         targets = calibration_targets(have, a.model, a.family)
-        if not targets:
-            if (a.model or a.family) and not matched:    # #2036: --model/--family names a model that is not installed
-                names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
-                fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
-                     "calibrate an installed model, or set this one up first without --calibrate")
-            targets = matched
+        if not targets:                                # #2036 / #601: distinguish non-calibratable installs from missing ones
+            matched = [c for c in have if _calibration_match(choices_from_config(c), a.model, a.family)]
+            if matched:
+                names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in matched}))
+                warn(f"--calibrate measures settings of the Qwen3.8-Flash-Next engine only: nothing to tune for {names}")
+                return 0
+            names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
+            fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
+                 "calibrate an installed model, or set this one up first without --calibrate")
         have = targets
         engine_update_note()
         pick_cfg = have[0]
