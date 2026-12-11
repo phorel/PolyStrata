@@ -6,6 +6,8 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+// grf_size (blas.cpp, inkling_attend.cpp): sycl.hpp brings it in from oneAPI 2026.2, not in 2026.1 (backends.yml's)
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
 #include <cstring>

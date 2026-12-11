@@ -136,6 +136,13 @@ if(BUILD_TESTING)
   target_link_libraries(poly_sycl_graph_events_test PRIVATE strata_poly_sycl_gpu)
   add_test(NAME poly_sycl_graph_events COMMAND poly_sycl_graph_events_test)
   set_tests_properties(poly_sycl_graph_events PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
+  # the same from two threads: waits on an event while its capture ends and its graph goes (capture_mu)
+  add_executable(poly_sycl_graph_threads_test ${_poly_dir}/poly_tests/graph_threads_test.cpp)
+  target_include_directories(poly_sycl_graph_threads_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
+  target_compile_options(poly_sycl_graph_threads_test PRIVATE -Wno-unused-parameter)
+  target_link_libraries(poly_sycl_graph_threads_test PRIVATE strata_poly_sycl_gpu Threads::Threads)
+  add_test(NAME poly_sycl_graph_threads COMMAND poly_sycl_graph_threads_test)
+  set_tests_properties(poly_sycl_graph_threads PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
   # Inkling 2's kernel tests from src/poly: host code only (CUDA runtime calls and the kernels' entry points), so they
   # compile unchanged as C++ over poly_compat, as the engine does, against this port's kernels
   foreach(t inkling2 inkling2_attend)
