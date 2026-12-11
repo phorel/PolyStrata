@@ -16484,6 +16484,8 @@ void Engine::keep(int n, const PolyCommitPath* path) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
+    int32_t kept_tok[8] = {};
+    const int32_t* draft_tok_ptr = win_tok_;
     if (win_tree_verify_) {
         PolyCommitPath p{};
         if (path) {
@@ -16491,6 +16493,8 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         } else {
             for (int i = 0; i < n; ++i) p.idx[i] = (int8_t) i;
         }
+        for (int i = 0; i < n; ++i) kept_tok[i] = win_tok_[(int) p.idx[i]];
+        draft_tok_ptr = kept_tok;
         win_tree_verify_ = false;
         win_ro_verify_ = false;
         commit_ro_verify_tree(n, p);
@@ -16523,7 +16527,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
             pos_ -= from;
         }
     }
-    if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
+    if (draft_) draft_rows(draft_tok_ptr, ahead_pos_ == pos_ && draft_tok_ptr[0] == ahead_tok_ ? 1 : 0, n);
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);

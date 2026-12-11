@@ -1209,6 +1209,12 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     d->set_draft_sources(&d_dmtp_t1_->token, &d_dmtp_t1_->prob, d_dmtp_h_mtp_);
 
     opt_.window = std::min(opt_.window, d->block_size());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (tree_en_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 4 &&
+        opt_.window >= 4 && opt_.window <= 8) {
+        d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
+    }
+#endif
     if (!d->prepare(err))
         throw std::runtime_error("failed to prepare DMTP graphs: " + err);
 
@@ -5560,7 +5566,7 @@ void Qwen4::alloc_ro_verify() {
             qsa_ro_kraw_ = (float*) dmalloc((size_t) qsa_ro_count_ * 8u * (size_t) idx_dim_ * sizeof(float),
                                             "QSA tree idx_kraw stash");
         }
-        if (df2_ && df2_->tree_mode()) {
+        if ((df2_ && df2_->tree_mode()) || (dmtp_ && dmtp_->tree_mode())) {
             std::fprintf(stderr,
                          "strata-poly: qwen4: Lattice-DDTree B<=%d active (temp=%.2f, decay=%.2f, width=%d, dense<=%lld)\n",
                          opt_.window, tree_temp_, tree_decay_, tree_width_, (long long) tree_dense_limit_);
@@ -5578,8 +5584,10 @@ void Qwen4::commit_ro_verify(int n) {
 }
 
 bool Qwen4::tree_verify_supported() const {
+    const bool has_drafter = (df2_ != nullptr && df2_->block_size() >= 3) ||
+                             (dmtp_ != nullptr && dmtp_->block_size() >= 4);
     return tree_en_ && ro_verify_supported() && d_gdn_ro_ != nullptr && d_tree_ != nullptr && !basinkv_on() &&
-           kv_ring() == 0 && df2_ != nullptr && df2_->block_size() >= 3;
+           kv_ring() == 0 && has_drafter;
 }
 
 bool Qwen4::tree_verify_active(int t) const {
@@ -5591,8 +5599,10 @@ bool Qwen4::tree_verify_active(int t) const {
 }
 
 const PolyTreeSpec* Qwen4::block_tree() const {
-    if (!df2_ || !df2_->tree_mode() || dflash2_draw_context().temperature > 0.0f) return nullptr;
-    const PolyTreeSpec* ts = df2_->last_tree();
+    if (dflash2_draw_context().temperature > 0.0f) return nullptr;
+    const PolyTreeSpec* ts = nullptr;
+    if (dmtp_ && dmtp_->tree_mode()) ts = dmtp_->last_tree();
+    else if (df2_ && df2_->tree_mode()) ts = df2_->last_tree();
     if (!ts || ts->is_linear || !tree_verify_active((int) ts->n)) return nullptr;
     return ts;
 }
@@ -5629,6 +5639,13 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         }
         if (df2_) {
             q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
+        }
+        if (dmtp_) {
+            q4_compact_rows_f32(dmtp_->landing(), (size_t) dmtp_->n_taps() * (size_t) n_embd_, n, path, st_);
+        }
+        if (draft_ && draft_h_from_residual() && hn_) {
+            const size_t dh = (size_t) draft_h_floats();
+            q4_compact_rows_f32(hn_ + dh, dh, n, path, st_);
         }
     }
     if (qsa_ro_kraw_ && qsa_ro_count_ > 0) {
@@ -5754,6 +5771,14 @@ void Qwen4::guess_block(int32_t token) {
         }
 
         // Step 2: Run single-graph DMTP block round conditioned on (T1, h_mtp) -> [T1, d1..d6] & [t1_prob, c1..c6]
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        {
+            const bool want_tree = tree_verify_active(dmtp_->block_size()) && dflash2_draw_context().temperature <= 0.0f;
+            if (want_tree != dmtp_->tree_mode()) {
+                dmtp_->set_tree_mode(want_tree, tree_temp_, tree_decay_, tree_width_);
+            }
+        }
+#endif
         int32_t toks[DmtpDrafter::kMaxDrafts] = {};
         float probs[DmtpDrafter::kMaxDrafts] = {};
         int got = 0;
@@ -5776,7 +5801,8 @@ void Qwen4::guess_block(int32_t token) {
 
         const int avail = std::min({room, got, DmtpDrafter::kMaxDrafts});
         int keep = avail;
-        if (dmtp_conf_cut_mode_ != 0 && dflash2_draw_context().temperature <= 0.0f)
+        const bool is_dmtp_tree = (dmtp_->tree_mode() && block_tree() != nullptr);
+        if (!is_dmtp_tree && dmtp_conf_cut_mode_ != 0 && dflash2_draw_context().temperature <= 0.0f)
             keep = dmtp_conf_adapt_.keep_count(probs, avail, avail);
         for (int i = 0; i < keep; ++i) {
             h_block_[i].token = toks[i];
@@ -5843,7 +5869,7 @@ void Qwen4::output_rows(int first, int rows, float* h) {
             const int nt = dmtp_->n_taps();
             float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
             DmtpDrafter::tap_copy_rows(h, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, rows, st_);
-            if (dmtp_early_commit_) {
+            if (dmtp_early_commit_ && !win_tree_verify_) {
                 ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
                 std::string err;
                 if (dmtp_->commit_after(ev_dmtp_tap_, dmtp_->landing(), rows, dmtp_win_pos0_, err)) {
