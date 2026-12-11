@@ -412,14 +412,6 @@ public:
         if (at > 0 && has_mark(cur(), at)) cur().last_prefix = at;
     }
 
-    /// One more checkpoint of the prompt resume() took up: where its static system/tools prefix ends.
-    /// Strict no-op when auto_prefix_mib == 0 so the default path stays byte-identical.
-    void prefix_at(int64_t at) {
-        std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.auto_prefix_mib < 1) return;
-        prefix_ = at;
-    }
-
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);

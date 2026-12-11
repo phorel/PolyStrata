@@ -2663,33 +2663,6 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
     return st;
 }
 
-uint64_t Engine::metal_system_ram_bytes() {
-    static const uint64_t ram = [] {
-#if defined(__APPLE__)
-        uint64_t mem = 0;
-        size_t len = sizeof(mem);
-        if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && len == sizeof(mem)) return mem;
-#endif
-        return uint64_t(0);
-    }();
-    return ram;
-}
-
-std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
-    std::optional<uint64_t> file_backed_avail,
-    uint64_t total_ram,
-    uint64_t wired_bytes,
-    uint64_t reclaimable_bytes) {
-    if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / external-GPU-pressure guard: if wired pages exceed 55% of RAM, stay strictly on conservative
-    // free + file-backed availability so balanced Metal backs off before hitting IOGPU OOM.
-    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
-    if (wired_bytes > wired_limit) return file_backed_avail;
-    const uint64_t non_wired = total_ram > wired_bytes ? total_ram - wired_bytes : 0;
-    const uint64_t reclaim = std::min(reclaimable_bytes, non_wired);
-    return std::min(non_wired, std::max(*file_backed_avail, reclaim));
-}
-
 std::optional<uint64_t> Engine::metal_host_available() const {
     return strata::core::available_host_bytes();
 }

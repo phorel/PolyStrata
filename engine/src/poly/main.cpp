@@ -2663,36 +2663,6 @@ int serve(Session& ss) {
         std::vector<int32_t> l = engine.take_lost_all();
         if (!l.empty()) lost(strata::poly::BasinKvBlockLost(std::move(l)), seq0_busy);
     };
-    // --trace-events: the batch steps' decode_window TTRACE lines ("batch":true), at most one each 250 ms and one when
-    // the steps stop (no slot writes, a command line comes, a prompt read goes on, or a step fails).  Off: nothing.
-    bool bdec_open = false;
-    Clock::time_point bdec_t0;
-    strata::poly::Stats bdec_st0;
-    int64_t bdec_tokens = 0, bdec_steps = 0, bdec_drafts_off = 0, bdec_drafts_acc = 0;
-    int bdec_slots_max = 0;
-    const auto flush_batch_decode_window = [&](bool force) {
-        if (!ss.trace_events || !bdec_open) return;
-        const double wms = ms_since(bdec_t0);
-        if (!force && wms < 250.0) return;
-        const strata::poly::Stats cur = engine.stats();
-        if (bdec_tokens > 0) {
-            char extra[256];
-            std::snprintf(extra, sizeof(extra),
-                          "\"tokens\":%lld,\"batch\":true,\"active_slots\":%d,\"steps\":%lld,"
-                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
-                          (long long) bdec_tokens, bdec_slots_max, (long long) bdec_steps,
-                          (long long) bdec_drafts_off, (long long) bdec_drafts_acc);
-            emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, bdec_st0, extra);
-            std::fflush(stdout);
-        }
-        bdec_tokens = bdec_steps = bdec_drafts_off = bdec_drafts_acc = 0;
-        bdec_slots_max = 0;
-        bdec_open = !force;
-        if (bdec_open) {
-            bdec_t0 = Clock::now();
-            bdec_st0 = cur;
-        }
-    };
     const auto step = [&](bool seq0_busy = false) -> bool {
         drain_lost(seq0_busy);
         seqs.clear();
@@ -4793,6 +4763,7 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        bool cli_handled = true;
         if (a == "--model") o.model = val();
         else if (a == "--shard") o.shards.push_back(val());
         else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
@@ -5161,8 +5132,11 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.draft_cache_boost = x;
+        } else {
+            cli_handled = false;
         }
-        else if (a == "--check-batch") check = std::atoi(val());
+        if (cli_handled) continue;
+        if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
