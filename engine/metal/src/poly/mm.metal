@@ -8,7 +8,7 @@
 using namespace mpp::tensor_ops;
 
 struct MmArgs {
-    device void* p[6];   // the first matrix, the rows' fp16 activations, y, ids (or null), bounds (or null), from (or null)
+    device void* p[7];   // the first matrix, the rows' fp16 activations, y, ids (or null), bounds (or null), from (or null), at (or null)
     ulong stride;        // bytes from one matrix to the next
     ulong row_bytes;     // bytes of one matrix row
     ulong ld;            // floats from one row of y to the next
@@ -24,10 +24,11 @@ kernel void poly_mm(constant MmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_posi
     device const int* bounds=static_cast<device const int*>(a.p[4]);
     device const int* ids=static_cast<device const int*>(a.p[3]);
     device const int* from=BY_IDX ? static_cast<device const int*>(a.p[5]) : nullptr;
+    device const long* at=static_cast<device const long*>(a.p[6]);
     const int e=int(tg.z),lo=bounds?bounds[e]:0,hi=bounds?bounds[e+1]:a.total,r0=lo+int(tg.y)*TM;
     if(r0>=hi) return;   // past this matrix's rows: the whole threadgroup leaves
     const int f0=int(tg.x)*TN;
-    device const uchar* w0=static_cast<device const uchar*>(a.p[0])+ulong(e)*a.stride+ulong(f0)*a.row_bytes;
+    device const uchar* w0=static_cast<device const uchar*>(a.p[0])+(at?ulong(at[e]):ulong(e)*a.stride)+ulong(f0)*a.row_bytes;
     // the matrix's rows: a tile past them reads nothing there
     tensor<device half,dextents<int32_t,2>,tensor_inline> tX(static_cast<device half*>(a.p[1])+(BY_IDX ? 0ul : ulong(lo)*a.ni),
                                                              dextents<int32_t,2>(a.ni,BY_IDX ? a.total : (hi-lo)));
@@ -114,12 +115,12 @@ template [[host_name("poly_gemm_float_64_64_4")]] kernel decltype(poly_gemm<floa
 template [[host_name("poly_gemm_float_64_32_4")]] kernel decltype(poly_gemm<float,float,64,32,4>) poly_gemm<float,float,64,32,4>;
 
 // poly_mm_<type>_<TM>_<TN>_<TK>_<SG>: TM rows of a matrix, TN outputs, TK values a step, SG SIMD groups.  Every type
-// has the default tile and its 32-row form (a launch of matrices of 32 rows or fewer); the others are for
-// poly_mm_bench, on the expert types of LFM2.5 and Qwen3.6.
+// has the default tile (64,64,64,4), its 32-row form (32,64,64,4), and smaller TK=32 / TM=16 non-indexed tiles; the
+// indexed path keeps only (64,64,64,4) and (32,64,64,4), and MM_TRY adds (128,64,64,4) for poly_mm_bench.
 #define MM_(name,QK,TM,TN,TK,SG) template [[host_name("poly_mm_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_mm<block_##name,QK,dequantize_##name<half4x4>,TM,TN,TK,SG,false>) poly_mm<block_##name,QK,dequantize_##name<half4x4>,TM,TN,TK,SG,false>;
 #define MM_IDX_(name,QK,TM,TN,TK,SG) template [[host_name("poly_mm_idx_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_mm<block_##name,QK,dequantize_##name<half4x4>,TM,TN,TK,SG,true>) poly_mm<block_##name,QK,dequantize_##name<half4x4>,TM,TN,TK,SG,true>;
-#define MM(name,QK) MM_(name,QK,64,64,64,4) MM_(name,QK,32,64,64,4) MM_IDX_(name,QK,64,64,64,4) MM_IDX_(name,QK,32,64,64,4) template [[host_name("poly_dq_" #name)]] kernel decltype(poly_dq<block_##name,QK,dequantize_##name<half4x4>>) poly_dq<block_##name,QK,dequantize_##name<half4x4>>;
-#define MM_TRY(name,QK) MM_(name,QK,64,64,32,4) MM_(name,QK,128,64,64,4)
+#define MM(name,QK) MM_(name,QK,64,64,64,4) MM_(name,QK,32,64,64,4) MM_(name,QK,64,64,32,4) MM_(name,QK,32,64,32,2) MM_(name,QK,16,64,64,2) MM_(name,QK,16,64,32,2) MM_IDX_(name,QK,64,64,64,4) MM_IDX_(name,QK,32,64,64,4) template [[host_name("poly_dq_" #name)]] kernel decltype(poly_dq<block_##name,QK,dequantize_##name<half4x4>>) poly_dq<block_##name,QK,dequantize_##name<half4x4>>;
+#define MM_TRY(name,QK) MM_(name,QK,128,64,64,4)
 MM(q4_0,32) MM(q4_1,32) MM(q5_0,32) MM(q5_1,32) MM(q8_0,32) MM(q2_0,64) MM(mxfp4,32) MM(nvfp4,64)
 MM(q2_K,256) MM(q3_K,256) MM(q4_K,256) MM(q5_K,256) MM(q6_K,256)
 MM(iq2_xxs,256) MM(iq2_xs,256) MM(iq3_xxs,256) MM(iq1_s,256) MM(iq4_nl,32)

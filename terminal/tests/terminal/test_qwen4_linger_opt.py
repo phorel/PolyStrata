@@ -1,0 +1,1276 @@
+"""Focused tests for Qwen4 / Linger server defaults, thinking-budget safety guard,
+Apple Silicon <= 24 GiB metal_poly_setup presets, and the portable run-qwen4.sh launcher.
+
+    python -m pytest terminal/tests/terminal/test_qwen4_linger_opt.py -v
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+TERMINAL = Path(__file__).resolve().parents[2]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+if str(TERMINAL / "tools") not in sys.path:
+    sys.path.insert(0, str(TERMINAL / "tools"))
+
+from serve import server as S  # noqa: E402
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import (  # noqa: E402
+    ByteTokenizer,
+    DegenerateLoopGuard,
+    MockEngine,
+    Service,
+    StrataEngine,
+    effective_effort_position,
+    effort_end_args,
+    model_settings,
+    resolve_effort_end,
+    serve,
+)
+from tools import metal_poly_setup as P  # noqa: E402
+from tools import test_setup_mac as H  # noqa: E402
+
+QWEN4_TPL = TERMINAL / "serve" / "fixtures" / "qwen4_template.jinja"
+RUN_QWEN4_SH = TERMINAL / "tools" / "run-qwen4.sh"
+
+
+class _SysTok:
+    def encode(self, text, parse_special=False):
+        return [8678] if text == "system" else [1, 2]
+
+
+class _ThinkingEngine(MockEngine):
+    """Produces a long <think> stream on pass 1 and a final answer once the wrap-up closes thinking."""
+
+    THOUGHT = "step-by-step reasoning " * 120
+    ANSWER = "Final concise answer."
+
+    def __init__(self, tok):
+        super().__init__(tok, "", max_context=32768)
+        self.prompts: list[list[int]] = []
+
+    def generate(self, prompt, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(prompt))
+        prompt_text = self.tok.decode(prompt)
+        if prompt_text.endswith("<think></think>"):
+            reply = self.ANSWER
+        elif "</think>" in prompt_text.split("<|im_start|>assistant\n")[-1]:
+            reply = self.ANSWER
+        else:
+            reply = self.THOUGHT + "</think>" + self.ANSWER
+        ids = self.tok.encode(reply, parse_special=True)
+        for t in ids[:max_new]:
+            if cancel.is_set():
+                break
+            yield t
+
+
+class TestQwen4EffortPositionEnd(unittest.TestCase):
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.tpl = ChatTemplate(QWEN4_TPL)
+        self.svc = Service(MockEngine(self.tok, "ok", max_context=32768), self.tok, self.tpl,
+                           model_name="qwen4-35b-a3b")
+
+    def test_effective_effort_position_defaults_and_overrides(self):
+        # Plain config with no arch and no prefix/conversation cache stays "start"
+        self.assertEqual(effective_effort_position({}), "start")
+        # Qwen4 (qwen4exp) defaults to "end"
+        self.assertEqual(effective_effort_position({"arch": "qwen4exp"}), "end")
+        # Shared-prefix or conversation cache defaults to "end"
+        self.assertEqual(effective_effort_position({"shared_prefix_mib": 512}), "end")
+        self.assertEqual(effective_effort_position({"args": ["--shared-prefix-mib", "512"]}), "end")
+        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "1024"]}), "end")
+        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "auto"]}), "end")
+        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "0"]}), "start")
+        # Explicit "start" ALWAYS overrides even on qwen4exp + caching
+        self.assertEqual(
+            effective_effort_position({
+                "arch": "qwen4exp",
+                "shared_prefix_mib": 512,
+                "args": ["--conversation-cache-mib", "1024"],
+                "effort_position": "start",
+            }),
+            "start",
+        )
+        with self.assertRaises(ValueError):
+            effective_effort_position({"effort_position": "middle"})
+
+    def test_strata_poly_enables_effort_end_without_tail_role_cli_flag(self):
+        q4_poly = {
+            "exe": "/opt/bin/strata-poly",
+            "arch": "qwen4exp",
+            "args": ["--model", "qwen4.gguf", "--conversation-cache-mib", "1024"],
+        }
+        # strata-poly must NEVER receive --tail-role-token (it uses Python turn_at=POS instead)
+        self.assertIsNone(effort_end_args(q4_poly, "/opt/bin/strata-poly", _SysTok()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            enabled, cli = resolve_effort_end(q4_poly, "/opt/bin/strata-poly", _SysTok())
+        self.assertTrue(enabled)
+        self.assertIsNone(cli)
+
+        # Explicit effort_position="start" disables it cleanly
+        explicit_start = {**q4_poly, "effort_position": "start"}
+        self.assertEqual(resolve_effort_end(explicit_start, "/opt/bin/strata-poly", _SysTok(), announce=False),
+                         (False, None))
+
+        # Strata's own engine with --tail-role-token support still receives the CLI flag
+        with tempfile.TemporaryDirectory() as td:
+            eng_bin = Path(td) / "strata"
+            eng_bin.write_bytes(b"\x7fELF ... --tail-role-token ... --serve ...")
+            with contextlib.redirect_stdout(io.StringIO()):
+                enabled_s, cli_s = resolve_effort_end({"arch": "qwen4exp"}, str(eng_bin), _SysTok())
+            self.assertTrue(enabled_s)
+            self.assertEqual(cli_s, ["--tail-role-token", "8678"])
+
+    def test_qwen4_effort_end_keeps_system_and_history_prefix_identical(self):
+        self.svc.effort_end = True
+        long_sys = "You are Linger local agent. " + ("Policy rule alpha beta gamma. " * 40)
+        tools = [{
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+        }]
+        msgs = [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "hi"},
+        ]
+
+        p_omit = self.svc.render_prompt(msgs, tools, {})
+        p_high = self.svc.render_prompt(msgs, tools, {"reasoning_effort": "high"})
+        p_med = self.svc.render_prompt(msgs, tools, {"reasoning_effort": "medium"})
+        p_none = self.svc.render_prompt(msgs, tools, {"reasoning_effort": "none"})
+        p_off = self.svc.render_prompt(msgs, tools, {"enable_thinking": False})
+        p_low = self.svc.render_prompt(msgs, tools, {"reasoning_effort": "low"})
+        p_xhigh = self.svc.render_prompt(msgs, tools, {"reasoning_effort": "xhigh"})
+
+        # Default/high/medium are identical and end with open <think>
+        self.assertEqual(p_omit, p_high)
+        self.assertEqual(p_omit, p_med)
+        self.assertTrue(p_omit.startswith("<|im_start|>system\nReasoning effort is set to high."))
+        self.assertTrue(p_omit.endswith("<|im_start|>assistant\n<think>"))
+
+        # none/off share the EXACT SAME leading system + history prefix and end with closed <think></think>
+        self.assertEqual(p_none, p_off)
+        self.assertTrue(p_none.endswith("<|im_start|>assistant\n<think></think>"))
+
+        # low and xhigh keep the EXACT SAME leading system + history prefix and place effort in trailing turn
+        self.assertIn("<|im_start|>system\nReasoning effort is set to low.", p_low)
+        self.assertTrue(p_low.endswith("<|im_start|>assistant\n<think>"))
+        self.assertIn("<|im_start|>system\nReasoning effort is set to xhigh.", p_xhigh)
+        self.assertTrue(p_xhigh.endswith("<|im_start|>assistant\n<think>"))
+
+        # Token-for-token KV prefix alignment across ALL efforts up to the conversation boundary!
+        ids_omit = self.svc.encode_prompt(msgs, tools, {})
+        ids_none = self.svc.encode_prompt(msgs, tools, {"reasoning_effort": "none"})
+        ids_low = self.svc.encode_prompt(msgs, tools, {"reasoning_effort": "low"})
+        ids_xhigh = self.svc.encode_prompt(msgs, tools, {"reasoning_effort": "xhigh"})
+
+        sys_end = self.svc._system_turn_end(ids_omit)
+        self.assertIsNotNone(sys_end)
+        self.assertGreater(sys_end, 256)
+        for label, ids in (("none", ids_none), ("low", ids_low), ("xhigh", ids_xhigh)):
+            self.assertEqual(self.svc._system_turn_end(ids), sys_end, label)
+            self.assertEqual(ids[:sys_end], ids_omit[:sys_end], f"system prefix diverged for {label}")
+
+        # Verify StrataEngine.turn_key() checkpoints BEFORE the trailing effort turn on strata-poly!
+        eng = StrataEngine("strata-poly", [], lazy=True)
+        eng.turn_ids = self.svc.turn_ids
+        eng.effort_tail_ids = self.svc.engine.effort_tail_ids
+        self.assertTrue(eng.effort_tail_ids)
+
+        at_omit = int(eng.turn_key(ids_omit).split("=")[1])
+        at_none = int(eng.turn_key(ids_none).split("=")[1])
+        at_low = int(eng.turn_key(ids_low).split("=")[1])
+        at_xhigh = int(eng.turn_key(ids_xhigh).split("=")[1])
+        self.assertEqual((at_none, at_low, at_xhigh), (at_omit, at_omit, at_omit))
+        self.assertEqual(ids_none[:at_none], ids_omit[:at_omit])
+        self.assertEqual(ids_low[:at_low], ids_omit[:at_omit])
+        self.assertEqual(ids_xhigh[:at_xhigh], ids_omit[:at_omit])
+
+        # _head_prefix_ids (used by strata_prefix) stays aligned when effort_end=True and reasoning_effort='none'
+        h_omit = self.svc._head_prefix_ids(msgs[:1], tools, {})
+        h_none = self.svc._head_prefix_ids(msgs[:1], tools, {"reasoning_effort": "none"})
+        h_low = self.svc._head_prefix_ids(msgs[:1], tools, {"reasoning_effort": "low"})
+        self.assertEqual(h_none, h_omit)
+        self.assertEqual(h_low, h_omit)
+
+    def test_turn_key_preserves_checkpoint_for_system_only_prompt(self):
+        self.svc.effort_end = True
+        msgs = [{"role": "system", "content": "Only system warmup prompt. " * 20}]
+        ids = self.svc.encode_prompt(msgs, None, {"reasoning_effort": "none"})
+        eng = StrataEngine("strata-poly", [], lazy=True)
+        eng.turn_ids = self.svc.turn_ids
+        eng.effort_tail_ids = self.svc.engine.effort_tail_ids
+        at = int(eng.turn_key(ids).split("=")[1])
+        # Must checkpoint right before <|im_start|>assistant, NOT step back over the user's real system turn
+        self.assertTrue(self.tok.decode(ids[at:]).startswith("<|im_start|>assistant\n"))
+
+    def test_non_chatml_templates_ignore_effort_end_even_when_caching_enabled(self):
+        # GLM / Gemma configs with --conversation-cache-mib must NEVER get ChatML <|im_start|>system injected
+        # or lose their own thinking-off handling.
+        with tempfile.TemporaryDirectory() as td:
+            glm_tpl = Path(td) / "glm.jinja"
+            glm_tpl.write_text(
+                "{%- for m in messages -%}<|{{ m.role }}|>\n{{ m.content }}{%- endfor -%}"
+                "{%- if add_generation_prompt -%}<|assistant|><think>{%- endif -%}",
+                encoding="utf-8",
+            )
+            tok = ByteTokenizer()
+            tok.pre = "glm5"
+            eng = MockEngine(tok, "ok", max_context=8192)
+            svc = Service(eng, tok, ChatTemplate(glm_tpl), model_name="glm-5.3-flash")
+            svc.effort_end = True
+            self.assertEqual(svc.call_format, "glm")
+            self.assertEqual(eng.effort_tail_ids, ())
+            p_off = svc.render_prompt([{"role": "user", "content": "hi"}], None, {"reasoning_effort": "none"})
+            self.assertTrue(p_off.endswith("<|assistant|><think></think>"), p_off)
+            self.assertNotIn("<|im_start|>", p_off)
+            p_low = svc.render_prompt([{"role": "user", "content": "hi"}], None, {"reasoning_effort": "low"})
+            self.assertTrue(p_low.endswith("<|assistant|><think>"), p_low)
+            self.assertNotIn("<|im_start|>", p_low)
+
+
+class TestReasoningBudgetSafetyGuard(unittest.TestCase):
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.tpl = ChatTemplate(QWEN4_TPL)
+        self.engine = _ThinkingEngine(self.tok)
+        self.svc = Service(self.engine, self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        self.svc.effort_end = True
+        self.svc.reasoning_budget_tokens = 32
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _post(self, path: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_config_budget_caps_omitted_effort_but_respects_none_and_caller_budget(self):
+        # 1) Client omits reasoning_effort & budget -> Qwen4 thinks, but config budget caps it at 32 tokens + answers!
+        status, body = self._post("/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4096,
+        })
+        self.assertEqual(status, 200)
+        msg = body["choices"][0]["message"]
+        self.assertEqual(msg["content"], _ThinkingEngine.ANSWER)
+        self.assertTrue(msg["reasoning_content"].startswith(_ThinkingEngine.THOUGHT[:32]))
+        self.assertLess(len(msg["reasoning_content"]), len(_ThinkingEngine.THOUGHT))
+        self.assertEqual(len(self.engine.prompts), 2)
+
+        # 2) Client explicitly sends reasoning_effort="none" -> skips thinking cleanly (1 engine pass, no reasoning)
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "max_tokens": 4096,
+        })
+        self.assertEqual(status, 200)
+        msg = body["choices"][0]["message"]
+        self.assertEqual(msg["content"], _ThinkingEngine.ANSWER)
+        self.assertFalse(msg.get("reasoning_content"))
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertTrue(self.tok.decode(self.engine.prompts[0]).endswith("<|im_start|>assistant\n<think></think>"))
+
+        # 3) Client explicitly overrides with reasoning_budget_tokens=0 (unlimited) -> full thinking runs in 1 pass
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_budget_tokens": 0,
+            "max_tokens": 4096,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["reasoning_content"], _ThinkingEngine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 1)
+
+        # 4) Client explicitly passes larger caller budget (100) -> caller budget wins over config 32
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_budget_tokens": 100,
+            "max_tokens": 4096,
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(body["choices"][0]["message"]["reasoning_content"].startswith(_ThinkingEngine.THOUGHT[:100]))
+        self.assertEqual(len(self.engine.prompts), 2)
+
+        # 5) Anthropic /v1/messages honors config budget when omitted AND honors thinking.budget_tokens & disabled
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/messages", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4096,
+        })
+        self.assertEqual(status, 200)
+        thinking_text = "".join(b.get("thinking", "") for b in body["content"] if b["type"] == "thinking")
+        self.assertTrue(thinking_text.startswith(_ThinkingEngine.THOUGHT[:32]))
+        self.assertEqual(len(self.engine.prompts), 2)
+
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/messages", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4096,
+            "thinking": {"type": "disabled"},
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse([b for b in body["content"] if b["type"] == "thinking"])
+        self.assertEqual(len(self.engine.prompts), 1)
+
+        self.engine.prompts.clear()
+        status, body = self._post("/v1/messages", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 90},
+        })
+        self.assertEqual(status, 200)
+        thinking_text = "".join(b.get("thinking", "") for b in body["content"] if b["type"] == "thinking")
+        self.assertTrue(thinking_text.startswith(_ThinkingEngine.THOUGHT[:90]))
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_cli_reasoning_budget_tokens_override_and_validation(self):
+        st = model_settings({"reasoning_budget_tokens": 1024})
+        self.assertEqual(st["reasoning_budget_tokens"], 1024)
+        self.assertTrue(st["reasoning_budget_configured"])
+        # CLI override wins over config (including 0 to disable)
+        st_zero = model_settings({"reasoning_budget_tokens": 1024}, overrides={"reasoning_budget_tokens": 0})
+        self.assertEqual(st_zero["reasoning_budget_tokens"], 0)
+        self.assertTrue(st_zero["reasoning_budget_configured"])
+        # Negative CLI value is rejected with exit code 2
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            S.main(["--engine", "mock", "--reasoning-budget-tokens", "-5"])
+        self.assertEqual(cm.exception.code, 2)
+
+
+class TestMetalPolySetupAndLauncher(unittest.TestCase):
+    def setUp(self):
+        H.no_feed(self)
+        self.qwen4_spec = H.M.S.family_models("qwen4")["UD-IQ2_XS"]
+        self.qwen4_q4_spec = H.M.S.family_models("qwen4")["UD-Q4_K_XL"]
+
+    def test_16gb_and_24gb_qwen4_presets_and_48gb_lossless_preserved(self):
+        # 16 GB Apple Silicon fast preset includes full Linger-safe flags + persistent shared-prefix dir
+        cfg_16 = {
+            "args": ["--metal-optimize", "--metal-memory", "balanced"],
+            "tokenizer": "/tmp/qwen4-pack/tokenizer",
+        }
+        ns_fast = type("A", (), {"poly_profile": "fast"})()
+        plan_16 = P.apply_auto_profile(
+            cfg_16, ns_fast, {},
+            info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
+            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            context=24576, parallel=1, draft=True,
+        )
+        args_16 = cfg_16["args"]
+        self.assertEqual(P.flag_value(args_16, "--shared-prefix-mib"), "512")
+        self.assertEqual(Path(P.flag_value(args_16, "--shared-prefix-dir")), Path("/tmp/qwen4-pack/shared-prefix"))
+        self.assertEqual(P.flag_value(args_16, "--conversation-cache-mib"), "1024")
+        self.assertEqual(P.flag_value(args_16, "--conversation-cache-min-free-mib"), "1024")
+        self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias"), "1.0")
+        self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias-max"), "2048")
+        self.assertIn("--prefill-prefetch", args_16)
+        self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "fp16")
+        self.assertEqual(args_16.count("--snap-dtype"), 1)
+        self.assertEqual(cfg_16["effort_position"], "end")
+        self.assertNotIn("reasoning_budget_tokens", cfg_16)
+        self.assertEqual(plan_16["profile"], "fast")
+
+        # 24 GB single-stream lossless also enables --snap-dtype fp16 when caches are active,
+        # while disabling BOTH caches (--shared-prefix-mib 0 & --conversation-cache-mib 0) suppresses auto --snap-dtype
+        cfg_24 = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
+        ns_ll = type("A", (), {"poly_profile": "lossless"})()
+        P.apply_auto_profile(
+            cfg_24, ns_ll, {},
+            info={"chip": "Apple M4", "ram_gb": 24.0, "perf_cores": 4},
+            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            context=16384, parallel=1, draft=True,
+        )
+        self.assertEqual(P.flag_value(cfg_24["args"], "--snap-dtype"), "fp16")
+
+        cfg_no_cache = {
+            "args": ["--metal-optimize", "--metal-memory", "balanced",
+                     "--shared-prefix-mib", "0", "--conversation-cache-mib", "0"],
+        }
+        P.apply_auto_profile(
+            cfg_no_cache, ns_ll, {},
+            info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
+            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            context=16384, parallel=1, draft=True,
+        )
+        self.assertNotIn("--snap-dtype", cfg_no_cache["args"])
+
+        # Turning profile off cleans up unmodified auto cfg defaults, while preserving explicit user edits
+        cfg_off = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
+        ns_off = type("A", (), {"poly_profile": "off"})()
+        plan_off = P.apply_auto_profile(
+            cfg_off, ns_off, cfg_16,
+            info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
+            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            context=24576, parallel=1, draft=True,
+        )
+        done = {**cfg_16, **cfg_off}
+        P.reconcile_carried_config(done, plan_off, cfg_16)
+        self.assertNotIn("effort_position", done)
+        self.assertNotIn("reasoning_budget_tokens", done)
+        self.assertNotIn("poly_auto_cfg_defaults", done)
+
+        # User hand-edits reasoning_budget_tokens=0 and effort_position="start" -> rerun must preserve both
+        edited_old = {**cfg_16, "reasoning_budget_tokens": 0, "effort_position": "start"}
+        cfg_rerun = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
+        P.apply_auto_profile(
+            cfg_rerun, ns_fast, edited_old,
+            info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
+            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            context=24576, parallel=1, draft=True,
+        )
+        self.assertNotIn("effort_position", cfg_rerun)
+        self.assertNotIn("reasoning_budget_tokens", cfg_rerun)
+
+        # >= 48 GB Mac lossless behavior must NOT regress (no fast bias/requant/forced budget cap),
+        # while enabling --kv-whole, proportional conversation cache, and effort_position=end on all_cached.
+        for ram_gb, exp_conv in ((48.0, "2048"), (96.0, "8192"), (256.0, "8192")):
+            plan_hi = P.recommend_poly_args(
+                {"chip": "Apple M5 Ultra" if ram_gb >= 96.0 else "Apple M4 Max", "ram_gb": ram_gb, "perf_cores": 12},
+                family="qwen4", model="UD-Q4_K_XL", model_spec=self.qwen4_q4_spec,
+                context=16384, parallel=1, draft=True, profile="fast",
+            )
+            self.assertEqual(plan_hi["regime"], "all_cached")
+            self.assertIn("--kv-whole", plan_hi["args"])
+            self.assertEqual(P.flag_value(plan_hi["args"], "--conversation-cache-mib"), exp_conv)
+            self.assertEqual(plan_hi["cfg_updates"].get("effort_position"), "end")
+            for forbidden in ("--dense-requant", "--cache-bias", "--prefill-cache-bias",
+                              "--prefill-cache-bias-max", "--snap-dtype", "--basinkv"):
+                self.assertNotIn(forbidden, plan_hi["args"])
+            self.assertNotIn("reasoning_budget_tokens", plan_hi["cfg_updates"])
+
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_flags_are_all_parsed_by_strata_poly(self):
+        """Every engine flag the launcher passes, in every mode and RAM tier, is one strata-poly's main.cpp parses.
+        --basinkv-pool-mib is the one exception: the launcher drops it when the engine's --help does not list it."""
+        import re
+        main_cpp = (TERMINAL.parent / "engine" / "src" / "poly" / "main.cpp").read_text(encoding="utf-8")
+        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', main_cpp))
+        self.assertIn("--ple-direct", parsed)
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            (Path(td) / "df2").mkdir()
+            (Path(td) / "mm.gguf").write_bytes(b"GGUF")
+            seen = set()
+            extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
+                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"), ("--draft-vocab",))
+            for ram_gb in (16, 24, 32, 48, 96):
+                for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
+                    for extra in extras:
+                        env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb),
+                               "POLYSTRATA_BIN": str(Path(td) / "no-engine")}
+                        out = subprocess.run(
+                            ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir",
+                             str(Path(td) / "cache"), "--dry-run", "--mode", mode, *extra],
+                            capture_output=True, text=True, check=True, env=env).stdout
+                        cfg = json.loads(out[out.index("\n", out.index("Config JSON (")) + 1:])
+                        seen.update(a for a in cfg["args"] if a.startswith("--"))
+        self.assertIn("--ple-mmap", seen)
+        self.assertEqual(sorted(seen - parsed - {"--basinkv-pool-mib"}), [])
+
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_dry_run_modes_and_ram_scaling(self):
+        self.assertTrue(RUN_QWEN4_SH.is_file(), f"missing launcher: {RUN_QWEN4_SH}")
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            cache_dir = Path(td) / "cache"
+
+            def dry_run_full(ram_gb: int, *extra: str) -> tuple[str, dict]:
+                env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
+                proc = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                     "--dry-run", *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                marker = "Config JSON ("
+                idx = proc.stdout.index(marker)
+                json_text = proc.stdout[proc.stdout.index("\n", idx) + 1:].strip()
+                # --dry-run must never create cache directories on disk
+                self.assertFalse(cache_dir.exists())
+                return proc.stdout, json.loads(json_text)
+
+            def dry_run(ram_gb: int, *extra: str) -> dict:
+                return dry_run_full(ram_gb, *extra)[1]
+
+            for mode, exp_conv in (("linger", "512"), ("linger-batch2", "1024"), ("multi", "1024"), ("single", "1024")):
+                cfg = dry_run(16, "--mode", mode)
+                args = cfg["args"]
+                self.assertEqual(cfg["arch"], "qwen4exp")
+                self.assertEqual(cfg["effort_position"], "end")
+                self.assertEqual(cfg["reasoning_budget_tokens"], 0)
+                self.assertEqual(cfg["shared_prefix_mib"], 512)
+                self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), "512")
+                self.assertIsNotNone(P.flag_value(args, "--shared-prefix-dir"))
+                self.assertEqual(P.flag_value(args, "--conversation-cache-mib"), exp_conv)
+                self.assertEqual(P.flag_value(args, "--conversation-cache-min-free-mib"), "1024")
+                self.assertEqual(P.flag_value(args, "--prefill-cache-bias"), "1.0")
+                self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
+                self.assertEqual(P.flag_value(args, "--snap-dtype"), "fp16")
+                self.assertEqual(args.count("--snap-dtype"), 1)
+                self.assertIn("--prefill-prefetch", args)
+
+            # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
+            cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
+            self.assertEqual(cfg_budget["effort_position"], "end")
+            self.assertEqual(cfg_budget["reasoning_budget_tokens"], 2048)
+
+            # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 / 96 / 128 / 256 GB Macs,
+            # matching metal_poly_setup.recommend_linger_tier() 1-to-1 and removing <=24 GB crutches on >=32 GB Macs
+            for ram_gb in (16, 18, 24, 32, 36, 48, 64, 96, 128, 256):
+                with self.subTest(linger_auto_ram_gb=ram_gb):
+                    tier = P.recommend_linger_tier(ram_gb)
+                    stdout, cfg = dry_run_full(ram_gb, "--mode", "linger")
+                    args = cfg["args"]
+                    self.assertIn(f"Tier: {tier['tier']}", stdout)
+                    self.assertIn(f"Mode: {tier['mode']}", stdout)
+                    self.assertEqual(cfg["arch"], "qwen4exp")
+                    self.assertEqual(cfg["effort_position"], tier["effort_position"])
+                    self.assertEqual(cfg["reasoning_budget_tokens"], tier["reasoning_budget_tokens"])
+                    self.assertEqual(cfg["shared_prefix_mib"], tier["shared_prefix_mib"])
+                    self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), str(tier["shared_prefix_mib"]))
+                    self.assertEqual(P.flag_value(args, "--conversation-cache-mib"), str(tier["conversation_cache_mib"]))
+                    self.assertEqual(P.flag_value(args, "--conversation-cache-min-free-mib"), str(tier["min_free_mib"]))
+                    self.assertEqual(P.flag_value(args, "--max-context"), str(tier["context"]))
+                    self.assertEqual(cfg["parallel"], tier["parallel"])
+                    self.assertEqual(cfg["max_active_decode"], tier["max_active_decode"])
+                    self.assertEqual(cfg["decode_quantum"], tier["decode_quantum"])
+                    self.assertEqual(P.flag_value(args, "--batch-mtp"), "auto")
+                    if ram_gb < 32:
+                        self.assertIn("--ple-direct", args)
+                        self.assertNotIn("--ple-mmap", args)
+                        self.assertEqual(P.flag_value(args, "--prompt-batch"), "256")
+                        self.assertEqual(P.flag_value(args, "--defer-rank"), "0")
+                        if ram_gb <= 24:
+                            self.assertEqual(P.flag_value(args, "--partial-window"), "4")
+                            self.assertNotIn("--window", args)
+                        else:
+                            self.assertEqual(P.flag_value(args, "--window"), "2")
+                    else:
+                        self.assertIn("--ple-mmap", args)
+                        self.assertNotIn("--ple-direct", args)
+                        self.assertEqual(P.flag_value(args, "--prompt-batch"), "1024")
+                        self.assertNotIn("--defer-rank", args)
+                        self.assertNotIn("--window", args)
+                    if tier["kv"] == "basinkv":
+                        self.assertIn("--basinkv", args)
+                        self.assertIn("--basinkv-qsa", args)
+                        self.assertEqual(P.flag_value(args, "--basinkv-index"), "sphere")
+                        self.assertEqual(P.flag_value(args, "--basinkv-kv-quant"), "wht_int4")
+                        self.assertEqual(P.flag_value(args, "--basinkv-hot-quant"), "q8_0")
+                        self.assertEqual(P.flag_value(args, "--basinkv-pool-mib"), str(tier["basinkv_pool_mib"]))
+                        self.assertEqual(P.flag_value(args, "--consensus-bias"), "0.8")
+                        self.assertNotIn("--kv", args)
+                        self.assertNotIn("--kv-whole", args)
+                    else:
+                        self.assertEqual(P.flag_value(args, "--kv"), "q8_0")
+                        self.assertEqual("--kv-whole" in args, bool(tier["kv_whole"]))
+                        self.assertNotIn("--basinkv", args)
+                    if tier["snap_dtype"] is not None:
+                        self.assertEqual(P.flag_value(args, "--snap-dtype"), tier["snap_dtype"])
+                        self.assertEqual(args.count("--snap-dtype"), 1)
+                    else:
+                        self.assertNotIn("--snap-dtype", args)
+                    self.assertEqual("--swap-adaptive" in args, tier["swap_adaptive"])
+                    if tier["lossless"]:
+                        for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
+                                       "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
+                            self.assertNotIn(approx, args)
+                    else:
+                        self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
+                        self.assertIn("--prefill-prefetch", args)
+
+            # Explicit --ple-direct / --prompt-batch / --window / --reasoning-budget overrides work on >= 96 GB Mac
+            cfg_ovr = dry_run(
+                128, "--mode", "linger", "--ple-direct", "--prompt-batch", "512",
+                "--window", "4", "--reasoning-budget", "2048",
+            )
+            a_ovr = cfg_ovr["args"]
+            self.assertIn("--ple-direct", a_ovr)
+            self.assertNotIn("--ple-mmap", a_ovr)
+            self.assertEqual(P.flag_value(a_ovr, "--prompt-batch"), "512")
+            self.assertEqual(P.flag_value(a_ovr, "--window"), "4")
+            self.assertEqual(cfg_ovr["reasoning_budget_tokens"], 2048)
+
+            # --no-swap-adaptive cleanly disables --swap-adaptive on <= 24 GB Macs, and multi/single leave it off
+            cfg_no_sa = dry_run(16, "--mode", "linger", "--no-swap-adaptive")
+            self.assertNotIn("--swap-adaptive", cfg_no_sa["args"])
+            self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
+            self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
+
+            # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
+            # and --trace / --trace-events opt-in forwards --trace-events cleanly
+            for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
+                out_m, cfg_m = dry_run_full(16, "--mode", m)
+                self.assertIn("STRATA_METAL_GR_FUSED=1", out_m, m)
+                self.assertNotIn("--trace-events", cfg_m["args"], m)
+
+            out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
+            self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
+            self.assertIn("STRATA_METAL_STAGERS=8", out_linger)
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
+            self.assertNotIn("--window", cfg_linger_def["args"])
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "bf16")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--park-checkpoints"), "2")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
+            self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
+
+            env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0"}
+            proc_gr0 = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--trace"],
+                capture_output=True, text=True, check=True, env=env_gr0,
+            )
+            self.assertIn("STRATA_METAL_GR_FUSED=0", proc_gr0.stdout)
+            marker = "Config JSON ("
+            idx = proc_gr0.stdout.index(marker)
+            cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
+            self.assertIn("--trace-events", cfg_tr["args"])
+
+            # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 / 96 GB switches cleanly to 1-slot Q8_0 KV
+            for ram_gb, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
+                (16, "24576", "1024", 512, "fp16", 0),
+                (18, "24576", "1024", 512, "fp16", 0),
+                (24, "24576", "1024", 512, "fp16", 0),
+                (48, "65536", "2048", 2048, None, 0),
+                (96, "131072", "8192", 8192, None, 0),
+            ):
+                with self.subTest(linger_batch1_ram_gb=ram_gb):
+                    cfg_b1 = dry_run(ram_gb, "--mode", "linger", "--batch", "1")
+                    a_b1 = cfg_b1["args"]
+                    self.assertNotIn("parallel", cfg_b1)
+                    self.assertEqual(P.flag_value(a_b1, "--max-context"), exp_ctx)
+                    self.assertEqual(P.flag_value(a_b1, "--kv"), "q8_0")
+                    self.assertEqual("--kv-whole" in a_b1, ram_gb >= 48)
+                    self.assertNotIn("--basinkv", a_b1)
+                    self.assertNotIn("--consensus-bias", a_b1)
+                    self.assertEqual(P.flag_value(a_b1, "--conversation-cache-mib"), exp_conv)
+                    self.assertEqual(cfg_b1["shared_prefix_mib"], exp_sp)
+                    self.assertEqual(P.flag_value(a_b1, "--snap-dtype"), exp_snap)
+                    self.assertEqual(cfg_b1["reasoning_budget_tokens"], exp_budget)
+
+            # --mode multi bug fix: <48 GB uses BasinKV + fp16 snapshots; >=48 GB stays on lossless --kv-whole --kv q8_0
+            # (unless explicit --basinkv is passed)
+            for ram_gb in (16, 24, 36):
+                cfg_m_lo = dry_run(ram_gb, "--mode", "multi")
+                self.assertIn("--basinkv", cfg_m_lo["args"], ram_gb)
+                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--snap-dtype"), "fp16", ram_gb)
+                self.assertNotIn("--kv-whole", cfg_m_lo["args"], ram_gb)
+            for ram_gb in (48, 64, 96, 256):
+                cfg_m_hi = dry_run(ram_gb, "--mode", "multi")
+                a_m_hi = cfg_m_hi["args"]
+                self.assertEqual(P.flag_value(a_m_hi, "--max-context"), "32768", ram_gb)
+                self.assertIn("--kv-whole", a_m_hi, ram_gb)
+                self.assertEqual(P.flag_value(a_m_hi, "--kv"), "q8_0", ram_gb)
+                self.assertNotIn("--basinkv", a_m_hi, ram_gb)
+                self.assertNotIn("--snap-dtype", a_m_hi, ram_gb)
+                self.assertEqual(cfg_m_hi["parallel"], 2, ram_gb)
+            cfg_m_bkv = dry_run(64, "--mode", "multi", "--basinkv")
+            self.assertIn("--basinkv", cfg_m_bkv["args"])
+            self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
+            self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
+
+            # --draft-vocab-file is opt-in: off by default, on with --draft-vocab, and --no-draft-vocab wins after it
+            vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
+            for ram_gb in (16, 48):
+                for mode in ("linger", "multi", "single"):
+                    self.assertNotIn("--draft-vocab-file", dry_run(ram_gb, "--mode", mode)["args"], (ram_gb, mode))
+                    on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
+                    self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
+                    self.assertEqual(on.count("--draft-vocab-file"), 1)
+                    self.assertNotIn("--draft-vocab-file",
+                                     dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
+
+            # --dflash2 and --mmproj support
+            dflash_dir = Path(td) / "qwen4-dflash2"
+            dflash_dir.mkdir()
+            mmproj_file = Path(td) / "mmproj-BF16.gguf"
+            mmproj_file.write_bytes(b"GGUF")
+
+            # --dflash2 without --batch (or with --batch 0) disables batch for full 7-draft solo window
+            for extra_b in ((), ("--batch", "0")):
+                cfg_df = dry_run(256, "--mode", "linger", "--dflash2", str(dflash_dir), *extra_b)
+                self.assertNotIn("parallel", cfg_df)
+                self.assertNotIn("--batch-mtp", cfg_df["args"])
+                self.assertNotIn("--window", cfg_df["args"])
+                self.assertEqual(P.flag_value(cfg_df["args"], "--dflash2"), str(dflash_dir.resolve()))
+                self.assertEqual(cfg_df.get("drafting"), "dflash2")
+                self.assertIn("--kv-whole", cfg_df["args"])
+                self.assertEqual(P.flag_value(cfg_df["args"], "--max-context"), "131072")
+
+            # --dflash2 combined with explicit --batch > 0 prints a clear note on stderr and passes both through
+            env_df = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "256"}
+            proc_df = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--dflash2", str(dflash_dir), "--batch", "4"],
+                capture_output=True, text=True, check=True, env=env_df,
+            )
+            self.assertIn("--dflash2", proc_df.stderr)
+            self.assertIn("--batch 4", proc_df.stderr)
+            idx_df = proc_df.stdout.index("Config JSON (")
+            cfg_df_b4 = json.loads(proc_df.stdout[proc_df.stdout.index("\n", idx_df) + 1:].strip())
+            self.assertEqual(cfg_df_b4["parallel"], 4)
+            self.assertEqual(P.flag_value(cfg_df_b4["args"], "--dflash2"), str(dflash_dir.resolve()))
+
+            # --mmproj populates serve.server's "vision" config block
+            env_mm = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "96", "POLYSTRATA_VISION_BIN": "/opt/bin/strata-vision"}
+            proc_mm = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--mmproj", str(mmproj_file)],
+                capture_output=True, text=True, check=True, env=env_mm,
+            )
+            idx_mm = proc_mm.stdout.index("Config JSON (")
+            cfg_mm = json.loads(proc_mm.stdout[proc_mm.stdout.index("\n", idx_mm) + 1:].strip())
+            self.assertEqual(cfg_mm["vision"]["exe"], "/opt/bin/strata-vision")
+            self.assertEqual(Path(cfg_mm["vision"]["mmproj"]).resolve(), mmproj_file.resolve())
+            self.assertEqual(Path(cfg_mm["vision"]["model"]).resolve(), model_file.resolve())
+            self.assertTrue(cfg_mm["vision"]["gpu"])
+            self.assertEqual(cfg_mm["vision"]["max_tokens"], 1024)
+
+            cfg_24_ll = dry_run(24, "--mode", "linger", "--lossless")
+            for approx in ("--dense-requant", "--skip-weight", "--cache-bias", "--consensus-bias"):
+                self.assertNotIn(approx, cfg_24_ll["args"])
+            self.assertEqual(cfg_24_ll["parallel"], 2)
+
+            cfg_64_fast = dry_run(64, "--mode", "linger", "--force-fast")
+            self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
+            self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
+
+            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 320, conv 1024)
+            cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
+            a_lb2 = cfg_lb2["args"]
+            self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
+            self.assertEqual(cfg_lb2["parallel"], 2)
+            self.assertEqual(cfg_lb2["max_active_decode"], 2)
+            self.assertEqual(cfg_lb2["decode_quantum"], 8)
+            self.assertIn("--basinkv", a_lb2)
+            self.assertIn("--basinkv-qsa", a_lb2)
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-index"), "sphere")
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-kv-quant"), "wht_int4")
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-hot-quant"), "q8_0")
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "320")
+            self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
+            self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
+            self.assertEqual(P.flag_value(a_lb2, "--consensus-bias"), "0.8")
+            self.assertEqual(P.flag_value(a_lb2, "--snap-dtype"), "fp16")
+            self.assertEqual(a_lb2.count("--snap-dtype"), 1)
+
+            # --save-profile passes exact strata-poly --expert-profile flag (and dry-run creates no dirs)
+            profile_target = Path(td) / "new-profiles" / "expert-profile-linger.txt"
+            cfg_prof = dry_run(16, "--mode", "linger", "--save-profile", str(profile_target))
+            self.assertEqual(P.flag_value(cfg_prof["args"], "--expert-profile"), str(profile_target.resolve()))
+            self.assertFalse(profile_target.parent.exists())
+
+            cfg_multi = dry_run(16, "--mode", "multi")
+            self.assertEqual(P.flag_value(cfg_multi["args"], "--max-context"), "32768")
+            self.assertEqual(cfg_multi["parallel"], 2)
+            self.assertIn("--basinkv", cfg_multi["args"])
+
+            # single-lossless (16 GB) and >=48 GB linger disable approximation flags while keeping lossless KV caches
+            for ram_gb, extra, exp_conv, exp_sp in (
+                (16, ("--mode", "single-lossless"), "1024", "512"),
+                (64, ("--mode", "linger"), "2048", "2048"),
+                (256, ("--mode", "linger"), "8192", "8192"),
+            ):
+                cfg_ll = dry_run(ram_gb, *extra)
+                for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
+                               "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
+                    self.assertNotIn(approx, cfg_ll["args"])
+                self.assertEqual(P.flag_value(cfg_ll["args"], "--conversation-cache-mib"), exp_conv)
+                self.assertEqual(P.flag_value(cfg_ll["args"], "--shared-prefix-mib"), exp_sp)
+                self.assertEqual(cfg_ll["effort_position"], "end")
+                if ram_gb <= 24:
+                    self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "fp16")
+                else:
+                    self.assertNotIn("--snap-dtype", cfg_ll["args"])
+
+
+class _SubwordTok(ByteTokenizer):
+    """Word/punctuation-level stand-in tokenizer (~3-4 chars/token) for testing realistic BPE-period
+    repeating cycles (e.g. 65-85 token prose + structural-tag loops)."""
+
+    _CHUNK_RE = re.compile(r"</?[A-Za-z_]+(?:=[A-Za-z_]+)?>|[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]+")
+
+    def __init__(self):
+        self._s2id: dict[str, int] = {}
+        self._id2s: dict[int, str] = {}
+        self._next = 1000
+
+    def _intern(self, piece: str) -> int:
+        tid = self._s2id.get(piece)
+        if tid is None:
+            tid = self._next
+            self._next += 1
+            self._s2id[piece] = tid
+            self._id2s[tid] = piece
+        return tid
+
+    def encode_marked(self, text, parse_special=False, plain=()):
+        out, marks, i = [], [], 0
+        while i < len(text):
+            matched_special = False
+            for k, s in enumerate(self.SPECIALS):
+                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
+                        a <= i < b for a, b in plain):
+                    out.append(256 + k)
+                    i += len(s)
+                    marks.append((i, len(out)))
+                    matched_special = True
+                    break
+            if matched_special:
+                continue
+            nxt = len(text)
+            for s in self.SPECIALS:
+                if parse_special or s in self.ALWAYS:
+                    pos = text.find(s, i)
+                    if pos >= 0 and pos < nxt:
+                        nxt = pos
+            seg = text[i:nxt]
+            for m in self._CHUNK_RE.finditer(seg):
+                out.append(self._intern(m.group(0)))
+            i = nxt
+        return out, marks
+
+    def decode(self, ids, errors="replace"):
+        parts = []
+        for t in ids:
+            if t >= 1000:
+                parts.append(self._id2s[t])
+            elif t >= 256:
+                parts.append(self.SPECIALS[t - 256])
+            else:
+                parts.append(bytes([t]).decode("utf-8", errors=errors))
+        return "".join(parts)
+
+
+class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
+    """Phase B: 3-bit malformed tool-call / orphan structural-tag loop guard + zero false-positive suite."""
+
+    BASH_TOOLS = [{
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    }]
+    WRITE_TOOLS = [{
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "Write a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    }]
+
+    def _serve_scripted(self, reply: str, *, thinking: bool = False, tok=None):
+        tok = tok or ByteTokenizer()
+        tpl = ChatTemplate(QWEN4_TPL)
+        eng = MockEngine(tok, reply, max_context=32768)
+        svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
+        svc.effort_end = True
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        return svc, httpd, port
+
+    def _post_raw(self, port: int, path: str, body: dict) -> tuple[int, str]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read().decode("utf-8")
+
+    def _get_text(self, port: int, path: str) -> str:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as resp:
+            return resp.read().decode("utf-8")
+
+    def test_malformed_tool_call_and_orphan_tag_loop_breaks_early_across_apis(self):
+        # Exact Phase 3 live 3-bit IQ3_XXS failure: `<tool_call>bash>` followed by `</reasoning>`/`</think>` loop
+        runaway = "<tool_call>bash>\n" + ("</reasoning>\n</think>\n" * 400)
+        svc, httpd, port = self._serve_scripted(runaway)
+        try:
+            # 1) OpenAI Chat non-streaming -> stops cleanly well below 128 repeated tokens, finish_reason='length'
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                st, raw = self._post_raw(port, "/v1/chat/completions", {
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": self.BASH_TOOLS,
+                    "reasoning_effort": "none",
+                    "max_tokens": 6144,
+                })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertLessEqual(body["usage"]["completion_tokens"], 128)
+            self.assertIn("[strata] degenerate loop guard triggered", out.getvalue())
+
+            # 2) OpenAI Chat SSE streaming -> emits valid finish_reason='length' chunk and ends with [DONE]
+            st, sse = self._post_raw(port, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 6144,
+                "stream": True,
+            })
+            self.assertEqual(st, 200)
+            self.assertIn("data: [DONE]", sse)
+            chunks = [json.loads(line[6:]) for line in sse.splitlines()
+                      if line.startswith("data: {")]
+            self.assertTrue(any(c["choices"][0].get("finish_reason") == "length" for c in chunks), chunks)
+
+            # 3) Anthropic /v1/messages -> clean max_tokens stop_reason (no crash)
+            st, raw_anth = self._post_raw(port, "/v1/messages", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 6144,
+            })
+            self.assertEqual(st, 200)
+            anth = json.loads(raw_anth)
+            self.assertEqual(anth["stop_reason"], "max_tokens")
+            self.assertLessEqual(anth["usage"]["output_tokens"], 128)
+
+            # 4) OpenAI /v1/responses -> clean incomplete status (max_output_tokens)
+            st, raw_resp = self._post_raw(port, "/v1/responses", {
+                "model": "qwen4-35b-a3b",
+                "input": "hi",
+                "reasoning": {"effort": "none"},
+                "max_output_tokens": 6144,
+            })
+            self.assertEqual(st, 200)
+            resp_obj = json.loads(raw_resp)
+            self.assertEqual(resp_obj["status"], "incomplete")
+            self.assertEqual(resp_obj["incomplete_details"]["reason"], "max_output_tokens")
+
+            # 5) /metrics JSON and /metrics/prometheus expose degenerate_loop_aborts counter
+            metrics = json.loads(self._get_text(port, "/metrics"))
+            self.assertEqual(metrics["totals"]["degenerate_loop_aborts"], 4)
+            prom = self._get_text(port, "/metrics/prometheus")
+            self.assertIn("strata:degenerate_loop_aborts_total 4", prom)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_repeating_ngram_tag_loop_and_open_tool_call_loop_break_within_128_tokens(self):
+        # A) Interstitial text between repeating tags (bypasses consecutive-tag check -> caught by 128-tok n-gram rule)
+        tag_ngram_loop = "oops </reasoning> ok </think>\n" * 60   # 30-byte cycle -> 128 bytes in ByteTokenizer
+        svc, httpd, port = self._serve_scripted(tag_ngram_loop)
+        try:
+            st, raw = self._post_raw(port, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertEqual(body["usage"]["completion_tokens"], 128)
+            self.assertEqual(svc.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # B) Malformed `<tool_call>bash>` followed by non-tag repeating text -> caught within 128 repeated tokens
+        malformed_prefix = "<tool_call>bash>\n"
+        malformed_loop = malformed_prefix + ("echo hello && " * 80)
+        svc2, httpd2, port2 = self._serve_scripted(malformed_loop)
+        try:
+            st, raw = self._post_raw(port2, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "run"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertLessEqual(body["usage"]["completion_tokens"], len(malformed_prefix) + 128)
+            self.assertEqual(svc2.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd2.shutdown()
+            httpd2.server_close()
+
+        # C) Realistic Phase 3 Turn 1 P0 failure: 65-85 token prose + `</reasoning>` + `<tool_call><function=bash>`
+        #    repeating cycle WITHOUT prior malformed `<tool_call>bash>` -> caught by extended p<=128 rule at 3x period
+        sw_tok = _SubwordTok()
+        phase3_cycle = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --room general --text "Hello! How can I help you today?"\n'
+            "</reasoning>The user said \"hi\" so I should greet them warmly and send a friendly message "
+            "via teamhub right away without extra delay.\n\n"
+        )
+        cycle_len = len(sw_tok.encode(phase3_cycle, parse_special=True))
+        self.assertTrue(65 <= cycle_len <= 85, f"expected 65..85 token cycle, got {cycle_len}")
+        svc_p3, httpd_p3, port_p3 = self._serve_scripted(phase3_cycle * 30, tok=sw_tok)
+        try:
+            st, raw = self._post_raw(port_p3, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertEqual(body["usage"]["completion_tokens"], 3 * cycle_len)
+            self.assertEqual(svc_p3.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd_p3.shutdown()
+            httpd_p3.server_close()
+
+        # D) Realistic Phase 3 Turn 1 P0 failure with initial `<tool_call>bash>` AND alternating non-verbatim prose
+        #    (so it never locks into a verbatim period) -> caught early by nested malformed tool-loop guard
+        sw_tok2 = _SubwordTok()
+        alt_a = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --text "Hi there, version A"\n'
+            "</reasoning>The user greeted me with hi so let me reply cleanly via bash.\n"
+        )
+        alt_b = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --text "Hello again, version B"\n'
+            "</reasoning>I noticed the user said hello so I will send a quick response now.\n"
+        )
+        non_verbatim_p3 = "<tool_call>bash>\n" + "".join(
+            f"{alt_a if i % 2 == 0 else alt_b}note_{i}\n" for i in range(20)
+        )
+        svc_p3b, httpd_p3b, port_p3b = self._serve_scripted(non_verbatim_p3, tok=sw_tok2)
+        try:
+            st, raw = self._post_raw(port_p3b, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertLess(body["usage"]["completion_tokens"], 400)
+            self.assertEqual(svc_p3b.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd_p3b.shutdown()
+            httpd_p3b.server_close()
+
+        # E) Repeated reasoning inside `<think>...</think>` must NOT trigger the answering/tool-call loop guard
+        #    and normal answer after `</think>` completes with finish_reason='stop'
+        thinking_then_answer = ("step </reasoning> check\n" * 20) + "</think>All good, here is the answer."
+        svc3, httpd3, port3 = self._serve_scripted(thinking_then_answer)
+        try:
+            st, raw = self._post_raw(port3, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "think"}],
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(body["choices"][0]["message"]["content"], "All good, here is the answer.")
+            self.assertEqual(svc3.totals["degenerate_loop_aborts"], 0)
+        finally:
+            httpd3.shutdown()
+            httpd3.server_close()
+
+    def test_zero_false_positives_on_valid_code_json_tables_assertions_and_prose(self):
+        tok = ByteTokenizer()
+
+        nested_code = (
+            "function buildConfig(items: Array<Record<string, unknown>>): Record<string, unknown> {\n"
+            + "".join(f"    if (items.length > {i}) {{\n" for i in range(12))
+            + "        const nested = {{{{{{{{ value: 42 }}}}}}}};\n"
+            + "        return nested;\n"
+            + ("    }\n" * 12)
+            + "}\n"
+            + "def check_matrix():\n"
+            + "".join(f"    assert compute_row({i}, {i + 1}) == {2 * i + 1}\n" for i in range(40))
+            + "func handle(w http.ResponseWriter, r *http.Request) {\n"
+            + "".join(f'    if r.Header.Get("X-Key-{i}") != "" {{\n        w.WriteHeader(200)\n    }}\n' for i in range(20))
+            + "}\n"
+        )
+        long_json = json.dumps(
+            [{"id": i, "name": f"worker_{i}", "status": "ok", "tags": ["a", "b"], "meta": {"n": i * 3}}
+             for i in range(80)],
+            indent=2,
+        )
+        # Even a JSON array with repeated identical entries in normal content must NEVER trigger
+        repeated_json_content = "[\n" + '  {"ok": true, "value": 0},\n' * 40 + '  {"ok": true, "value": 0}\n]'
+        markdown_table = (
+            "| Metric | Before | After | Delta | Status |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            + "".join(f"| Turn {i} latency | {10 + i}.2s | {1 + i % 5}.4s | -{80 + i % 10}% | PASS |\n"
+                      for i in range(60))
+        )
+        html_and_prose = (
+            "<div>" * 12 + "Hello world" + "</div>" * 12 + "\n\n"
+            + "这是一段正常的中文技术说明，用于验证循环检测器不会误伤中文段落与技术文档。" * 3
+            + "\nIn English, mentioning <tool_call> or </think> once in documentation is completely valid.\n"
+        )
+        valid_multi_tools = "".join(
+            f"<tool_call>\n<function=bash>\n<parameter=command>ls -la /tmp/dir_{i}</parameter>\n</function>\n</tool_call>\n"
+            for i in range(5)
+        )
+
+        # Valid repetitive JSON and markdown payloads inside a well-formed `write` tool call (`state="call"`)
+        repetitive_json_fixture = "[\n" + '  {"status": "pending", "retries": 0},\n' * 25 + '  {"status": "pending", "retries": 0}\n]'
+        repetitive_md_table = "| A | B | C |\n| --- | --- | --- |\n" + ("| TBD | TBD | TBD |\n" * 25)
+        docs_with_tags_in_write = "\n".join(
+            f"Example {i}: the parser ignores stray </reasoning> before a valid <tool_call> block for tool_{i}."
+            for i in range(6)
+        )
+
+        # 1) Direct DegenerateLoopGuard stress test across all valid payloads (both byte and subword tokenizers)
+        for tok_name, active_tok in (("byte", tok), ("subword", _SubwordTok())):
+            for name, payload, state in (
+                ("nested_code_and_assertions", nested_code, "content"),
+                ("long_json_array", long_json, "content"),
+                ("repeated_json_content", repeated_json_content, "content"),
+                ("markdown_table", markdown_table, "content"),
+                ("html_and_zh_en_prose", html_and_prose, "content"),
+                ("valid_multi_tools", valid_multi_tools, "content"),
+                ("braces_and_indent_in_tool", ("    " * 60) + ("}" * 160) + ("|---" * 50), "call"),
+                ("valid_code_in_tool_call", nested_code, "call"),
+                ("valid_json_in_tool_call", long_json, "call"),
+                ("valid_table_in_tool_call", markdown_table, "call"),
+                ("valid_write_25_repeated_json_rows", repetitive_json_fixture, "call"),
+                ("valid_write_25_repeated_md_rows", repetitive_md_table, "call"),
+                ("valid_write_docs_with_tag_examples", docs_with_tags_in_write, "call"),
+            ):
+                guard = DegenerateLoopGuard(active_tok)
+                ids = active_tok.encode(payload, parse_special=True)
+                for t in ids:
+                    hit = guard.feed(t, active_tok.decode([t]), state=state)
+                    self.assertIsNone(hit, f"false positive ({tok_name}) on {name}: {hit}")
+
+        # 2) End-to-end HTTP checks for valid `write` tool calls with 25 repeated JSON objects,
+        #    25 repeated markdown rows, and docs mentioning </reasoning>/<tool_call> -> finish_reason='tool_calls'
+        for filename, content_body in (
+            ("fixtures.json", repetitive_json_fixture),
+            ("table.md", repetitive_md_table),
+            ("docs/prompt.md", docs_with_tags_in_write),
+        ):
+            write_reply = (
+                "<tool_call>\n<function=write>\n"
+                f"<parameter=path>{filename}</parameter>\n"
+                f"<parameter=content>\n{content_body}\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+            svc_w, httpd_w, port_w = self._serve_scripted(write_reply, tok=_SubwordTok())
+            try:
+                st, raw = self._post_raw(port_w, "/v1/chat/completions", {
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": f"write {filename}"}],
+                    "tools": self.WRITE_TOOLS,
+                    "reasoning_effort": "none",
+                    "max_tokens": 4096,
+                })
+                self.assertEqual(st, 200)
+                body = json.loads(raw)
+                self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls", f"false abort on {filename}")
+                self.assertEqual(len(body["choices"][0]["message"]["tool_calls"]), 1)
+                self.assertEqual(svc_w.totals["degenerate_loop_aborts"], 0)
+            finally:
+                httpd_w.shutdown()
+                httpd_w.server_close()
+
+        # 3) End-to-end HTTP check with valid bash tool call containing real code/JSON/table -> finish_reason='tool_calls'
+        valid_call_reply = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            "cat <<'EOF'\n" + markdown_table[:800] + "\nEOF\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        svc, httpd, port = self._serve_scripted(valid_call_reply)
+        try:
+            st, raw = self._post_raw(port, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "write table"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(len(body["choices"][0]["message"]["tool_calls"]), 1)
+            self.assertEqual(svc.totals["degenerate_loop_aborts"], 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 3) An earlier unreadable <tool_call> followed by a valid tool call must not poison
+        # subsequent normal repeated JSON content in `content` state.
+        recovered_reply = (
+            "<tool_call>\n<function=nonexistent_tool>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=bash>\n<parameter=command>echo ok</parameter>\n</function>\n</tool_call>\n"
+            + repeated_json_content
+        )
+        svc, httpd, port = self._serve_scripted(recovered_reply)
+        try:
+            st, raw = self._post_raw(port, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "check"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(svc.totals["degenerate_loop_aborts"], 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

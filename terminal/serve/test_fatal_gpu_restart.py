@@ -337,6 +337,74 @@ class FatalGpuRestart(unittest.TestCase):
         self.assertIsNone(eng.proc)
         self.assertTrue(eng.ended)
 
+    def test_close_lazy_engine_uses_graceful_stop_quit_while_started_ended_engine_fast_paths(self):
+        class FakePipe:
+            def __init__(self):
+                self.written = []
+                self.closed = False
+
+            def write(self, data):
+                self.written.append(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class ResponsiveProc:
+            def __init__(self):
+                self.stdin = FakePipe()
+                self.stdout = FakePipe()
+                self.terminated = False
+                self.killed = False
+                self.returncode = None
+                self.wait_calls = []
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                self.returncode = 0
+                return 0
+
+        # Lazy engine (ended=True, unloaded=True) with attached proc keeps graceful STOP/QUIT path
+        lazy_eng = S.StrataEngine("missing-executable", [], lazy=True)
+        self.assertTrue(lazy_eng.ended)
+        self.assertTrue(lazy_eng.unloaded)
+        lazy_proc = ResponsiveProc()
+        lazy_eng.proc = lazy_proc
+        lazy_eng.close()
+        self.assertEqual(lazy_proc.stdin.written, ["STOP\nQUIT\n"])
+        self.assertTrue(lazy_proc.stdin.closed)
+        self.assertTrue(lazy_proc.stdout.closed)
+        self.assertFalse(lazy_proc.terminated)
+        self.assertFalse(lazy_proc.killed)
+        self.assertEqual(lazy_proc.wait_calls, [S.ENGINE_QUIT_WAIT_S])
+        self.assertIsNone(lazy_eng.proc)
+
+        # Already-started engine that later ended (unloaded=False, ended=True) fast-paths to terminate()
+        started_eng = S.StrataEngine("missing-executable", [], lazy=True)
+        started_eng.unloaded = False
+        started_eng.ended = True
+        started_proc = ResponsiveProc()
+        started_eng.proc = started_proc
+        started_eng.close()
+        self.assertEqual(started_proc.stdin.written, [])
+        self.assertTrue(started_proc.stdin.closed)
+        self.assertTrue(started_proc.stdout.closed)
+        self.assertTrue(started_proc.terminated)
+        self.assertFalse(started_proc.killed)
+        self.assertEqual(started_proc.wait_calls, [S.ENGINE_TERM_WAIT_S])
+        self.assertIsNone(started_eng.proc)
+
 
 if __name__ == "__main__":
     unittest.main()

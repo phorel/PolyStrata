@@ -11,6 +11,9 @@
 #else
 #include "strata/kernels/iq_kernels.hpp"
 #endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 #include <cuda.h>
 
@@ -30,6 +33,21 @@
 
 namespace strata::poly {
 namespace {
+
+#if defined(STRATA_GPU_METAL)
+static bool is_metal_small_ram() {
+#if defined(__APPLE__)
+    static const bool small = []() {
+        uint64_t mem = 0;
+        size_t sz = sizeof(mem);
+        return sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0 && mem > 0 && mem <= (uint64_t(20) << 30);
+    }();
+    return small;
+#else
+    return false;
+#endif
+}
+#endif
 
 constexpr size_t kScoreFloats = size_t(16) << 20;   // the attention's scores of the tokens it takes at a time
 const char* const kCtrlName[] = {"q", "k", "v", "ffn"};
@@ -1030,12 +1048,13 @@ void Inkling2::ds_load2() {
         // token (or shortlist) once for all the block's rows, then the best rows are scored exactly
         // (ds2_screen_topk()).  STRATA_DS2_SCREEN=0 turns it off, =1 forces it on.
         const char* env = std::getenv("STRATA_DS2_SCREEN");
+        const bool env_set = env && *env;
 #if defined(STRATA_GPU_METAL)
-        const bool def_on = true;
+        const bool def_on = !is_metal_small_ram() || ds2_short_n_ > 0;
 #else
         const bool def_on = every_expert_fits() || ds2_short_n_ > 0;
 #endif
-        const bool want = env ? env[0] != '0' : def_on;
+        const bool want = env_set ? env[0] != '0' : def_on;
         const bool head_ok = output_.type == 8u || output_.type == 12u || output_.type == 13u;
         ds2_screen_ = want && head_ok && n_embd_ == 2304;
         if (ds2_screen_) {
@@ -1052,6 +1071,9 @@ void Inkling2::ds_load_single_sync() {
     if (!ds2_) return;   // single-sync GPU accept+propose targets DFlash2's stateless selector
     const char* env = std::getenv("STRATA_SINGLE_SYNC");
     if (env && env[0] == '0') return;
+#if defined(STRATA_GPU_METAL)
+    if ((!env || !*env) && is_metal_small_ram()) return;
+#endif
     if (next_ || !tok_embd_ || tok_row_ == 0) return;
     const bool type_ok = tok_type_ == kTypeF32 || tok_type_ == 1u || tok_type_ == kTypeBF16 ||
                          tok_type_ == 8u || tok_type_ == 12u || tok_type_ == 13u;
@@ -3804,11 +3826,16 @@ void Inkling2::on_end_capture() {
 }
 
 void Inkling2::on_graph_launch() {
-    for (auto& p : basinkvs_) {
-        if (p) {
-            p->join_all_pending(st_);
-            p->mark_device_state_dirty();
+    if (step_launch_seqs_ && step_launch_n_ > 0) {
+        for (int i = 0; i < step_launch_n_; ++i) {
+            if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
+                p->join_all_pending(st_);
+                p->mark_device_state_dirty();
+            }
         }
+    } else if (BasinKvPool* p = basinkv_cur()) {
+        p->join_all_pending(st_);
+        p->mark_device_state_dirty();
     }
 }
 
@@ -3821,6 +3848,27 @@ void Inkling2::output_rows(int first, int rows, float* h) {
     float* mixed[1] = {mixf_ + at};
     ink_mix(streams_of((n_layer_ - 1) / blk_ + 1, at), fp(out_query_), 1, mixed, n_embd_, rows, st_);
     rms_norm(mixf_ + at, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+const void* Inkling2::output_rows_q8(int first, int rows, float* h, void* xq_out) {
+#if defined(STRATA_GPU_METAL)
+    static const bool fused_out = [] {
+        const char* v = std::getenv("STRATA_METAL_FUSED_OUT_HEAD");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    if (fused_out && opt_.metal_optimize && rows == 1 && xq_out && (n_embd_ % 32) == 0 && n_embd_ <= 4096 &&
+        output_.type != kTypeF32 && output_.type != kTypeBF16) {
+        const size_t at = (size_t) first * n_embd_;
+        float* mixed[1] = {mixf_ + at};
+        ink_mix_norm(streams_of((n_layer_ - 1) / blk_ + 1, at), fp(out_query_), 1, mixed, n_embd_, 1,
+                     fp(out_norm_), h, rms_eps_, st_, xq_out, false);
+        return xq_out;
+    }
+#else
+    (void) xq_out;
+#endif
+    output_rows(first, rows, h);
+    return nullptr;
 }
 
 // The scores' soft cap, and the output matrix's rows past the vocabulary out of every pick.
@@ -3899,8 +3947,9 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
     // a few tokens (moe_card()) with --cache-bias pick by slots_moved()'s bias; a prompt batch as before
-    if (cache_b_ && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
-    route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w, st_);
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (cache_b_ && !is_batched && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
+    route_rows_card(n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w);
     return true;
 }
 

@@ -1,9 +1,13 @@
 #include "engine.hpp"
+#include "gguf_types.hpp"
 #include "inkling2.hpp"
+#include "mmq.hpp"
 #include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
+#include "../src/poly/bell_compat.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
 #include <cmath>
@@ -30,9 +34,12 @@ public:
     std::optional<uint64_t> small_host;
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
+    size_t mock_host_extra = 0;
+    Engine::MetalVmStats mock_vm_stats{};
     bool fail_rebind = false;
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
+    bool bell_defer_ok = true;
     unsigned resizes = 0;
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
@@ -56,12 +63,133 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
+    void configure_auto_window_fixture(int n_exp, size_t mat_bytes, int expert_cap = -1) {
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        expert_cap_ = expert_cap;
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
+        L.gu_stride = L.u_stride = mat_bytes;
+    }
+    size_t host_footprint() const { return metal_host_footprint_bytes(); }
+    size_t planned_pool() const { return metal_planned_pool_bytes(); }
+    int64_t auto_ram_mib(size_t budget_bytes) const { return metal_auto_ram_experts_mib(budget_bytes); }
+    int test_default_stage_mib(bool lend) const { return default_stage_mib(lend); }
+    int test_moe_stage_min_rows() const { return moe_stage_min_rows(); }
+    bool test_batched(int n) const { return batched(layers_[0], n); }
+    void set_pool_bytes(size_t b) { pool_bytes_ = b; }
+    void set_cold_lut_bytes(size_t b) { cold_lut_bytes_ = b; }
+    void set_ram_experts_mib(int64_t m) { opt_.ram_experts_mib = m; }
+    void set_pool_uncached(bool v) { opt_.pool_uncached = v; pool_uncached_ = v; }
+    void set_stage_mib(int m) { opt_.stage_mib = m; }
+    std::pair<size_t, size_t> test_plan_pool_sizes(size_t want, const std::vector<size_t>& cls_bytes,
+                                                   const std::vector<size_t>& outside_cnt) {
+        pool_sizes_.clear();
+        std::vector<size_t> outside_bytes;
+        outside_bytes.reserve(cls_bytes.size());
+        for (size_t c = 0; c < cls_bytes.size(); ++c) {
+            pool_sizes_.push_back({cls_bytes[c], 0, 0, 0, 0, 0, 0});
+            outside_bytes.push_back(cls_bytes[c] * outside_cnt[c]);
+        }
+        size_t slots = 0, bytes = 0;
+        plan_pool_sizes(want, outside_bytes, outside_cnt, slots, bytes);
+        return {slots, bytes};
+    }
+    const std::vector<PoolSize>& test_pool_sizes() const { return pool_sizes_; }
+    void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
+        if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        if (!enable_mmq) mmq_.reset();
+        n_moe_ = 1;
+        n_expert_ = 4;
+        cached_ = all_cached ? 4 : 1;
+        layers_[0].moe = true;
+        layers_[0].mmq = enable_mmq;
+        in_step_ = in_step;
+        windowed_ = windowed;
+        block_pass_ = block_pass;
+    }
+    using Engine::MetalVmStats;
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
-                                                     uint64_t reclaim) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim);
+                                                     uint64_t reclaim,
+                                                     uint64_t comp = 0,
+                                                     uint64_t swap = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
+        return metal_small_ram_cap_for(total, swap, growing);
+    }
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    }
+    static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
+                                         const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                         const char** reason_out = nullptr) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
+    }
+    static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                      uint64_t min_free_bytes, int in_flight) {
+        return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
+    void set_reseed_fixture(size_t min_free, int64_t prows) {
+        host_min_free_bytes_ = min_free;
+        prompt_rows_ = prows;
+        n_expert_ = 4;
+        layers_.resize(1);
+        layers_[0].moe = true;
+        layers_[0].slot.assign(4, nullptr);
+        prompt_use_.assign(4, 10.f);
+        pool_uncached_ = true;
+        rekeep_backed_off_ = false;
+    }
+    void setup_bounded_reseed_pool(size_t min_free, size_t n_slots, size_t slot_bytes) {
+        set_reseed_fixture(min_free, 4096);
+        n_expert_ = (int) n_slots;
+        layers_[0].slot.assign(n_slots, nullptr);
+        layers_[0].gu_bytes = slot_bytes / 3;
+        layers_[0].u_bytes = slot_bytes / 3;
+        layers_[0].d_bytes = slot_bytes - 2 * (slot_bytes / 3);
+        layers_[0].gu_stride = layers_[0].gu_bytes;
+        layers_[0].u_stride = layers_[0].u_bytes;
+        dummy_exp_backing.assign(n_slots * slot_bytes, 0x5A);
+        layers_[0].exp_gate = dummy_exp_backing.data();
+        layers_[0].exp_up = dummy_exp_backing.data();
+        layers_[0].exp_down = dummy_exp_backing.data();
+        prompt_use_.assign(n_slots, 0.f);
+        for (size_t e = 0; e < n_slots; ++e) prompt_use_[e] = float(100 - e);
+        pool_sizes_.clear();
+        pool_sizes_.push_back({slot_bytes, 0, 0, n_slots, 0, 0, n_slots});
+        pool_size_of_.assign(layers_.size(), 0);
+        pool_bytes_ = n_slots * slot_bytes;
+        pool_ = std::make_unique<uint8_t[]>(pool_bytes_);
+        pool_of_.assign(layers_.size() * n_slots, -1);
+        pool_who_.assign(n_slots, -1);
+        pool_prot_.assign(n_slots, 0);
+        pool_pin_.assign(n_slots, 0);
+        pool_tick_.assign(n_slots, 0);
+        pool_ref_.assign(n_slots, 0);
+        pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
+        if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
+    }
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+        metal_swap_prev_bytes_ = prev_swap;
+        metal_swap_low_bytes_ = low_swap;
+    }
+    uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
+    uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
+    size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
+    size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
+    void call_rekeep() { rekeep(); }
+    void call_pool_reseed() { pool_reseed(); }
+    uint64_t reseed_skips() const { return pool_reseed_skips_; }
+    int64_t current_prompt_rows() const { return prompt_rows_; }
     void set_cache_bytes(size_t b) { metal_cache_bytes_ = b; }
     void policy_fixture() {
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
@@ -69,7 +197,8 @@ public:
     }
     bool mind() { return metal_mind_memory(); }
     void freeze_policy() { freeze_experts_ = true; }
-    void small_cache_fill_fixture(int n_exp, size_t mat_bytes) {
+    void small_cache_fill_fixture(int n_exp, size_t mat_bytes, size_t fake_scratch_floats = 0,
+                                  size_t fake_state_floats = 4, bool alloc_h_state = false, int swaps = 0) {
         const auto path = std::filesystem::temp_directory_path() /
                           ("poly-metal-small-cache-" + std::to_string(getpid()) + ".gguf");
         const uint64_t header[] = {(uint64_t(3) << 32) | 0x46554747, 0, 0, 0};
@@ -78,12 +207,17 @@ public:
         catch (...) { std::filesystem::remove(path); throw; }
         std::filesystem::remove(path);
         opt_.gpu_experts = true;
-        opt_.expert_swaps = 0;
+        opt_.expert_swaps = swaps;
         n_moe_ = 1;
         n_expert_ = n_exp;
         cached_ = 0;
         exp_at_ = 0;
-        scratch_at_ = 0;
+        scratch_at_ = fake_scratch_floats;
+        state_n_ = fake_state_floats;
+        if (alloc_h_state && !h_state_) {
+            h_state_bytes_ = 16;
+            h_state_ = static_cast<uint8_t*>(hmalloc(h_state_bytes_, "test h_state"));
+        }
         recorded_ = false;
         metal_cache_limit_ = SIZE_MAX;
         metal_cache_bytes_ = 0;
@@ -100,6 +234,29 @@ public:
         use_.assign((size_t) n_exp, 0);
         fill_expert_cache();
     }
+    void bell_fixture() {
+        opt_.metal_optimize = true;
+        opt_.gpu_experts = true;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        n_moe_ = 1;
+        n_expert_ = 2;
+        cached_ = 1;
+        n_used_ = 2;
+        buf_rows_ = 32;
+        metal_bell_ready_ = true;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(dmalloc(sizeof(strata::poly::MetalBellSlot), "test bell"));
+        d_slots_ = static_cast<void**>(dmalloc(2 * sizeof(void*), "test slots"));
+    }
+    void set_bell_cache(int n_moe, int n_expert, int cached) {
+        n_moe_ = n_moe;
+        n_expert_ = n_expert;
+        cached_ = cached;
+    }
+    int test_bell_chunk() const { return metal_bell_chunk_size(); }
+    void set_defer_rank(int r) { opt_.defer_rank = r; }
+    bool test_bell_on(int n) const { return bell_on(n); }
+    bool metal_bell_defer_ok() const override { return bell_defer_ok; }
     void fill(unsigned char byte) {
         for (const auto& b : bufs_) ck(g::memset_async(b.p, byte, b.capacity, static_cast<g::Stream>(st_)));
         ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
@@ -133,10 +290,12 @@ public:
         auto& l = layers_[0];
         l.heads = l.shared = l.tail = l.card_moe = {exec}; l.rows_heads[{1}] = exec;
         passes_[{1}] = exec; tail_ = exec;
+        metal_bell_chunk_slots_[exec] = {0, 1};
         for (auto& q : seqs_) { q.heads = {{exec}}; q.passes[{1}] = exec; q.tail = exec; }
     }
     void check_graphs_empty() {
-        require(graphs_.empty() && passes_.empty() && !tail_, "engine graph survived relocation");
+        require(graphs_.empty() && passes_.empty() && metal_bell_chunk_slots_.empty() && !tail_,
+                "engine graph survived relocation");
         const auto& l = layers_[0];
         require(l.heads.empty() && l.shared.empty() && l.tail.empty() && l.card_moe.empty() && l.rows_heads.empty(),
                 "layer graph survived relocation");
@@ -147,7 +306,6 @@ public:
         metal_cache_bytes_ = 256; freeze_experts_ = true;
     }
     void set_cache_bias(float b) { opt_.cache_bias = b; }
-    bool test_bell_on(int n) const { return bell_on(n); }
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
     void picks_fixture() {
@@ -171,12 +329,14 @@ public:
         cache_graph(exp_);
     }
 protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm_stats; }
     std::optional<uint64_t> metal_host_available() const override { return host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return small_host ? small_host : host; }
     uint64_t metal_host_total_bytes() const override { return total_ram; }
     size_t metal_current_allocated_bytes() const override {
         return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
     }
+    size_t host_extra_bytes() const override { return mock_host_extra; }
     void metal_resize_cache(size_t limit) override {
         if (!mock_cache) { Engine::metal_resize_cache(limit); return; }
         ++resizes; resized_to = limit; metal_cache_bytes_ = limit;
@@ -196,6 +356,7 @@ protected:
     void assign_scratch() override {}
     int widest() const override { return 1; }
     int streams() const override { return 1; }
+    bool bells() const override { return true; }
     void layer_head(Layer&, int, int) override {}
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
@@ -465,6 +626,1332 @@ private:
     std::vector<uint8_t> backing_;
 };
 
+// Minimal real-Engine fixture with 12 layers (layer 0 dense, layers 1..10 MoE, layer 11 dense) and real Q8_0
+// experts (50% cached in VRAM, 50% cold on CPU) to verify bounded chunked Metal Doorbell recording, replay,
+// --defer-rank cross-chunk deferral, whole_first_layers(), invalidation, rec_short_ fallback, bell_pending_
+// unwinding, and STRATA_METAL_BELL=0 fallback.
+class BellChunkEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kEmbd = 64, kFf = 64, kExperts = 4, kUsed = 2, kLayers = 12, kMoeLayers = 10;
+    static constexpr size_t kQ8RowBytes = (kEmbd / 32) * 34;          // 2 blocks * 34 B = 68 B
+    static constexpr size_t kMatBytes = size_t(kFf) * kQ8RowBytes;    // 64 * 68 = 4352 B
+    static constexpr size_t kSlotBytes = ((3 * kMatBytes + 256 + 7) / 8) * 8;
+    int first_layers_ = 0;
+
+    BellChunkEngine() {
+        opt_.metal_optimize = true;
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = true;
+        opt_.max_context = 64;
+        opt_.window = 4;
+        opt_.expert_swaps = 0;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        freeze_experts_ = true;
+
+        n_embd_ = kEmbd;
+        n_ff_exp_ = kFf;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        n_vocab_ = 16;
+        n_layer_ = kLayers;
+        lo_ = 0;
+        hi_ = kLayers;
+        rows_ = 4;
+        buf_rows_ = 32;
+        n_moe_ = kMoeLayers;
+
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+        aside_ = std::make_unique<strata::poly::Aside>();
+        defer_aside_ = std::make_unique<strata::poly::Aside>();
+        route_tmp_.resize(size_t(2 * kExperts));
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        g::Event ev; ck(g::event_create(&ev, g::kEventDisableTiming)); ev_ = ev;
+        ev_row_[0] = ev;
+
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(kEmbd) * sizeof(float);
+        tok_table_.resize(size_t(n_vocab_) * kEmbd);
+        for (size_t i = 0; i < tok_table_.size(); ++i)
+            tok_table_[i] = 0.05f * std::sin(float(i) * 0.37f + 0.13f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(tok_table_.data());
+
+        r_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell xn"));
+        fo_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell fo"));
+        g_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * 2 * kFf * sizeof(float), "bell g"));
+        h_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kFf * sizeof(float), "bell h"));
+        d_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kEmbd * sizeof(float), "bell d"));
+        rl_ = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "bell rl"));
+        xq_ = dmalloc(size_t(rows_) * strata::kernels::native_q8_1_bytes(kEmbd), "bell xq");
+        q8_ = dmalloc(size_t(rows_) * kUsed * strata::kernels::native_q8_1_bytes(kFf), "bell q8");
+        d_ids_ = static_cast<int32_t*>(dmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "bell ids"));
+        d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "bell wts"));
+        d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "bell slots"));
+        at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "bell at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "bell h_at"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_r"));
+        h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "bell h_rl"));
+        h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_x"));
+        h_cpu_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_cpu"));
+        for (int p = 0; p < 2; ++p) {
+            h_x_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_x_def"));
+            h_cpu_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_cpu_def"));
+        }
+
+        metal_bell_slots_ = kMoeLayers;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot), "bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot));
+        d_bell_ids_ = static_cast<int32_t*>(dmalloc(size_t(strata::poly::kMetalBellMaxJobs) * sizeof(int32_t), "bell fids"));
+        const size_t bell_row_bytes = size_t(strata::poly::kMetalBellMaxRows) * kEmbd * sizeof(float);
+        for (int p = 0; p < 2; ++p) {
+            d_bell_x_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "bell x"));
+            h_bell_x_[p] = static_cast<float*>(g::host_view(d_bell_x_[p]));
+            d_bell_cpu_def_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "bell def"));
+            h_bell_cpu_def_[p] = static_cast<float*>(g::host_view(d_bell_cpu_def_[p]));
+        }
+        d_bell_cpu_ = static_cast<float*>(dmalloc(bell_row_bytes, "bell cpu"));
+        h_bell_cpu_ = static_cast<float*>(g::host_view(d_bell_cpu_));
+        metal_bell_ready_ = true;
+
+        auto fill_q8_matrix = [](uint8_t* dst, int seed) {
+            const uint16_t fp16_small = 0x2400; // 2^-6 = 0.015625
+            for (int row = 0; row < kFf; ++row) {
+                for (int blk = 0; blk < kEmbd / 32; ++blk) {
+                    uint8_t* b = dst + (size_t(row) * (kEmbd / 32) + size_t(blk)) * 34;
+                    std::memcpy(b, &fp16_small, 2);
+                    for (int q = 0; q < 32; ++q) {
+                        const int v = ((seed * 17 + row * 7 + blk * 13 + q * 3) % 15) - 7;
+                        b[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+        };
+
+        host_exp_.assign(size_t(kLayers) * kExperts * 3 * kMatBytes, 0);
+        const size_t total_cached = size_t(kMoeLayers) * 2;
+        exp_ = static_cast<uint8_t*>(dmalloc(total_cached * kSlotBytes + 256, "bell exp arena"));
+        std::memset(g::host_view(exp_), 0, total_cached * kSlotBytes + 256);
+
+        layers_.resize(kLayers);
+        clamp_exp_.assign(kLayers, INFINITY);
+        clamp_shexp_.assign(kLayers, INFINITY);
+        use_.assign(size_t(kLayers) * kExperts, 0);
+        dense_bias_.resize(kLayers, nullptr);
+        route_logits_.resize(kLayers, nullptr);
+        route_logits_host_.resize(kLayers);
+
+        size_t arena_off = 0;
+        for (int il = 0; il < kLayers; ++il) {
+            Layer& L = layers_[il];
+            L.fixed = true;
+            std::vector<float> bias(kEmbd);
+            for (int i = 0; i < kEmbd; ++i) bias[i] = 0.01f * float(il + 1) * std::cos(float(i) * 0.29f + float(il));
+            dense_bias_[il] = static_cast<float*>(dmalloc(kEmbd * sizeof(float), "bell dense bias"));
+            std::memcpy(g::host_view(dense_bias_[il]), bias.data(), kEmbd * sizeof(float));
+
+            if (il == 0 || il == kLayers - 1) {
+                L.moe = false;
+                continue;
+            }
+            L.moe = true;
+            L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+            L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+            L.gu_stride = L.u_stride = kMatBytes;
+            L.slot_bytes = kSlotBytes;
+            L.slot.assign(kExperts, nullptr);
+
+            uint8_t* layer_base = host_exp_.data() + size_t(il) * kExperts * 3 * kMatBytes;
+            L.exp_gate = layer_base;
+            L.exp_up = layer_base + size_t(kExperts) * kMatBytes;
+            L.exp_down = layer_base + size_t(2 * kExperts) * kMatBytes;
+
+            for (int e = 0; e < kExperts; ++e) {
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_gate) + size_t(e) * kMatBytes, il * 31 + e * 3 + 1);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_up) + size_t(e) * kMatBytes, il * 31 + e * 3 + 2);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_down) + size_t(e) * kMatBytes, il * 31 + e * 3 + 3);
+            }
+            for (int e = 0; e < 2; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[e] = dst;
+                ++cached_;
+            }
+
+            route_logits_host_[il].resize(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                const bool odd = ((il + r) & 1) != 0;
+                float* row = route_logits_host_[il].data() + size_t(r) * kExperts;
+                row[0] = odd ? 1.0f : 4.0f;
+                row[1] = odd ? 4.0f : 1.0f;
+                row[2] = odd ? 0.5f : 3.0f;
+                row[3] = odd ? 3.0f : 0.5f;
+            }
+            route_logits_[il] = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "bell rlogits"));
+            std::memcpy(g::host_view(route_logits_[il]), route_logits_host_[il].data(),
+                        size_t(rows_) * kExperts * sizeof(float));
+        }
+        seqs_.resize(1);
+    }
+
+    std::vector<float> run_and_read(int32_t tok, int defer_rank, int first_layers = 0) {
+        opt_.defer_rank = defer_rank;
+        eval_wants_logits_ = true;
+        first_layers_ = first_layers;
+        const int32_t tokens[1] = {tok};
+        run(tokens, 1);
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        std::vector<float> out(kEmbd);
+        ck(g::memcpy_sync(out.data(), r_, out.size() * sizeof(float), g::kDeviceToHost));
+        return out;
+    }
+    size_t pass_count() const { return passes_.size(); }
+    size_t chunk_slot_count() const { return metal_bell_chunk_slots_.size(); }
+    std::vector<std::pair<int, int>> sorted_chunk_slots() const {
+        std::vector<std::pair<int, int>> out;
+        for (const auto& [gptr, range] : metal_bell_chunk_slots_) out.push_back(range);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    void invalidate() { metal_invalidate_graphs(); }
+    void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
+    void set_rec_short(bool v) {
+        rec_short_ = v;
+        if (!v) rec_off_ = 0;
+    }
+    void set_fail_after_first_chunk(bool v) { fail_after_first_chunk_ = v; }
+    void set_throw_on_launch(int nth) { throw_on_launch_ = nth; launch_count_ = 0; saw_bell_pending_on_throw_ = false; }
+    bool saw_bell_pending_on_throw() const { return saw_bell_pending_on_throw_; }
+    bool test_bell_pending() const { return bell_pending(); }
+    bool has_null_pass() const {
+        for (const auto& [k, g] : passes_)
+            if (!g) return true;
+        return false;
+    }
+    size_t graph_count() const { return graphs_.size(); }
+
+protected:
+    void on_end_capture() override {
+        if (fail_after_first_chunk_) {
+            rec_short_ = true;
+            fail_after_first_chunk_ = false;
+        }
+    }
+    void on_graph_launch() override {
+        ++launch_count_;
+        if (throw_on_launch_ > 0 && launch_count_ == throw_on_launch_) {
+            saw_bell_pending_on_throw_ = bell_pending();
+            throw_on_launch_ = 0;
+            throw std::runtime_error("injected mid-pass launch failure");
+        }
+    }
+    int whole_first_layers() const override { return first_layers_; }
+    bool bells() const override { return true; }
+    bool metal_bell_defer_ok() const override { return true; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "bell cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return kEmbd; }
+    int streams() const override { return 1; }
+    void output_rows(int, int, float*) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+    void layer_head(Layer& L, int il, int n) override {
+        if (!L.moe) {
+            for (int r = 0; r < n; ++r)
+                strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
+            return;
+        }
+        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il], rl_, n * kExperts, st_);
+        strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
+        if (!(whole_rec_ && bell_)) {
+            strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
+        }
+    }
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
+        strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
+        return true;
+    }
+    void route(int, const float* logits, int32_t, int* ids, float* w, float*) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float p[kExperts];
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) { p[e] = std::exp(logits[e] - mx); sum += p[e]; }
+        for (int e = 0; e < kExperts; ++e) p[e] /= sum;
+        int ord[kExperts] = {0, 1, 2, 3};
+        std::sort(ord, ord + kExperts, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) { ids[k] = ord[k]; w[k] = p[ord[k]]; wsum += w[k]; }
+        for (int k = 0; k < kUsed; ++k) w[k] /= wsum;
+    }
+    void moe_shared(const Layer&, int, int n) override {
+        ck(g::memset_async(fo_, 0, size_t(n) * kEmbd * sizeof(float), static_cast<g::Stream>(st_)));
+    }
+    void layer_tail(Layer&, int, int n) override {
+        strata::poly::axpy(fo_, 1.0f, r_, n * kEmbd, true, st_);
+    }
+
+private:
+    bool fail_after_first_chunk_ = false;
+    int throw_on_launch_ = 0;
+    int launch_count_ = 0;
+    bool saw_bell_pending_on_throw_ = false;
+    std::vector<float> tok_table_;
+    std::vector<uint8_t> host_exp_;
+    std::vector<float*> dense_bias_;
+    std::vector<float*> route_logits_;
+    std::vector<std::vector<float>> route_logits_host_;
+    float* cache_b_ = nullptr;
+};
+
+// Minimal real-Engine fixture for Engine::step() Metal Doorbell: 12 layers (0 dense, 1..10 MoE, 11 dense),
+// 4 sequences, real Q8_0 experts (50% cached in VRAM, 50% cold on CPU), verifying chunked & unchunked whole-pass
+// recording, direct fallback on recording failure, bell_defer_ on vs off, bell_pending_ unwind recovery,
+// --cache-bias fallback, and trim_step_graphs() eviction cleanup + partial chunk eviction recovery.
+class StepBellEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kEmbd = 64, kFf = 64, kExperts = 4, kUsed = 2, kLayers = 12, kMoeLayers = 10;
+    static constexpr int kVocab = 16, kSeqs = 4;
+    static constexpr size_t kQ8RowBytes = (kEmbd / 32) * 34;
+    static constexpr size_t kMatBytes = size_t(kFf) * kQ8RowBytes;
+    static constexpr size_t kSlotBytes = ((3 * kMatBytes + 256 + 7) / 8) * 8;
+
+    bool tail_by_rows_flag = false;
+    bool bell_defer_ok_flag = true;
+
+    StepBellEngine() {
+        opt_.metal_optimize = true;
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = true;
+        opt_.max_context = 64;
+        opt_.window = 4;
+        opt_.batch = kSeqs - 1;
+        opt_.expert_swaps = 0;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        freeze_experts_ = true;
+
+        n_embd_ = kEmbd;
+        n_ff_exp_ = kFf;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        n_vocab_ = kVocab;
+        n_layer_ = kLayers;
+        lo_ = 0;
+        hi_ = kLayers;
+        rows_ = 8;
+        buf_rows_ = 32;
+        n_moe_ = kMoeLayers;
+        kv_rows_ = 64;
+
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+        aside_ = std::make_unique<strata::poly::Aside>();
+        defer_aside_ = std::make_unique<strata::poly::Aside>();
+        route_tmp_.resize(size_t(2 * kExperts));
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        for (int k = 0; k < 2; ++k) {
+            g::Event ev; ck(g::event_create(&ev, g::kEventDisableTiming));
+            ev_row_[k] = ev;
+        }
+        ev_ = ev_row_[0];
+
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(kEmbd) * sizeof(float);
+        tok_table_.resize(size_t(kVocab) * kEmbd);
+        for (size_t i = 0; i < tok_table_.size(); ++i)
+            tok_table_[i] = 0.05f * std::sin(float(i) * 0.37f + 0.13f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(tok_table_.data());
+
+        r_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step xn"));
+        fo_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step fo"));
+        g_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * 2 * kFf * sizeof(float), "step g"));
+        h_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kFf * sizeof(float), "step h"));
+        d_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kEmbd * sizeof(float), "step d"));
+        rl_ = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "step rl"));
+        xq_ = dmalloc(size_t(rows_) * strata::kernels::native_q8_1_bytes(kEmbd), "step xq");
+        q8_ = dmalloc(size_t(rows_) * kUsed * strata::kernels::native_q8_1_bytes(kFf), "step q8");
+        d_ids_ = static_cast<int32_t*>(dmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "step ids"));
+        d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "step wts"));
+        d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "step slots"));
+        at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "step at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "step h_at"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_r"));
+        h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "step h_rl"));
+        h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x"));
+        h_cpu_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_cpu"));
+        h_ids_ = static_cast<int32_t*>(hmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "step h_ids"));
+        h_wts_ = static_cast<float*>(hmalloc(size_t(rows_) * kUsed * sizeof(float), "step h_wts"));
+        for (int p = 0; p < 2; ++p) {
+            h_x_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x_def"));
+            h_cpu_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_cpu_def"));
+        }
+
+        wlogits_rows_ = rows_;
+        wlogits_ = static_cast<float*>(dmalloc(size_t(rows_) * kVocab * sizeof(float), "step wlogits"));
+        h_wlogits_ = static_cast<float*>(hmalloc(size_t(rows_) * kVocab * sizeof(float), "step h_wlogits"));
+        d_picks_ = static_cast<strata::poly::Likeliest*>(
+            dmalloc(size_t(rows_) * sizeof(strata::poly::Likeliest), "step d_picks"));
+        h_picks_ = static_cast<strata::poly::Likeliest*>(
+            hmalloc(size_t(rows_) * sizeof(strata::poly::Likeliest), "step h_picks"));
+
+        float* head_w = static_cast<float*>(dmalloc(size_t(kVocab) * kEmbd * sizeof(float), "step head"));
+        float* h_head = static_cast<float*>(g::host_view(head_w));
+        for (int v = 0; v < kVocab; ++v)
+            for (int c = 0; c < kEmbd; ++c)
+                h_head[size_t(v) * kEmbd + c] = 0.12f * std::cos(float(v * 7 + c * 5) * 0.19f + 0.1f);
+        output_ = {head_w, 0u, kEmbd, kVocab, 1.0f};
+
+        metal_bell_slots_ = kMoeLayers;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot), "step bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot));
+        d_bell_ids_ = static_cast<int32_t*>(
+            dmalloc(size_t(strata::poly::kMetalBellMaxJobs) * sizeof(int32_t), "step bell ids"));
+        const size_t bell_row_bytes = size_t(strata::poly::kMetalBellMaxRows) * kEmbd * sizeof(float);
+        for (int p = 0; p < 2; ++p) {
+            d_bell_x_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "step bell x"));
+            h_bell_x_[p] = static_cast<float*>(g::host_view(d_bell_x_[p]));
+            d_bell_cpu_def_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "step bell def"));
+            h_bell_cpu_def_[p] = static_cast<float*>(g::host_view(d_bell_cpu_def_[p]));
+        }
+        d_bell_cpu_ = static_cast<float*>(dmalloc(bell_row_bytes, "step bell cpu"));
+        h_bell_cpu_ = static_cast<float*>(g::host_view(d_bell_cpu_));
+        metal_bell_ready_ = true;
+
+        auto fill_q8_matrix = [](uint8_t* dst, int seed) {
+            const uint16_t fp16_small = 0x2400; // 2^-6 = 0.015625
+            for (int row = 0; row < kFf; ++row) {
+                for (int blk = 0; blk < kEmbd / 32; ++blk) {
+                    uint8_t* b = dst + (size_t(row) * (kEmbd / 32) + size_t(blk)) * 34;
+                    std::memcpy(b, &fp16_small, 2);
+                    for (int q = 0; q < 32; ++q) {
+                        const int v = ((seed * 17 + row * 7 + blk * 13 + q * 3) % 15) - 7;
+                        b[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+        };
+
+        host_exp_.assign(size_t(kLayers) * kExperts * 3 * kMatBytes, 0);
+        const size_t total_cached = size_t(kMoeLayers) * 2;
+        exp_ = static_cast<uint8_t*>(dmalloc(total_cached * kSlotBytes + 256, "step exp arena"));
+        std::memset(g::host_view(exp_), 0, total_cached * kSlotBytes + 256);
+
+        layers_.resize(kLayers);
+        clamp_exp_.assign(kLayers, INFINITY);
+        clamp_shexp_.assign(kLayers, INFINITY);
+        use_.assign(size_t(kLayers) * kExperts, 0);
+        dense_bias_.resize(kLayers, nullptr);
+        route_logits_.resize(kLayers, nullptr);
+
+        size_t arena_off = 0;
+        for (int il = 0; il < kLayers; ++il) {
+            Layer& L = layers_[il];
+            L.fixed = true;
+            std::vector<float> bias(kEmbd);
+            for (int i = 0; i < kEmbd; ++i) bias[i] = 0.01f * float(il + 1) * std::cos(float(i) * 0.29f + float(il));
+            dense_bias_[il] = static_cast<float*>(dmalloc(kEmbd * sizeof(float), "step dense bias"));
+            std::memcpy(g::host_view(dense_bias_[il]), bias.data(), kEmbd * sizeof(float));
+
+            if (il == 0 || il == kLayers - 1) {
+                L.moe = false;
+                continue;
+            }
+            L.moe = true;
+            L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+            L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+            L.gu_stride = L.u_stride = kMatBytes;
+            L.slot_bytes = kSlotBytes;
+            L.slot.assign(kExperts, nullptr);
+
+            uint8_t* layer_base = host_exp_.data() + size_t(il) * kExperts * 3 * kMatBytes;
+            L.exp_gate = layer_base;
+            L.exp_up = layer_base + size_t(kExperts) * kMatBytes;
+            L.exp_down = layer_base + size_t(2 * kExperts) * kMatBytes;
+
+            for (int e = 0; e < kExperts; ++e) {
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_gate) + size_t(e) * kMatBytes, il * 31 + e * 3 + 1);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_up) + size_t(e) * kMatBytes, il * 31 + e * 3 + 2);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_down) + size_t(e) * kMatBytes, il * 31 + e * 3 + 3);
+            }
+            for (int e = 0; e < 2; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[e] = dst;
+                ++cached_;
+            }
+
+            std::vector<float> rl(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                const bool odd = ((il + r) & 1) != 0;
+                float* row = rl.data() + size_t(r) * kExperts;
+                row[0] = odd ? 1.0f : 4.0f;
+                row[1] = odd ? 4.0f : 1.0f;
+                row[2] = odd ? 0.5f : 3.0f;
+                row[3] = odd ? 3.0f : 0.5f;
+            }
+            route_logits_[il] = static_cast<float*>(dmalloc(rl.size() * sizeof(float), "step rlogits"));
+            std::memcpy(g::host_view(route_logits_[il]), rl.data(), rl.size() * sizeof(float));
+        }
+        seqs_.resize(kSeqs);
+        for (int s = 0; s < kSeqs; ++s) {
+            seqs_[s].pos = 0;
+            seqs_[s].kv_rows = 64;
+            seqs_[s].kv_reach = 0;
+        }
+    }
+
+    void reset_positions() {
+        pos_ = 0;
+        for (auto& q : seqs_) q.pos = 0;
+    }
+
+    std::vector<float> step_and_read(const std::vector<int>& seqs, const std::vector<int32_t>& toks, int defer_rank) {
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        step(seqs.data(), toks.data(), int(seqs.size()));
+        std::vector<float> out(seqs.size() * kVocab);
+        for (size_t i = 0; i < seqs.size(); ++i)
+            std::memcpy(out.data() + i * kVocab, logits_of(int(i)), kVocab * sizeof(float));
+        return out;
+    }
+
+    void invalidate() { metal_invalidate_graphs(); }
+    void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
+    void set_rec_short(bool v) {
+        rec_short_ = v;
+        if (!v) rec_off_ = 0;
+    }
+    void set_fail_after_first_chunk(bool v) { fail_after_first_chunk_ = v; }
+    void set_throw_on_launch(int nth) { throw_on_launch_ = nth; launch_count_ = 0; saw_bell_pending_on_throw_ = false; }
+    bool saw_bell_pending_on_throw() const { return saw_bell_pending_on_throw_; }
+    bool test_bell_pending() const { return bell_pending(); }
+    void set_workers(int threads) { workers_ = std::make_shared<strata::poly::Workers>(threads); }
+    bool test_in_step_bell_on(int n, int defer_rank) {
+        const int prev_defer = opt_.defer_rank;
+        const bool prev_step = in_step_;
+        opt_.defer_rank = defer_rank;
+        in_step_ = true;
+        const bool ok = bell_on(n);
+        in_step_ = prev_step;
+        opt_.defer_rank = prev_defer;
+        return ok;
+    }
+    void set_cache_bias(float cb, int from_rank = 0, float cons_bias = 0.f) {
+        opt_.cache_bias = cb;
+        opt_.cache_bias_from_rank = from_rank;
+        opt_.consensus_bias = cons_bias;
+        if (cb > 0.f || cons_bias > 0.f) bias_rl_.assign(kExperts, 0.f);
+        else bias_rl_.clear();
+        if (cb > 0.f) slots_moved();
+    }
+    bool test_consensus_active(int il, int n, bool in_step, bool in_step_guesses) {
+        const bool prev_s = in_step_, prev_g = in_step_guesses_;
+        in_step_ = in_step;
+        in_step_guesses_ = in_step_guesses;
+        const bool ok = consensus_routing_active(il, n);
+        in_step_ = prev_s;
+        in_step_guesses_ = prev_g;
+        return ok;
+    }
+    void set_consensus_test_logits(bool enable) {
+        for (int il = 0; il < kLayers; ++il) {
+            if (!layers_[il].moe) continue;
+            std::vector<float> rl(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                float* row = rl.data() + size_t(r) * kExperts;
+                if (enable) {
+                    if (r == 0) {
+                        // Row 0: cold e2 (5.0) is Top-1 -> enters C_forced; VRAM e0 (3.5) is #2.
+                        row[0] = 3.5f; row[1] = 1.0f; row[2] = 5.0f; row[3] = 0.5f;
+                    } else {
+                        // Rows 1..3: VRAM e0 (5.0) is Top-1; cold e3 (3.0) beats cold e2 (2.0) without consensus,
+                        // but with consensus_bias=1.5 e2 gets 3.5 > 3.0 and converges onto row 0's forced e2!
+                        row[0] = 5.0f; row[1] = 0.5f; row[2] = 2.0f; row[3] = 3.0f;
+                    }
+                } else {
+                    const bool odd = ((il + r) & 1) != 0;
+                    row[0] = odd ? 1.0f : 4.0f;
+                    row[1] = odd ? 4.0f : 1.0f;
+                    row[2] = odd ? 0.5f : 3.0f;
+                    row[3] = odd ? 3.0f : 0.5f;
+                }
+            }
+            std::memcpy(g::host_view(route_logits_[il]), rl.data(), rl.size() * sizeof(float));
+        }
+    }
+    size_t step_pass_count() const { return step_passes_.size(); }
+    size_t step_used_count() const { return step_used_.size(); }
+    size_t chunk_slot_count() const { return metal_bell_chunk_slots_.size(); }
+    size_t graph_count() const { return graphs_.size(); }
+    bool has_null_step_pass() const {
+        for (const auto& [k, g] : step_passes_)
+            if (!g) return true;
+        return false;
+    }
+    std::vector<std::pair<int, int>> sorted_chunk_slots() const {
+        std::vector<std::pair<int, int>> out;
+        for (const auto& [gptr, range] : metal_bell_chunk_slots_) out.push_back(range);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    void run_trim_step_graphs(size_t keep, bool all) { trim_step_graphs(keep, all); }
+    // Simulate partial chunk corruption: drop one chunk from step_passes_ (destroying it) or erase a slot entry.
+    void corrupt_remove_middle_chunk() {
+        for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+            if (!it->second) continue;
+            auto sit = metal_bell_chunk_slots_.find(it->second);
+            if (sit != metal_bell_chunk_slots_.end() && sit->second.first > 0) {
+                void* g = it->second;
+                step_passes_.erase(it);
+                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                rec_made_.erase(g);
+                step_used_.erase(g);
+                metal_bell_chunk_slots_.erase(g);
+                ck(g::graph_exec_destroy(static_cast<g::GraphExec>(g)));
+                return;
+            }
+        }
+    }
+    void corrupt_erase_one_chunk_slot() {
+        if (!metal_bell_chunk_slots_.empty()) metal_bell_chunk_slots_.erase(metal_bell_chunk_slots_.begin());
+    }
+
+    // Opt-in helper to test --batch-mtp + --defer-rank >= 0 + recorded Metal Doorbell + rollback.
+    void enable_batch_mtp_for_test() {
+        if (guesses_ready_) return;
+        opt_.batch_mtp = true;
+        opt_.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+        draft_ = true;
+        block_layer_ = true;
+        rec_n_ = kEmbd;
+        state_n_ = rec_n_ + kEmbd;
+        const size_t state_floats = state_n_ + size_t(rows_) * kEmbd;
+        for (int s = 0; s < kSeqs; ++s) {
+            seqs_[s].state = static_cast<float*>(dmalloc(state_floats * sizeof(float), "step seq state"));
+            std::memset(g::host_view(seqs_[s].state), 0, state_floats * sizeof(float));
+        }
+        state_ = seqs_[0].state;
+        hn_ = state_ + rec_n_;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        step_snap_slots_ = kSeqs;
+        step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
+        snap_ = step_snap_;
+        step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
+        h_guesses_ = static_cast<strata::poly::Likeliest*>(
+            hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
+        guesses_ready_ = true;
+    }
+    std::vector<float> step_guesses_and_read(const std::vector<int>& seqs, const std::vector<int32_t>& toks,
+                                             const std::vector<int32_t>& guesses, int defer_rank,
+                                             const std::vector<int>& kept) {
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        step(seqs.data(), toks.data(), int(seqs.size()), guesses.data());
+        int total_rows = 0;
+        for (int32_t gtok : guesses) total_rows += (gtok >= 0 ? 2 : 1);
+        std::vector<float> out(size_t(total_rows) * kVocab);
+        for (int r = 0; r < total_rows; ++r)
+            std::memcpy(out.data() + size_t(r) * kVocab, logits_of(r), kVocab * sizeof(float));
+        if (!kept.empty()) {
+            keep_step(kept.data());
+            ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        }
+        return out;
+    }
+    std::vector<float> read_seq_state_rec(int seq) {
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        std::vector<float> v(kEmbd);
+        const float* p = (seq == bound_) ? state_ : seqs_[size_t(seq)].state;
+        std::memcpy(v.data(), g::host_view(p), size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    std::vector<float> tok_embed_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        std::memcpy(v.data(), tok_table_.data() + size_t(tok) * kEmbd, size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    void set_win_for_test(int w) { win_ = w; }
+    void clear_step_seqs_for_test() { step_seqs_.clear(); step_snap_idx_.clear(); }
+    bool last_in_step_guesses() const { return last_in_step_guesses_; }
+    int last_can_record_n() const { return last_can_record_n_; }
+
+    // Test Engine::run() window() halves branch with 16-bit FP16 snapshots (tight 3 * snap_stride_ * 2B allocation).
+    std::vector<float> test_window_halves_fp16(const std::vector<int32_t>& toks4, int keep_n) {
+        enable_batch_mtp_for_test();
+        metal_invalidate_graphs();
+        bind(0);
+        reset_positions();
+        opt_.defer_rank = -1;
+        opt_.window = 4;
+        snap_places_ = 3;
+        snap_dtype_ = strata::poly::SnapDtype::kFP16;
+        snap_stride_ = (rec_n_ + 15u) & ~size_t(15u);
+        const size_t tight_bytes = size_t(snap_places_) * snap_stride_ * sizeof(uint16_t);
+        snap_ = static_cast<float*>(dmalloc(tight_bytes, "tight fp16 win snap"));
+        step_snap_ = snap_;
+        if (!tok_fp16_dev_) {
+            tok_fp16_dev_ = static_cast<uint16_t*>(
+                dmalloc(size_t(kVocab) * kEmbd * sizeof(uint16_t), "tok fp16 table"));
+            uint16_t* hv = static_cast<uint16_t*>(g::host_view(tok_fp16_dev_));
+            for (size_t i = 0; i < tok_table_.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(tok_table_[i]);
+                std::memcpy(hv + i, &h, sizeof(uint16_t));
+            }
+        }
+        const bool prev_draft = draft_;
+        draft_ = false;
+        halves_ = true;
+        halves_snap_at_seen_.clear();
+        window(toks4.data(), int(toks4.size()));
+        keep(keep_n);
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        halves_ = false;
+        draft_ = prev_draft;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap restore"));
+        step_snap_ = snap_;
+        return read_seq_state_rec(0);
+    }
+    const std::vector<const void*>& halves_snap_at_seen() const { return halves_snap_at_seen_; }
+    size_t fp16_snap_stride_bytes() const { return ((kEmbd + 15u) & ~size_t(15u)) * sizeof(uint16_t); }
+    std::vector<float> tok_embed_fp16_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        for (int i = 0; i < kEmbd; ++i)
+            v[i] = static_cast<float>(static_cast<_Float16>(tok_table_[size_t(tok) * kEmbd + i]));
+        return v;
+    }
+
+protected:
+    void on_end_capture() override {
+        if (fail_after_first_chunk_) {
+            rec_short_ = true;
+            fail_after_first_chunk_ = false;
+        }
+    }
+    void on_graph_launch() override {
+        ++launch_count_;
+        if (throw_on_launch_ > 0 && launch_count_ == throw_on_launch_) {
+            saw_bell_pending_on_throw_ = bell_pending();
+            throw_on_launch_ = 0;
+            throw std::runtime_error("injected mid-pass launch failure");
+        }
+    }
+    bool bells() const override { return true; }
+    bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return guesses_ready_; }
+    bool tail_by_rows() const override { return tail_by_rows_flag; }
+    bool metal_bell_defer_ok() const override { return bell_defer_ok_flag; }
+    bool can_record(int n) const override {
+        last_can_record_n_ = n;
+        return true;
+    }
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "step cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return guesses_ready_ ? kEmbd : 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return kEmbd; }
+    int streams() const override { return 1; }
+    void output_rows(int r0, int m, float* dst) override {
+        strata::poly::copy2(r_ + size_t(r0) * kEmbd, dst, m * kEmbd, nullptr, nullptr, 0, st_);
+    }
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+    void layer_head(Layer& L, int il, int n) override {
+        if (il == 0) {
+            last_in_step_guesses_ = in_step_guesses_;
+            if (guesses_ready_ && rows_of_) {
+                for (int r = 0; r < n; ++r) {
+                    float* st_dst = seq_state(rows_of_[r].seq, state_);
+                    strata::poly::copy2(r_ + size_t(r) * kEmbd, st_dst, kEmbd, nullptr, nullptr, 0, st_);
+                    if (rows_of_[r].snap) {
+                        strata::poly::copy2(st_dst, rows_of_[r].snap, kEmbd, nullptr, nullptr, 0, st_);
+                    }
+                }
+            } else if (guesses_ready_ && !rows_of_ && snap_bits_ != 0 && snap_at_ != nullptr &&
+                       snap_dtype_ == strata::poly::SnapDtype::kFP16 && tok_fp16_dev_ && tok_) {
+                halves_snap_at_seen_.push_back(snap_at_);
+                size_t slot = 0;
+                for (int r = 0; r < n; ++r) {
+                    if ((snap_bits_ >> r) & 1u) {
+                        void* dst = snap_ptr(snap_at_, slot * snap_stride_);
+                        ck(g::memcpy_async(dst, tok_fp16_dev_ + size_t(tok_[r]) * kEmbd,
+                                           size_t(kEmbd) * sizeof(uint16_t), g::kDeviceToDevice,
+                                           static_cast<g::Stream>(st_)));
+                        ++slot;
+                    }
+                }
+            }
+        }
+        if (!L.moe) {
+            for (int r = 0; r < n; ++r)
+                strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
+            return;
+        }
+        const int r0 = (rows_of_ && n_rows_of_ > 0 && rows_of_[0].seq >= 0 && rows_of_[0].seq + n <= rows_)
+                           ? rows_of_[0].seq
+                           : 0;
+        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il] + size_t(r0) * kExperts, rl_, n * kExperts, st_);
+        strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
+        strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
+    }
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
+        strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
+        return true;
+    }
+    void route(int, const float* logits, int32_t, int* ids, float* w, float*) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float p[kExperts];
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) { p[e] = std::exp(logits[e] - mx); sum += p[e]; }
+        for (int e = 0; e < kExperts; ++e) p[e] /= sum;
+        int ord[kExperts] = {0, 1, 2, 3};
+        std::sort(ord, ord + kExperts, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) { ids[k] = ord[k]; w[k] = p[ord[k]]; wsum += w[k]; }
+        for (int k = 0; k < kUsed; ++k) w[k] /= wsum;
+    }
+    void moe_shared(const Layer&, int, int n) override {
+        ck(g::memset_async(fo_, 0, size_t(n) * kEmbd * sizeof(float), static_cast<g::Stream>(st_)));
+    }
+    void layer_tail(Layer&, int, int n) override {
+        strata::poly::axpy(fo_, 1.0f, r_, n * kEmbd, true, st_);
+    }
+
+private:
+    bool fail_after_first_chunk_ = false;
+    int throw_on_launch_ = 0;
+    int launch_count_ = 0;
+    bool saw_bell_pending_on_throw_ = false;
+    bool guesses_ready_ = false;
+    bool last_in_step_guesses_ = false;
+    mutable int last_can_record_n_ = 0;
+    uint16_t* tok_fp16_dev_ = nullptr;
+    std::vector<const void*> halves_snap_at_seen_;
+    std::vector<float> tok_table_;
+    std::vector<uint8_t> host_exp_;
+    std::vector<float*> dense_bias_;
+    std::vector<float*> route_logits_;
+    float* cache_b_ = nullptr;
+};
+
+// Minimal real-Engine fixture for Track R4-2: 1-slot Metal Doorbell in draft_step() for il = n_layer_
+// with partial VRAM cache (8/16 experts cached, n_used = 8), exercising 0 misses, partial misses, all 8 misses,
+// chained i = 0/1/2 draft steps, il = n_layer_ stats/use/recent bounds, metal_bell_ring_layer failure fallback,
+// and exception-safety bell_unwind() before bell_serve().
+class BatchMtpGateEngine final : public strata::poly::Engine {
+public:
+    struct Config {
+        bool can_batch_mtp = true;
+        bool enable_batch_mtp = true;
+        bool can_snap16 = false;
+        strata::poly::BatchMtpMode batch_mtp_mode = strata::poly::BatchMtpMode::kOff;
+        strata::poly::SnapDtype snap_dtype = strata::poly::SnapDtype::kF32;
+        int batch_mtp_max_seqs = 2;
+        float batch_mtp_min_hit = 0.60f;
+        int defer_rank = -1;
+        int window = 4;
+        int batch = 3;
+    };
+    Config cfg;
+    explicit BatchMtpGateEngine(const Config& c) : cfg(c) {
+        opt_.batch_mtp = cfg.enable_batch_mtp;
+        opt_.batch_mtp_mode = cfg.batch_mtp_mode;
+        opt_.batch_mtp_max_seqs = cfg.batch_mtp_max_seqs;
+        opt_.batch_mtp_min_hit = cfg.batch_mtp_min_hit;
+        opt_.snap_dtype = cfg.snap_dtype;
+        opt_.defer_rank = cfg.defer_rank;
+        opt_.batch = cfg.batch;
+        opt_.window = cfg.window;
+        opt_.max_context = 64;
+        opt_.prompt_batch = 32;
+        opt_.gpu_experts = false;
+        n_embd_ = 64;
+        n_ff_exp_ = 64;
+        n_expert_ = 4;
+        n_used_ = 1;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        draft_ = true;
+        block_layer_ = true;
+        layers_.resize(1);
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        alloc();
+    }
+    bool snap_is_shared() const { return snap_ != nullptr && step_snap_ != nullptr && snap_ == step_snap_; }
+    size_t snap_alloc_bytes() const { return snap_alloc_bytes_; }
+    strata::poly::SnapDtype actual_snap_dtype() const { return snap_dtype_; }
+    uint64_t snap_ovf_fallbacks() const { return snap_ovf_fallbacks_; }
+    bool has_snap_ovf_buf() const { return d_snap_ovf_ != nullptr && h_snap_ovf_ != nullptr; }
+    const void* snap_base_ptr() const { return step_snap_ ? step_snap_ : snap_; }
+    void simulate_snap_ovf_and_check() {
+        if (h_snap_ovf_) *h_snap_ovf_ = 1u;
+        check_snap_overflow_and_fallback();
+    }
+    uint32_t read_snap_ovf() const { return h_snap_ovf_ ? *h_snap_ovf_ : 0u; }
+    void set_all_cached_for_test(bool all) { cached_ = all ? (n_moe_ * n_expert_) : 0; }
+    void set_defer_rank_for_test(int r) { opt_.defer_rank = r; }
+    bool test_should_draft(int active_seqs) { return should_draft_step(active_seqs); }
+    void test_record_step(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms) {
+        record_gate_step_stats(d_gpu, d_cpu, d_cpu_ms, step_ms);
+    }
+    void test_record_accept(int offered, int accepted) { record_gate_accept(offered, accepted); }
+
+protected:
+    bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return cfg.can_batch_mtp; }
+    bool supports_snap16() const override { return cfg.can_snap16; }
+    size_t recurrent_floats() const override { return 128; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return n_embd_; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+};
+
+class DraftBellEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kEmbd = 64, kFf = 64, kExperts = 16, kUsed = 8, kTrunkLayers = 2, kDraftLayer = 2, kVocab = 16;
+    static constexpr size_t kQ8RowBytes = (kEmbd / 32) * 34;
+    static constexpr size_t kMatBytes = size_t(kFf) * kQ8RowBytes;
+    static constexpr size_t kSlotBytes = ((3 * kMatBytes + 256 + 7) / 8) * 8;
+
+    bool fail_route_card = false;
+    bool throw_after_moe_card = false;
+    bool last_used_bell = false;
+
+    ~DraftBellEngine() override { n_swap_ = 0; }
+
+    DraftBellEngine() {
+        opt_.metal_optimize = true;
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = false;
+        opt_.max_context = 64;
+        opt_.window = 4;
+        opt_.draft = true;
+        opt_.draft_vocab = kVocab;
+        opt_.expert_swaps = 0;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        freeze_experts_ = true;
+
+        n_embd_ = kEmbd;
+        n_ff_exp_ = kFf;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        n_vocab_ = kVocab;
+        n_layer_ = kTrunkLayers;
+        lo_ = 0;
+        hi_ = kTrunkLayers;
+        rows_ = 4;
+        buf_rows_ = 32;
+        n_moe_ = kTrunkLayers + 1;
+        draft_ = true;
+        block_layer_ = true;
+        kv_rows_ = 64;
+
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+        aside_ = std::make_unique<strata::poly::Aside>();
+        route_tmp_.resize(size_t(2 * kExperts));
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        g::Event ev; ck(g::event_create(&ev, g::kEventDisableTiming)); ev_ = ev;
+        ev_row_[0] = ev;
+
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(kEmbd) * sizeof(float);
+        tok_table_.resize(size_t(kVocab) * kEmbd);
+        for (size_t i = 0; i < tok_table_.size(); ++i)
+            tok_table_[i] = 0.08f * std::sin(float(i) * 0.41f + 0.17f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(tok_table_.data());
+
+        // State + hn_ (row 0 = model output, row 1 = draft own output).
+        rec_n_ = 0;
+        state_n_ = kEmbd;
+        state_ = static_cast<float*>(dmalloc(size_t(1 + rows_) * kEmbd * sizeof(float), "draft state"));
+        hn_ = state_;
+        float* h_hn = static_cast<float*>(g::host_view(hn_));
+        for (int i = 0; i < kEmbd; ++i) h_hn[i] = 0.04f * std::cos(float(i) * 0.23f + 0.3f);
+        h_guess_ = static_cast<strata::poly::Likeliest*>(hmalloc(sizeof(strata::poly::Likeliest), "draft guess"));
+
+        cur_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft cur"));
+        r_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft xn"));
+        fo_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft fo"));
+        g_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * 2 * kFf * sizeof(float), "draft g"));
+        h_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kFf * sizeof(float), "draft h"));
+        d_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kEmbd * sizeof(float), "draft d"));
+        rl_ = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "draft rl"));
+        logits_ = static_cast<float*>(dmalloc(size_t(kVocab) * sizeof(float), "draft logits"));
+        xq_ = dmalloc(size_t(rows_) * strata::kernels::native_q8_1_bytes(kEmbd), "draft xq");
+        q8_ = dmalloc(size_t(rows_) * kUsed * strata::kernels::native_q8_1_bytes(kFf), "draft q8");
+        d_ids_ = static_cast<int32_t*>(dmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "draft ids"));
+        d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "draft wts"));
+        d_slots_ = static_cast<void**>(dmalloc(size_t(kTrunkLayers + 1) * kExperts * sizeof(void*), "draft slots"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_r"));
+        h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "draft h_rl"));
+        h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_x"));
+        h_cpu_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_cpu"));
+
+        // Shared-expert contribution vector (non-zero so we verify shared + GPU + CPU accumulation into fo_).
+        shared_vec_ = static_cast<float*>(dmalloc(kEmbd * sizeof(float), "draft shared"));
+        float* h_sh = static_cast<float*>(g::host_view(shared_vec_));
+        for (int i = 0; i < kEmbd; ++i) h_sh[i] = 0.03f * std::sin(float(i) * 0.19f - 0.5f);
+
+        // Output head matrix [kEmbd, kVocab] F32.
+        float* head_w = static_cast<float*>(dmalloc(size_t(kVocab) * kEmbd * sizeof(float), "draft head"));
+        float* h_head = static_cast<float*>(g::host_view(head_w));
+        for (int v = 0; v < kVocab; ++v)
+            for (int c = 0; c < kEmbd; ++c)
+                h_head[size_t(v) * kEmbd + c] = 0.15f * std::cos(float(v * 11 + c * 3) * 0.17f);
+        output_ = {head_w, 0u, kEmbd, kVocab, 1.0f};
+
+        // Metal doorbell buffers (>= 1 slot).
+        metal_bell_slots_ = kTrunkLayers;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(metal_bell_slots_) * sizeof(strata::poly::MetalBellSlot), "draft bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(metal_bell_slots_) * sizeof(strata::poly::MetalBellSlot));
+        d_bell_ids_ = static_cast<int32_t*>(dmalloc(size_t(strata::poly::kMetalBellMaxJobs) * sizeof(int32_t), "draft bell ids"));
+        const size_t bell_row_bytes = size_t(strata::poly::kMetalBellMaxRows) * kEmbd * sizeof(float);
+        for (int p = 0; p < 2; ++p) {
+            d_bell_x_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell x"));
+            h_bell_x_[p] = static_cast<float*>(g::host_view(d_bell_x_[p]));
+            d_bell_cpu_def_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell def"));
+            h_bell_cpu_def_[p] = static_cast<float*>(g::host_view(d_bell_cpu_def_[p]));
+        }
+        d_bell_cpu_ = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell cpu"));
+        h_bell_cpu_ = static_cast<float*>(g::host_view(d_bell_cpu_));
+        metal_bell_ready_ = true;
+
+        auto fill_q8_matrix = [](uint8_t* dst, int seed) {
+            const uint16_t fp16_small = 0x2400; // 2^-6 = 0.015625
+            for (int row = 0; row < kFf; ++row) {
+                for (int blk = 0; blk < kEmbd / 32; ++blk) {
+                    uint8_t* b = dst + (size_t(row) * (kEmbd / 32) + size_t(blk)) * 34;
+                    std::memcpy(b, &fp16_small, 2);
+                    for (int q = 0; q < 32; ++q) {
+                        const int v = ((seed * 19 + row * 7 + blk * 11 + q * 5) % 15) - 7;
+                        b[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+        };
+
+        const size_t n_layers_total = size_t(kTrunkLayers + 1);
+        host_exp_.assign(n_layers_total * kExperts * 3 * kMatBytes, 0);
+        const size_t total_cached = n_layers_total * 8; // 8/16 experts cached per layer (50%)
+        exp_ = static_cast<uint8_t*>(dmalloc(total_cached * kSlotBytes + 256, "draft exp arena"));
+        std::memset(g::host_view(exp_), 0, total_cached * kSlotBytes + 256);
+
+        layers_.resize(n_layers_total);
+        clamp_exp_.assign(n_layers_total, INFINITY);
+        clamp_shexp_.assign(n_layers_total, INFINITY);
+        use_.assign(n_layers_total * kExperts, 0);
+        recent_.assign(n_layers_total * kExperts, 0.f);
+        n_swap_ = 1; // verify recent_ bounds & updates alongside use_
+
+        size_t arena_off = 0;
+        for (int il = 0; il < (int) n_layers_total; ++il) {
+            Layer& L = layers_[(size_t) il];
+            L.fixed = true;
+            L.moe = true;
+            L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+            L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+            L.gu_stride = L.u_stride = kMatBytes;
+            L.slot_bytes = kSlotBytes;
+            L.slot.assign(kExperts, nullptr);
+
+            uint8_t* layer_base = host_exp_.data() + size_t(il) * kExperts * 3 * kMatBytes;
+            L.exp_gate = layer_base;
+            L.exp_up = layer_base + size_t(kExperts) * kMatBytes;
+            L.exp_down = layer_base + size_t(2 * kExperts) * kMatBytes;
+
+            for (int e = 0; e < kExperts; ++e) {
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_gate) + size_t(e) * kMatBytes, il * 53 + e * 3 + 1);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_up) + size_t(e) * kMatBytes, il * 53 + e * 3 + 2);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_down) + size_t(e) * kMatBytes, il * 53 + e * 3 + 3);
+            }
+            for (int e = 0; e < 8; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[(size_t) e] = dst;
+                ++cached_;
+            }
+        }
+        draft_rl_ = static_cast<float*>(dmalloc(kExperts * sizeof(float), "draft rl src"));
+        seqs_.resize(1);
+    }
+
+    // Configure draft router logits to select `n_cold` cold experts (8..8+n_cold-1) and `8 - n_cold` cached (0..).
+    void set_draft_misses(int n_cold) {
+        float* dst = static_cast<float*>(g::host_view(draft_rl_));
+        for (int e = 0; e < kExperts; ++e) dst[e] = -4.0f - 0.05f * float(e);
+        const int n_cached = kUsed - n_cold;
+        for (int i = 0; i < n_cached; ++i) dst[i] = 5.0f - 0.1f * float(i);
+        for (int i = 0; i < n_cold; ++i) dst[8 + i] = 4.5f - 0.1f * float(i);
+    }
+    void reset_counters() {
+        stats_ = {};
+        std::fill(use_.begin(), use_.end(), 0);
+        std::fill(recent_.begin(), recent_.end(), 0.f);
+    }
+    void shrink_use_and_recent_to_trunk() {
+        use_.assign(size_t(kTrunkLayers) * kExperts, 0);
+        recent_.assign(size_t(kTrunkLayers) * kExperts, 0.f);
+    }
+    void restore_use_and_recent_full() {
+        use_.assign(size_t(kTrunkLayers + 1) * kExperts, 0);
+        recent_.assign(size_t(kTrunkLayers + 1) * kExperts, 0.f);
+    }
+    void reset_draft_card() { layers_[kDraftLayer].card = -1; }
+    int8_t draft_card_state() const { return layers_[kDraftLayer].card; }
+    int64_t use_at(int il, int e) const { return use_[size_t(il) * kExperts + size_t(e)]; }
+    float recent_at(int il, int e) const { return recent_[size_t(il) * kExperts + size_t(e)]; }
+    bool all_trunk_use_zero() const {
+        for (size_t i = 0; i < size_t(kTrunkLayers) * kExperts; ++i)
+            if (use_[i] != 0 || recent_[i] != 0.f) return false;
+        return true;
+    }
+    bool bell_state_clean() const {
+        return !draft_bell_pending_ && !bell_ && !bell_defer_ &&
+               metal_bell_slot_ == -1 && metal_bell_prev_slot_ == -1 && metal_bell_active_slots_ == 0;
+    }
+    int64_t ahead_pos() const { return ahead_pos_; }
+    int32_t ahead_tok() const { return ahead_tok_; }
+    std::vector<float> read_logits() const {
+        std::vector<float> out(kVocab);
+        ck(g::memcpy_sync(out.data(), logits_, out.size() * sizeof(float), g::kDeviceToHost));
+        return out;
+    }
+
+protected:
+    bool bells() const override { return true; }
+    bool metal_bell_defer_ok() const override { return true; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return kEmbd; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+    bool route_card(int, int n, int32_t* ids, float* w) override {
+        if (fail_route_card) return false;
+        strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
+        return true;
+    }
+    void route(int, const float* logits, int32_t, int* ids, float* w, float*) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float p[kExperts];
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) { p[e] = std::exp(logits[e] - mx); sum += p[e]; }
+        for (int e = 0; e < kExperts; ++e) p[e] /= sum;
+        int ord[kExperts];
+        for (int e = 0; e < kExperts; ++e) ord[e] = e;
+        std::sort(ord, ord + kExperts, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) { ids[k] = ord[k]; w[k] = p[ord[k]]; wsum += w[k]; }
+        for (int k = 0; k < kUsed; ++k) w[k] /= wsum;
+    }
+    void moe_shared(const Layer&, int, int) override {
+        strata::poly::copy2(shared_vec_, fo_, kEmbd, nullptr, nullptr, 0, st_);
+    }
+
+    // Mirrors Qwen4::draft_step() 1-slot Metal Doorbell ordering & fallback protocol directly on Engine::draft().
+    void draft_step(int32_t token, int i) override {
+        last_used_bell = false;
+        Layer& L = layers_[(size_t) n_layer_];
+        float* own = hn_ + kEmbd;
+        float* direct_cur = static_cast<float*>(g::host_view(cur_));
+        input(token, pos_ + i, direct_cur);
+        // Combine token embedding + previous residual (hn_ for i==0, own for i>0) into r_ and xn_.
+        strata::poly::copy2(cur_, r_, kEmbd, nullptr, nullptr, 0, st_);
+        strata::poly::axpy(i == 0 ? hn_ : own, 0.5f, r_, kEmbd, true, st_);
+        strata::poly::copy2(r_, xn_, kEmbd, draft_rl_, rl_, kExperts, st_);
+        strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, 1, st_);
+        strata::poly::copy2(rl_, h_rl_, kExperts, xn_, h_x_, kEmbd, st_);
+
+        const bool draft_bell = !all_cached() && bell_on(1) && card_moe(1) && L.card != 0 &&
+                                metal_bell_slots_ >= 1 &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.d_type);
+        const bool draft_card = (all_cached() && card_moe(1) && L.card != 0 &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.d_type)) || draft_bell;
+        if (draft_bell) {
+            bell_ = true;
+            bell_defer_ = false;
+            metal_bell_base_ = strata::poly::metal_bell::begin_pass(static_cast<g::Stream>(st_), 1);
+            metal_bell_active_slots_ = 1;
+            if (metal_bell_ring_layer(L, n_layer_, 1, 0, /*defer_cur=*/false)) {
+                metal_bell_slot_ = 0;
+                metal_bell_prev_slot_ = -1;
+                draft_bell_pending_ = true;
+                bell_counts_ |= true;
+                last_used_bell = true;
+                moe_shared(L, n_layer_, 1);
+                tok_ = nullptr;
+                moe_card(L, n_layer_, 1);
+                metal_bell_slot_ = -1;
+                metal_bell_prev_slot_ = -1;
+                if (throw_after_moe_card) throw std::runtime_error("injected draft_step failure before bell_serve");
+            } else {
+                metal_bell_active_slots_ = 0;
+                bell_ = false;
+                draft_bell_pending_ = false;
+                ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+                moe_shared(L, n_layer_, 1);
+                tok_ = nullptr;
+                if (moe(L, n_layer_, 1)) moe_add(1);
+            }
+        } else {
+            if (!draft_card) ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+            moe_shared(L, n_layer_, 1);
+            tok_ = nullptr;
+            if (!(draft_card && moe_card(L, n_layer_, 1))) {
+                if (draft_card) ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+                if (moe(L, n_layer_, 1)) moe_add(1);
+            }
+        }
+        strata::poly::axpy(fo_, 1.0f, r_, kEmbd, true, st_);
+        strata::poly::copy2(r_, own, kEmbd, nullptr, nullptr, 0, st_);
+        lin(output_, r_, logits_, 1);
+    }
+
+private:
+    std::vector<float> tok_table_;
+    std::vector<uint8_t> host_exp_;
+    float* shared_vec_ = nullptr;
+    float* draft_rl_ = nullptr;
+};
+
+
 int main() {
     try {
         g::metal::set_scoped_residency(true);
@@ -520,9 +2007,13 @@ int main() {
         }
         {
             MemoryEngine e; e.policy_fixture();
-            e.host = (uint64_t(4) << 30) - (uint64_t(512) << 10);
-            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(512) << 10),
-                    "pressure did not immediately shrink by the host reserve deficit");
+            // Sub-512 MiB shrink deficit is absorbed by shrink hysteresis; >= 512 MiB (or target == 0) shrinks immediately.
+            e.set_cache_bytes(size_t(1024) << 20);
+            e.host = (uint64_t(4) << 30) - (uint64_t(256) << 20);
+            require(!e.mind() && e.resizes == 0, "sub-512 MiB deficit should not thrash cache");
+            e.host = (uint64_t(4) << 30) - (uint64_t(600) << 20);
+            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(424) << 20),
+                    "pressure >= 512 MiB did not immediately shrink by the host reserve deficit");
             e.host = (uint64_t(4) << 30) + (uint64_t(640) << 20);
             require(!e.mind() && !e.mind() && e.resizes == 1,
                     "growth margin ignored the refill cushion");
@@ -578,31 +2069,58 @@ int main() {
             require(e.headroom() == cap16 - used_dense,
                     "16 GiB unknown host memory did not enforce 48% Metal working-set cap");
 
-            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink, 48%-cap shrink, and capped 2-sample growth
+            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink (with 512 MiB hysteresis), 48%-cap shrink,
+            // 2-sample hysteresis for small gaps (< 1 GiB), and 1-sample fast recovery for severe underfill (>= 1 GiB).
             MemoryEngine p16;
             p16.total_ram = 16 * kGiB;
             p16.policy_fixture();
-            p16.mock_metal_used = used_dense + (size_t(1) << 20);
-            p16.host = 1536 * kMiB - (uint64_t(512) << 10);
-            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(512) << 10),
-                    "16 GiB pressure did not shrink by 1.5 GiB host-reserve deficit");
+            p16.set_cache_bytes(size_t(1024) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(1024) * kMiB;
+            p16.host = 1536 * kMiB - 256 * kMiB;
+            require(!p16.mind() && p16.resizes == 0, "16 GiB sub-512 MiB dip should not thrash cache");
+            p16.host = 1536 * kMiB - 600 * kMiB;
+            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(424) * kMiB),
+                    "16 GiB pressure >= 512 MiB did not shrink by 1.5 GiB host-reserve deficit");
 
-            // Exceeding 48% cap shrinks cache immediately even when host memory looks plentiful
-            const size_t over_cache = size_t(5500) * kMiB;
+            // Exceeding 48% cap by >= 512 MiB shrinks cache immediately even when host memory looks plentiful
+            // (while small < 512 MiB overshoot stays quiet to avoid SSD reload ping-pong).
+            p16.set_cache_bytes(size_t(5500) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(5500) * kMiB;
+            p16.host = 6 * kGiB;
+            require(!p16.mind() && p16.resizes == 1, "16 GiB small (<512 MiB) cap overshoot should not thrash cache");
+            const size_t over_cache = size_t(5900) * kMiB;
             p16.set_cache_bytes(over_cache);
             p16.mock_metal_used = used_dense + over_cache;
-            p16.host = 6 * kGiB;
             require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
                     "16 GiB metal_mind_memory did not shrink cache to 48% cap");
 
-            // Growing from 1 GiB cache on quiet 16 GiB Mac respects 2-sample hysteresis and stops at 48% cap
-            const size_t small_cache = size_t(1) * kGiB;
-            p16.set_cache_bytes(small_cache);
-            p16.mock_metal_used = used_dense + small_cache;
+            // Small fluctuation (< 1 GiB gap, e.g. 850 MiB) on 16 GiB Mac still requires 2 consecutive samples
+            // (and resets on dip) so normal headroom jitter never causes cache thrashing.
+            const size_t small_gap_cache = (cap16 - used_dense) - size_t(850) * kMiB;
+            p16.set_cache_bytes(small_gap_cache);
+            p16.mock_metal_used = used_dense + small_gap_cache;
             p16.host = 8 * kGiB;
-            require(!p16.mind() && p16.resizes == 2, "16 GiB cache grew on first high-headroom sample");
+            require(!p16.mind() && p16.resizes == 2,
+                    "16 GiB cache grew on first sample for small (< 1 GiB) gap");
+            p16.host = 1536 * kMiB + 64 * kMiB; // dip below growth margin resets debounce
+            require(!p16.mind() && p16.resizes == 2, "16 GiB low headroom should not resize");
+            p16.host = 8 * kGiB;
+            require(!p16.mind() && p16.resizes == 2, "16 GiB dip did not reset 2-sample growth debounce");
             require(p16.mind() && p16.resizes == 3 && p16.resized_to == cap16 - used_dense,
-                    "16 GiB cache did not grow cleanly to 48% cap on second sample");
+                    "16 GiB cache did not grow cleanly to 48% cap on second consecutive sample");
+
+            // Severe under-fill (>= 1 GiB gap, e.g. 2.7 GiB held vs 5.26 GiB cap) recovers IMMEDIATELY on the
+            // 1st healthy sample so Request #1 does not stay stuck underfilled.
+            const size_t underfilled_cache = size_t(2700) * kMiB;
+            p16.set_cache_bytes(underfilled_cache);
+            p16.mock_metal_used = used_dense + underfilled_cache;
+            p16.host = 8 * kGiB;
+            require(p16.mind() && p16.resizes == 4 && p16.resized_to == cap16 - used_dense,
+                    "16 GiB severe under-fill (>= 1 GiB gap) did not recover on 1st healthy sample");
+            // Post-refill cushion (256 MiB below cap) stays quiet without thrashing.
+            p16.set_cache_bytes((cap16 - used_dense) - size_t(256) * kMiB);
+            p16.mock_metal_used = used_dense + ((cap16 - used_dense) - size_t(256) * kMiB);
+            require(!p16.mind() && p16.resizes == 4, "post-refill cushion triggered spurious resize");
 
             // 24 GiB Apple Silicon Mac: host reserve = 24 / 8 = 3 GiB, cap = 48% of 24 GiB (~11.52 GiB)
             const size_t cap24 = size_t((24 * kGiB / 100) * 48 + ((24 * kGiB % 100) * 48) / 100);
@@ -683,10 +2201,13 @@ int main() {
             require(!m16.mind() && m16.resizes == 0,
                     "16 GiB metal_mind_memory() inconsistently shrank cache using conservative host_available()");
 
-            // If small-RAM availability drops (e.g. wired > 55% falls back to conservative 1,200 MiB), shrink immediately.
+            // Small-RAM dip < 512 MiB (336 MiB) stays quiet via shrink hysteresis; >= 512 MiB (636 MiB) shrinks immediately.
             m16.small_host = 1200 * kMiB;
-            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (1200 * kMiB + held - 1536 * kMiB),
-                    "16 GiB metal_mind_memory() did not shrink under small-RAM pressure");
+            require(!m16.mind() && m16.resizes == 0,
+                    "16 GiB metal_mind_memory() thrashed cache on 336 MiB (<512 MiB) dip");
+            m16.small_host = 900 * kMiB;
+            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (900 * kMiB + held - 1536 * kMiB),
+                    "16 GiB metal_mind_memory() did not shrink under >= 512 MiB small-RAM pressure");
 
             // > 24 GiB Macs stay 100% unchanged: ignore small_host and use metal_host_available() strictly.
             MemoryEngine big;
@@ -713,6 +2234,161 @@ int main() {
             f32.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20);
             require(f32.cached_experts() == 0,
                     "> 24 GiB fill_expert_cache() did not preserve 512 MiB initial cushion");
+
+            // Fix 1: fill_expert_cache() must NOT double-count already-allocated scratch_ / state_ and must
+            // reserve kSwapPins (2) swap buffers instead of 64 * slot_max_. With 300 MiB headroom, 400 MiB
+            // already-allocated scratch_, 60 MiB already-allocated state_ (h_state_ already allocated), and
+            // default swaps (-1 -> 64), the old double-count subtracted > 1,000 MiB and cached 0 experts;
+            // fixed code reserves only 2 * 48 MiB + 128 MiB = 224 MiB -> fits 1 expert (48 MiB).
+            MemoryEngine f_nodbl;
+            f_nodbl.total_ram = total16;
+            f_nodbl.mock_metal_used = 2 * kGiB;
+            f_nodbl.host = 1000 * kMiB;
+            f_nodbl.small_host = (1536 + 300) * kMiB; // headroom = 300 MiB
+            f_nodbl.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20,
+                                             /*fake_scratch_floats=*/size_t(100) << 20, // 400 MiB already allocated
+                                             /*fake_state_floats=*/size_t(15) << 20,    // 60 MiB already allocated
+                                             /*alloc_h_state=*/true, /*swaps=*/-1);
+            require(f_nodbl.cached_experts() == 1,
+                    "fill_expert_cache() double-counted scratch_/state_ or over-reserved 64 swap pins");
+
+            // Fix 1b: default stage_mib caps at 128 MiB on <= 24 GiB balanced Metal, honors explicit --stage-mib,
+            // and leaves > 24 GiB and legacy Metal unchanged (2048 MiB).
+            {
+                MemoryEngine s16_d(true), s24_d(true), s32_d(true), s16_leg(false);
+                s16_d.total_ram = 16 * kGiB;
+                s24_d.total_ram = 24 * kGiB;
+                s32_d.total_ram = 32 * kGiB;
+                s16_leg.total_ram = 16 * kGiB;
+                require(s16_d.test_default_stage_mib(false) == 128,
+                        "16 GiB balanced Metal default stage_mib should be 128");
+                require(s24_d.test_default_stage_mib(false) == 128,
+                        "24 GiB balanced Metal default stage_mib should be 128");
+                require(s32_d.test_default_stage_mib(false) == 2048,
+                        "> 24 GiB balanced Metal default stage_mib must stay 2048");
+                require(s16_leg.test_default_stage_mib(false) == 2048,
+                        "legacy Metal default stage_mib must stay 2048");
+                s16_d.set_stage_mib(64);
+                require(s16_d.test_default_stage_mib(false) == 64,
+                        "explicit --stage-mib 64 must override balanced Metal default");
+                s16_d.set_stage_mib(256);
+                require(s16_d.test_default_stage_mib(false) == 256,
+                        "explicit --stage-mib 256 must override balanced Metal default");
+            }
+
+            // Fix 2: <= 24 GiB cap accounts for strata-poly's non-Metal host buffers (pool_ + PLE cache + cold_lut)
+            // and bounds auto ram_experts_mib so total process footprint stays <= 48% RAM.
+            {
+                const size_t cap16 = size_t((16 * kGiB / 100) * 48 + ((16 * kGiB % 100) * 48) / 100);
+                MemoryEngine h16;
+                h16.total_ram = 16 * kGiB;
+                h16.mock_metal_used = 2200 * kMiB;
+                h16.set_pool_bytes(128 * kMiB);
+                h16.mock_host_extra = 76 * kMiB; // Qwen4 PleReader row cache
+                h16.host = 9 * kGiB;
+                h16.small_host = 9 * kGiB;
+                require(h16.host_footprint() == 204 * kMiB, "metal_host_footprint_bytes mismatch");
+                require(h16.headroom() == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB headroom did not deduct pool_ + PLE host footprint from 48% cap");
+
+                // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap by >= 512 MiB.
+                h16.policy_fixture();
+                h16.set_cache_bytes(5600 * kMiB);
+                h16.mock_metal_used = 2200 * kMiB + 5600 * kMiB; // 140 MiB overshoot (<512 MiB deadband)
+                require(!h16.mind() && h16.resizes == 0, "140 MiB cap overshoot should be absorbed by shrink hysteresis");
+                const size_t big_cache = 6000 * kMiB;
+                h16.set_cache_bytes(big_cache);
+                h16.mock_metal_used = 2200 * kMiB + big_cache; // 540 MiB overshoot (>= 512 MiB)
+                require(h16.mind() && h16.resizes == 1 && h16.resized_to == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB metal_mind_memory() did not shrink to keep Metal + host footprint <= 48% cap");
+
+                // Auto ram_experts_mib bounds on <= 16 GiB, 24 GiB, and > 24 GiB.
+                require(h16.auto_ram_mib(0) == 512, "16 GiB default auto ram_experts_mib should be 512 MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(0) == 256, "16 GiB uncached auto ram_experts_mib should be 256 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 24 * kGiB;
+                require(h16.auto_ram_mib(0) == 512 && h16.auto_ram_mib(4 * kGiB) == 1024,
+                        "24 GiB auto ram_experts_mib should clamp to [512, 1024] MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(4 * kGiB) == 512,
+                        "24 GiB uncached auto ram_experts_mib should cap at 512 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 32 * kGiB;
+                require(h16.auto_ram_mib(0) == 1024 && h16.auto_ram_mib(4 * kGiB) == 4096,
+                        "> 24 GiB auto ram_experts_mib must remain unchanged");
+
+                // Mixed-quant multi-size-class pool_bytes_ must stay bounded near `want` (~128 MiB for
+                // ram_experts_mib=512) instead of multiplying 64 slots * 12 classes (~890 MiB), while
+                // keeping >= 1 slot per class so dynamic VRAM shrinks never leave a class with 0 pool slots.
+                {
+                    const size_t want_128 = 128 * kMiB;
+                    const std::vector<size_t> cls12 = {
+                        970 * 1024,  1024 * 1024, 1080 * 1024, 1120 * 1024, 1160 * 1024, 1200 * 1024,
+                        1240 * 1024, 1280 * 1024, 1340 * 1024, 1400 * 1024, 1460 * 1024, 1520 * 1024,
+                    };
+                    const std::vector<size_t> out12 = {0, 0, 2, 10, 400, 500, 600, 700, 800, 900, 1000, 1100};
+                    auto [slots12, bytes12] = h16.test_plan_pool_sizes(want_128, cls12, out12);
+                    require(bytes12 > 0 && bytes12 <= want_128,
+                            "12-class mixed-quant pool_bytes_ must stay <= 128 MiB (no 64*12=890 MiB overshoot)");
+                    require(bytes12 >= 100 * kMiB && slots12 >= 60,
+                            "12-class mixed-quant pool should still utilize its ~128 MiB budget");
+                    for (size_t c = 0; c < cls12.size(); ++c) {
+                        const auto& z = h16.test_pool_sizes()[c];
+                        require(z.n >= 4 && z.prot_max <= z.n,
+                                "each mixed-quant class must keep >= 4 shrink-safe slots with valid prot_max");
+                    }
+                    require(h16.test_pool_sizes()[0].n == 5 && h16.test_pool_sizes()[1].n == 5,
+                            "0-outside classes in 12-class model should receive only the shrink-safe floor");
+
+                    auto [slots1_tiny, bytes1_tiny] = h16.test_plan_pool_sizes(16 * kMiB, {1160 * 1024}, {500});
+                    require(slots1_tiny == 64 && bytes1_tiny == 64 * 1160 * 1024,
+                            "single-class pool must keep exact legacy 64-slot floor");
+                    auto [slots1_128, bytes1_128] = h16.test_plan_pool_sizes(want_128, {1160 * 1024}, {500});
+                    require(slots1_128 == want_128 / (1160 * 1024) && bytes1_128 <= want_128,
+                            "single-class pool with 128 MiB want must match want / slot_bytes");
+
+                    std::vector<size_t> cls32(32, 1500 * 1024);
+                    std::vector<size_t> out32(32, 200);
+                    auto [slots32, bytes32] = h16.test_plan_pool_sizes(want_128, cls32, out32);
+                    require(bytes32 <= want_128 && slots32 >= 32,
+                            "32-class mixed-quant pool must step down floor to stay <= 128 MiB");
+                    for (const auto& z : h16.test_pool_sizes())
+                        require(z.n >= 1 && z.prot_max <= z.n, "every class must retain >= 1 slot for shrink safety");
+                }
+            }
+
+            // Fix 4: 17..31 token prompt routing on Metal avoids the pure-CPU Engine::moe() cliff by entering
+            // batched() / moe_rows() for prefill while keeping 1..16 on GPU doorbell and decode/step/window/block at 32.
+            {
+                MemoryEngine b;
+                b.set_batched_fixture(/*enable_mmq=*/true, /*in_step=*/false, /*windowed=*/false, /*block_pass=*/false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kMetalBellMaxRows + 1,
+                        "Metal prefill moe_stage_min_rows() must be kMetalBellMaxRows + 1 (17)");
+                require(!b.test_batched(1) && !b.test_batched(8) && !b.test_batched(16),
+                        "1..16 tokens must stay on Metal doorbell / decode path");
+                require(b.test_batched(17) && b.test_batched(26) && b.test_batched(31) && b.test_batched(32),
+                        "17..32 prompt tokens must route to batched moe_rows() on Metal");
+
+                // in_step_, windowed_, block_pass_, and all_cached() must stay at kStageRows (32).
+                b.set_batched_fixture(true, /*in_step=*/true, false, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "in_step_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, /*windowed=*/true, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "windowed_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, /*block_pass=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "block_pass_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "all_cached() must keep kStageRows (32) threshold");
+                b.set_batched_fixture(/*enable_mmq=*/false, false, false, false);
+                require(!b.test_batched(26) && !b.test_batched(32),
+                        "disabled mmq_ must keep batched() false");
+            }
         }
         {
             MemoryEngine legacy(false), whole(true, true);
@@ -896,6 +2572,111 @@ int main() {
             require(route_close(g_ids, g_w, c_ids, c_w),
                     "post-swap layer 1 route_card() diverged from Engine::route_cached()");
             ck(g::graph_exec_destroy(exec0));
+        }
+        {
+            // Verify frequency-aware gradual Engine::shrink_host_ram(target_bytes) and Metal direct zero-blit stage().
+            HostShrinkEngine eng;
+            constexpr size_t kE = HostShrinkEngine::kExpBytes;
+            constexpr size_t kM = HostShrinkEngine::kMatBytes;
+
+            // target == 0 must be a no-op.
+            require(eng.shrink_host_ram(0) == 0 && eng.host_dropped_empty() && !eng.pages_dropped_latched(),
+                    "shrink_host_ram(0) unexpectedly dropped pages or mutated state");
+
+            // Partial shrink (> 1 expert) drops ONLY the 2 coldest experts (e=2 then e=1), leaving hottest untouched.
+            const size_t f1 = eng.shrink_host_ram(kE + 1);
+            require(f1 == 2 * kE, "first partial shrink_host_ram did not free exactly 2 coldest experts");
+            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0 &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "first partial shrink_host_ram dropped wrong expert set");
+            require(!eng.pages_dropped_latched(),
+                    "partial shrink_host_ram prematurely latched host_pages_dropped_");
+
+            // Second partial shrink drops the next coldest (e=3) without re-dropping e=2 or e=1.
+            const size_t f2 = eng.shrink_host_ram(kE);
+            require(f2 == kE, "second partial shrink_host_ram freed wrong byte count");
+            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 && eng.dropped_at(3) == 1 &&
+                        eng.dropped_at(0) == 0 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "second partial shrink_host_ram did not advance to next coldest expert");
+            require(!eng.pages_dropped_latched(),
+                    "second partial shrink_host_ram latched before hottest expert was dropped");
+
+            // Third partial shrink drops the last droppable expert (e=0) and latches host_pages_dropped_.
+            const size_t f3 = eng.shrink_host_ram(kE);
+            require(f3 == kE && eng.dropped_at(0) == 1 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0 &&
+                        eng.pages_dropped_latched(),
+                    "final partial shrink_host_ram did not drop last droppable expert and latch");
+            require(eng.shrink_host_ram(kE) == 0,
+                    "latched mild shrink_host_ram unexpectedly dropped pages again");
+
+            // Emergency SIZE_MAX shrink bypasses the latch and re-drops all 4 eligible experts
+            // (covering OS mmap readahead / re-faulted pages), while still respecting L.slot[4] and
+            // locked_[5]. All 4 were already dropped above, so the re-drop counts no new bytes.
+            const size_t f_emerg = eng.shrink_host_ram(SIZE_MAX);
+            require(f_emerg == 0 && eng.pages_dropped_latched() &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "emergency shrink_host_ram(SIZE_MAX) recounted already-dropped experts");
+
+            // clear_host_dropped(il, e) after host_pages_dropped_ == true resets the latch so a subsequent mild
+            // shrink can drop the re-faulted expert again.
+            eng.mark_reused(0, 1);
+            require(!eng.pages_dropped_latched() && eng.dropped_at(1) == 0,
+                    "clear_host_dropped() did not reset host_pages_dropped_ and host_dropped_[1]");
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(1) == 1 && eng.pages_dropped_latched(),
+                    "mild shrink_host_ram after clear_host_dropped() did not drop re-faulted expert and re-latch");
+
+            // Metal direct zero-blit Engine::stage() writes directly to host_view(stage_) with no h_stage_ bounce
+            // buffers, zeroes kTail, and clears host_dropped_ for staged experts.
+            const int32_t stage_ids[2] = {2, 0};
+            eng.run_stage(stage_ids, 2);
+            require(!eng.has_stage_pins(), "Metal direct stage() unexpectedly allocated h_stage_ bounce buffers");
+            require(eng.dropped_at(2) == 0 && eng.dropped_at(0) == 0 && !eng.pages_dropped_latched(),
+                    "stage() did not clear host_dropped_ and unlatch for re-staged experts");
+            const uint8_t* sb = eng.stage_host_bytes();
+            const size_t step = eng.layer_gu_step();
+            const size_t down_at = strata::poly::pad(2 * step);
+            auto all_eq = [](const uint8_t* p, size_t n, uint8_t v) {
+                for (size_t i = 0; i < n; ++i)
+                    if (p[i] != v) return false;
+                return true;
+            };
+            require(all_eq(sb + 0 * step, kM, 0x10 + 2) &&
+                        all_eq(sb + 0 * step + kM, kM, 0x30 + 2) &&
+                        all_eq(sb + 1 * step, kM, 0x10 + 0) &&
+                        all_eq(sb + 1 * step + kM, kM, 0x30 + 0) &&
+                        all_eq(sb + down_at + 0 * kM, kM, 0x50 + 2) &&
+                        all_eq(sb + down_at + 1 * kM, kM, 0x50 + 0) &&
+                        all_eq(sb + down_at + 2 * kM, strata::poly::kTail, 0),
+                    "Metal direct stage() output bytes or zeroed kTail mismatch");
+
+            // note_host_ram_ok() clears host_dropped_ and resets latch; full SIZE_MAX drops all 4 droppable experts
+            // while respecting VRAM-cached L.slot[4] and locked_[5], and mild shrink afterwards returns 0.
+            eng.note_host_ram_ok();
+            require(eng.host_dropped_empty() && !eng.pages_dropped_latched(),
+                    "note_host_ram_ok() did not clear host_dropped_ and host_pages_dropped_");
+            const size_t f_all = eng.shrink_host_ram(SIZE_MAX);
+            require(f_all == 4 * kE && eng.pages_dropped_latched(),
+                    "shrink_host_ram(SIZE_MAX) did not drop all 4 droppable experts while respecting slot/locked");
+            require(eng.shrink_host_ram(kE) == 0,
+                    "mild shrink_host_ram after SIZE_MAX did not respect host_pages_dropped_ latch");
+
+            // Also verify kept_ branch (without pool_) orders coldest-first without re-dropping on mild shrink,
+            // while emergency SIZE_MAX re-drops all 4 eligible experts but only counts the 2 not yet dropped.
+            eng.note_host_ram_ok();
+            eng.set_kept_all();
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 0 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
+                    "kept_ gradual shrink did not drop coldest expert first");
+            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
+                    "kept_ gradual shrink did not advance to second coldest expert");
+            require(eng.shrink_host_ram(SIZE_MAX) == 2 * kE &&
+                        eng.dropped_at(0) == 1 && eng.dropped_at(1) == 1 &&
+                        eng.dropped_at(2) == 1 && eng.dropped_at(3) == 1 &&
+                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
+                    "kept_ emergency shrink_host_ram(SIZE_MAX) did not drop all 4 eligible experts");
+            eng.clear_kept();
         }
         // Fatal GPU error classification (`is_fatal_gpu_error_text` / `is_fatal_gpu_error_message` + `ck`) and `kv_fmt_name`.
         {
@@ -1094,110 +2875,1197 @@ int main() {
             require(split.rec_made_count() == 3, "expected 3 rec_made_ entries");
             require(split.pass_count() == 3, "expected 3 passes_ entries");
         }
+        if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {
+            std::puts("Metal doorbell tests: SKIP (native Metal bell API not available)");
+            MemoryEngine e;
+            e.bell_fixture();
+            require(!e.test_bell_on(1) && !e.test_bell_on(8),
+                    "bell_on() must remain false when native Metal bell API is unavailable");
+        } else {
         {
-            // Verify frequency-aware gradual Engine::shrink_host_ram(target_bytes) and Metal direct zero-blit stage().
-            HostShrinkEngine eng;
-            constexpr size_t kE = HostShrinkEngine::kExpBytes;
-            constexpr size_t kM = HostShrinkEngine::kMatBytes;
+            // Metal doorbell --defer-rank gating: Inkling2 defaults to exact deferral (defer_inject_fo_==false),
+            // so metal_bell_defer_ok() must return false and prevent bell_on() from hijacking Inkling2 onto fo_.
+            strata::poly::Inkling2 ink;
+            strata::poly::Qwen4 q4;
+            require(!static_cast<const strata::poly::Engine&>(ink).metal_bell_defer_ok(),
+                    "Inkling2 default exact deferral must not report metal_bell_defer_ok()");
+            require(static_cast<const strata::poly::Engine&>(q4).metal_bell_defer_ok(),
+                    "Qwen4 must report metal_bell_defer_ok()");
 
-            // target == 0 must be a no-op.
-            require(eng.shrink_host_ram(0) == 0 && eng.host_dropped_empty() && !eng.pages_dropped_latched(),
-                    "shrink_host_ram(0) unexpectedly dropped pages or mutated state");
+            MemoryEngine e;
+            e.bell_fixture();
+            e.set_defer_rank(-1);
+            e.bell_defer_ok = false;
+            require(e.test_bell_on(1) && e.test_bell_on(8),
+                    "bell_on() must stay enabled when --defer-rank is off even if metal_bell_defer_ok() is false");
+            e.set_defer_rank(0);
+            require(!e.test_bell_on(1) && !e.test_bell_on(8),
+                    "bell_on() must be disabled when --defer-rank >= 0 and metal_bell_defer_ok() is false");
+            e.set_defer_rank(1);
+            require(!e.test_bell_on(1) && !e.test_bell_on(8),
+                    "bell_on() must be disabled for --defer-rank=1 when metal_bell_defer_ok() is false");
+            e.bell_defer_ok = true;
+            require(e.test_bell_on(1) && e.test_bell_on(8),
+                    "bell_on() must stay enabled when --defer-rank >= 0 and metal_bell_defer_ok() is true");
+        }
+        {
+            // Metal Doorbell cache-coverage floor (>= 10% cached) + STRATA_METAL_BELL / FORCE / CHUNK env guards.
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_CHUNK");
 
-            // Partial shrink (> 1 expert) drops ONLY the 2 coldest experts (e=2 then e=1), leaving hottest untouched.
-            const size_t f1 = eng.shrink_host_ram(kE + 1);
-            require(f1 == 2 * kE, "first partial shrink_host_ram did not free exactly 2 coldest experts");
-            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
-                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0 &&
-                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
-                    "first partial shrink_host_ram dropped wrong expert set");
-            require(!eng.pages_dropped_latched(),
-                    "partial shrink_host_ram prematurely latched host_pages_dropped_");
+            MemoryEngine e;
+            e.bell_fixture();
+            e.set_bell_cache(10, 10, 0);
+            require(!e.test_bell_on(1) && !e.test_bell_on(8), "0 cached experts must disable Metal doorbell");
+            e.set_bell_cache(10, 10, 9);
+            require(!e.test_bell_on(1), "< 10% cached experts (9/100) must disable Metal doorbell");
+            e.set_bell_cache(10, 10, 10);
+            require(e.test_bell_on(1) && e.test_bell_on(8), "10% cached experts (10/100) must enable Metal doorbell");
+            e.set_bell_cache(10, 10, 100);
+            require(!e.test_bell_on(1), "100% cached experts (all_cached) must disable Metal doorbell");
+            e.set_bell_cache(0, 10, 0);
+            require(!e.test_bell_on(1), "n_moe_ == 0 must disable Metal doorbell");
 
-            // Second partial shrink drops the next coldest (e=3) without re-dropping e=2 or e=1.
-            const size_t f2 = eng.shrink_host_ram(kE);
-            require(f2 == kE, "second partial shrink_host_ram freed wrong byte count");
-            require(eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 && eng.dropped_at(3) == 1 &&
-                        eng.dropped_at(0) == 0 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
-                    "second partial shrink_host_ram did not advance to next coldest expert");
-            require(!eng.pages_dropped_latched(),
-                    "second partial shrink_host_ram latched before hottest expert was dropped");
+            // STRATA_METAL_BELL_FORCE=1 bypasses cache floor (even at 0 cached experts)
+            e.set_bell_cache(10, 10, 0);
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            require(e.test_bell_on(1), "STRATA_METAL_BELL_FORCE=1 did not bypass cache-coverage floor");
 
-            // Third partial shrink drops the last droppable expert (e=0) and latches host_pages_dropped_.
-            const size_t f3 = eng.shrink_host_ram(kE);
-            require(f3 == kE && eng.dropped_at(0) == 1 && eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0 &&
-                        eng.pages_dropped_latched(),
-                    "final partial shrink_host_ram did not drop last droppable expert and latch");
-            require(eng.shrink_host_ram(kE) == 0,
-                    "latched mild shrink_host_ram unexpectedly dropped pages again");
+            // STRATA_METAL_BELL=0 unconditionally disables doorbell, even with FORCE=1 and 50% cached
+            e.set_bell_cache(10, 10, 50);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            require(!e.test_bell_on(1), "STRATA_METAL_BELL=0 did not override FORCE=1 and cached experts");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            require(!e.test_bell_on(1), "STRATA_METAL_BELL=0 did not disable Metal doorbell");
+            unsetenv("STRATA_METAL_BELL");
+            require(e.test_bell_on(1), "unsetting STRATA_METAL_BELL did not re-enable Metal doorbell");
 
-            // Emergency SIZE_MAX shrink bypasses the latch and re-drops all 4 eligible experts
-            // (covering OS mmap readahead / re-faulted pages), while still respecting L.slot[4] and
-            // locked_[5]. All 4 were already dropped above, so the re-drop counts no new bytes.
-            const size_t f_emerg = eng.shrink_host_ram(SIZE_MAX);
-            require(f_emerg == 0 && eng.pages_dropped_latched() &&
-                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
-                    "emergency shrink_host_ram(SIZE_MAX) recounted already-dropped experts");
+            // STRATA_METAL_BELL_CHUNK adaptive default (>= 25% cached -> 20, < 25% cached -> 8) & env parsing/clamping
+            e.set_bell_cache(0, 100, 0);
+            require(e.test_bell_chunk() == 8, "n_moe == 0 default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 100);
+            require(e.test_bell_chunk() == 8, "10% cached default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 249);
+            require(e.test_bell_chunk() == 8, "< 25% cached (249/1000) default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 250);
+            require(e.test_bell_chunk() == 20, "== 25% cached (250/1000) default STRATA_METAL_BELL_CHUNK must be 20");
+            e.set_bell_cache(10, 100, 500);
+            require(e.test_bell_chunk() == 20, "> 25% cached (500/1000) default STRATA_METAL_BELL_CHUNK must be 20");
 
-            // clear_host_dropped(il, e) after host_pages_dropped_ == true resets the latch so a subsequent mild
-            // shrink can drop the re-faulted expert again.
-            eng.mark_reused(0, 1);
-            require(!eng.pages_dropped_latched() && eng.dropped_at(1) == 0,
-                    "clear_host_dropped() did not reset host_pages_dropped_ and host_dropped_[1]");
-            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(1) == 1 && eng.pages_dropped_latched(),
-                    "mild shrink_host_ram after clear_host_dropped() did not drop re-faulted expert and re-latch");
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            require(e.test_bell_chunk() == 0, "STRATA_METAL_BELL_CHUNK=0 must disable chunking");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            require(e.test_bell_chunk() == 4, "STRATA_METAL_BELL_CHUNK=4 must return 4");
+            setenv("STRATA_METAL_BELL_CHUNK", "1", 1);
+            require(e.test_bell_chunk() == 1, "STRATA_METAL_BELL_CHUNK=1 must return 1");
+            setenv("STRATA_METAL_BELL_CHUNK", "64", 1);
+            require(e.test_bell_chunk() == 64, "STRATA_METAL_BELL_CHUNK=64 must return 64");
+            setenv("STRATA_METAL_BELL_CHUNK", "256", 1);
+            require(e.test_bell_chunk() == 64, "STRATA_METAL_BELL_CHUNK > 64 must clamp to 64");
+            setenv("STRATA_METAL_BELL_CHUNK", "-5", 1);
+            require(e.test_bell_chunk() == 20, "negative STRATA_METAL_BELL_CHUNK must fall back to adaptive default 20");
+            setenv("STRATA_METAL_BELL_CHUNK", "bad", 1);
+            require(e.test_bell_chunk() == 20, "invalid STRATA_METAL_BELL_CHUNK must fall back to adaptive default 20");
+            e.set_bell_cache(10, 100, 249);
+            require(e.test_bell_chunk() == 8, "invalid STRATA_METAL_BELL_CHUNK (< 25% cached) must fall back to 8");
+        }
+        {
+            // End-to-end Engine::run() bounded chunked Metal Doorbell parity (with non-MoE layers,
+            // --defer-rank cross-chunk deferral, whole_first_layers() > 0, replay, rec_short_ fallback,
+            // bell_pending_ unwind recovery, invalidation, and STRATA_METAL_BELL=0 fallback).
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
 
-            // Metal direct zero-blit Engine::stage() writes directly to host_view(stage_) with no h_stage_ bounce
-            // buffers, zeroes kTail, and clears host_dropped_ for staged experts.
-            const int32_t stage_ids[2] = {2, 0};
-            eng.run_stage(stage_ids, 2);
-            require(!eng.has_stage_pins(), "Metal direct stage() unexpectedly allocated h_stage_ bounce buffers");
-            require(eng.dropped_at(2) == 0 && eng.dropped_at(0) == 0 && !eng.pages_dropped_latched(),
-                    "stage() did not clear host_dropped_ and unlatch for re-staged experts");
-            const uint8_t* sb = eng.stage_host_bytes();
-            const size_t step = eng.layer_gu_step();
-            const size_t down_at = strata::poly::pad(2 * step);
-            auto all_eq = [](const uint8_t* p, size_t n, uint8_t v) {
-                for (size_t i = 0; i < n; ++i)
-                    if (p[i] != v) return false;
+            auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (a[i] != b[i]) return false;
                 return true;
             };
-            require(all_eq(sb + 0 * step, kM, 0x10 + 2) &&
-                        all_eq(sb + 0 * step + kM, kM, 0x30 + 2) &&
-                        all_eq(sb + 1 * step, kM, 0x10 + 0) &&
-                        all_eq(sb + 1 * step + kM, kM, 0x30 + 0) &&
-                        all_eq(sb + down_at + 0 * kM, kM, 0x50 + 2) &&
-                        all_eq(sb + down_at + 1 * kM, kM, 0x50 + 0) &&
-                        all_eq(sb + down_at + 2 * kM, strata::poly::kTail, 0),
-                    "Metal direct stage() output bytes or zeroed kTail mismatch");
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
 
-            // note_host_ram_ok() clears host_dropped_ and resets latch; full SIZE_MAX drops all 4 droppable experts
-            // while respecting VRAM-cached L.slot[4] and locked_[5], and mild shrink afterwards returns 0.
-            eng.note_host_ram_ok();
-            require(eng.host_dropped_empty() && !eng.pages_dropped_latched(),
-                    "note_host_ram_ok() did not clear host_dropped_ and host_pages_dropped_");
-            const size_t f_all = eng.shrink_host_ram(SIZE_MAX);
-            require(f_all == 4 * kE && eng.pages_dropped_latched(),
-                    "shrink_host_ram(SIZE_MAX) did not drop all 4 droppable experts while respecting slot/locked");
-            require(eng.shrink_host_ram(kE) == 0,
-                    "mild shrink_host_ram after SIZE_MAX did not respect host_pages_dropped_ latch");
+            BellChunkEngine eng;
+            const auto warm = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending(), "bell_pending_ remained set after warmup");
+            require(std::any_of(warm.begin(), warm.end(), [](float v) { return v != 0.f; }),
+                    "BellChunkEngine warmup produced all zeros");
 
-            // Also verify kept_ branch (without pool_) orders coldest-first without re-dropping on mild shrink,
-            // while emergency SIZE_MAX re-drops all 4 eligible experts but only counts the 2 not yet dropped.
-            eng.note_host_ram_ok();
-            eng.set_kept_all();
-            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 0 &&
-                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
-                    "kept_ gradual shrink did not drop coldest expert first");
-            require(eng.shrink_host_ram(kE) == kE && eng.dropped_at(2) == 1 && eng.dropped_at(1) == 1 &&
-                        eng.dropped_at(3) == 0 && eng.dropped_at(0) == 0,
-                    "kept_ gradual shrink did not advance to second coldest expert");
-            require(eng.shrink_host_ram(SIZE_MAX) == 2 * kE &&
-                        eng.dropped_at(0) == 1 && eng.dropped_at(1) == 1 &&
-                        eng.dropped_at(2) == 1 && eng.dropped_at(3) == 1 &&
-                        eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
-                    "kept_ emergency shrink_host_ram(SIZE_MAX) did not drop all 4 eligible experts");
-            eng.clear_kept();
+            // Reference: unchunked single-CB doorbell (STRATA_METAL_BELL_CHUNK=0) for defer_rank=-1 and defer_rank=1.
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            const auto ref_nodef = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending(), "bell_pending_ remained set after unchunked doorbell");
+            const auto ref_def = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(!eng.test_bell_pending(), "bell_pending_ remained set after unchunked deferred doorbell");
+            require(vec_close(warm, ref_nodef, 1e-5f), "unchunked whole-pass doorbell diverged from layer-by-layer");
+
+            // Chunked doorbell (STRATA_METAL_BELL_CHUNK=4 -> 3 chunks for 10 MoE layers: [0,4), [4,8), [8,10)).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto chunk_nodef_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending(), "bell_pending_ remained set after chunked doorbell");
+            require(eng.took_record(), "chunked doorbell did not record on first whole pass");
+            require(eng.pass_count() == 3 && eng.chunk_slot_count() == 3,
+                    "10 MoE layers with chunk=4 did not record 3 chunk graphs");
+            const std::vector<std::pair<int, int>> want_slots = {{0, 4}, {4, 8}, {8, 10}};
+            require(eng.sorted_chunk_slots() == want_slots,
+                    "chunked doorbell slot ranges did not match [0,4), [4,8), [8,10)");
+            require(vec_exact(chunk_nodef_1, ref_nodef),
+                    "chunked doorbell (defer_rank=-1) was not bit-exact with unchunked doorbell");
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10 && eng.stats().deferred_experts == 0,
+                    "chunked doorbell (defer_rank=-1) expert stats mismatch");
+
+            const auto chunk_nodef_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending(),
+                    "chunked doorbell replay re-recorded or left bell_pending_ set");
+            require(vec_exact(chunk_nodef_2, ref_nodef),
+                    "chunked doorbell replay was not bit-exact with unchunked doorbell");
+
+            // Mid-pass throw while chunk 0's final slot is still pending (bell_pending_ == true):
+            // BellOff must invoke bell_unwind() so AGX never wedges and bell_pending_ clears cleanly.
+            eng.set_throw_on_launch(2);
+            bool threw_mid = false;
+            try {
+                (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            } catch (const std::runtime_error&) {
+                threw_mid = true;
+            }
+            require(threw_mid && eng.saw_bell_pending_on_throw(),
+                    "mid-pass throw did not observe bell_pending_ == true before unwind");
+            require(!eng.test_bell_pending(), "bell_pending_ remained set after BellOff unwind");
+            const auto after_unwind = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && vec_exact(after_unwind, ref_nodef),
+                    "chunked doorbell after mid-pass unwind was not bit-exact");
+
+            // Cross-chunk --defer-rank=1 deferral across boundaries 3->4 and 7->8 (bit-exact with unchunked!).
+            eng.reset_stats();
+            const auto chunk_def_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(eng.took_record() && !eng.test_bell_pending(), "chunked deferred doorbell did not record cleanly");
+            require(vec_exact(chunk_def_1, ref_def),
+                    "chunked doorbell (--defer-rank=1) was not bit-exact with unchunked doorbell");
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10 && eng.stats().deferred_experts == 9,
+                    "chunked doorbell (--defer-rank=1) deferred expert accounting mismatch");
+            const auto chunk_def_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(!eng.took_record() && !eng.test_bell_pending() && vec_exact(chunk_def_2, ref_def),
+                    "chunked doorbell (--defer-rank=1) replay mismatch");
+
+            // Single-slot chunk edge case (STRATA_METAL_BELL_CHUNK=1 -> s1 - s0 == 1 for every chunk).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "1", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto chunk1_nodef_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.took_record() && !eng.test_bell_pending(), "chunk=1 doorbell did not record cleanly");
+            require(eng.pass_count() == 10 && eng.chunk_slot_count() == 10 && !eng.has_null_pass(),
+                    "10 MoE layers with chunk=1 did not record 10 single-slot chunk graphs");
+            std::vector<std::pair<int, int>> want_single_slots;
+            for (int s = 0; s < 10; ++s) want_single_slots.emplace_back(s, s + 1);
+            require(eng.sorted_chunk_slots() == want_single_slots,
+                    "chunk=1 slot ranges did not match [0,1)..[9,10)");
+            require(vec_exact(chunk1_nodef_1, ref_nodef),
+                    "chunk=1 doorbell (defer_rank=-1) was not bit-exact with unchunked doorbell");
+            const auto chunk1_nodef_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record() && vec_exact(chunk1_nodef_2, ref_nodef),
+                    "chunk=1 doorbell (defer_rank=-1) replay mismatch");
+
+            eng.reset_stats();
+            const auto chunk1_def_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(eng.took_record(), "chunk=1 deferred doorbell did not record");
+            require(vec_exact(chunk1_def_1, ref_def),
+                    "chunk=1 doorbell (--defer-rank=1) was not bit-exact with unchunked doorbell");
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10 && eng.stats().deferred_experts == 9,
+                    "chunk=1 doorbell (--defer-rank=1) deferred expert accounting mismatch");
+            const auto chunk1_def_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(!eng.took_record() && vec_exact(chunk1_def_2, ref_def),
+                    "chunk=1 doorbell (--defer-rank=1) replay mismatch");
+
+            // Safe OOM / rec_short_ fallback in chunk_pass (both before chunk 0 and mid-loop after chunk 0).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            (void) eng.took_record();
+            const size_t graphs_before_oom = eng.graph_count();
+
+            eng.set_rec_short(true);
+            const auto fallback_initial = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending(),
+                    "rec_short_=true unexpectedly recorded chunk graphs or left bell_pending_ set");
+            require(eng.pass_count() == 0 && eng.chunk_slot_count() == 0 && !eng.has_null_pass(),
+                    "rec_short_=true left stale or null entries in passes_/metal_bell_chunk_slots_");
+            require(eng.graph_count() == graphs_before_oom,
+                    "rec_short_=true leaked recorded graphs");
+            require(vec_close(fallback_initial, ref_nodef, 1e-5f),
+                    "rec_short_=true run_direct fallback diverged from unchunked doorbell");
+
+            eng.set_rec_short(false);
+            eng.set_fail_after_first_chunk(true);
+            const auto fallback_mid = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending(), "mid-loop rec_short_ left bell_pending_ set");
+            require(eng.pass_count() == 0 && eng.chunk_slot_count() == 0 && !eng.has_null_pass(),
+                    "mid-loop rec_short_ left stale or null entries in passes_/metal_bell_chunk_slots_");
+            require(eng.graph_count() == graphs_before_oom,
+                    "mid-loop rec_short_ leaked partial chunk graph");
+            require(vec_close(fallback_mid, ref_nodef, 1e-5f),
+                    "mid-loop rec_short_ run_direct fallback diverged from unchunked doorbell");
+
+            eng.set_rec_short(false);
+            (void) eng.took_record();
+            const auto recovered = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.took_record() && !eng.test_bell_pending(), "clearing rec_short_ did not resume chunked recording");
+            require(eng.pass_count() == 3 && eng.chunk_slot_count() == 3 && !eng.has_null_pass(),
+                    "resumed chunked doorbell did not record 3 chunk graphs");
+            require(eng.sorted_chunk_slots() == want_slots,
+                    "resumed chunked doorbell slot ranges did not match [0,4), [4,8), [8,10)");
+            require(vec_exact(recovered, ref_nodef),
+                    "resumed chunked doorbell was not bit-exact with unchunked doorbell");
+
+            // first > 0 (whole_first_layers() == 3) with bell_ == true serves per chunk and stays bit-exact.
+            eng.invalidate();
+            require(eng.pass_count() == 0 && eng.chunk_slot_count() == 0,
+                    "metal_invalidate_graphs() did not clear chunk slot metadata");
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/1, /*first_layers=*/3);
+            const auto first_def = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1, /*first_layers=*/3);
+            require(!eng.test_bell_pending(), "whole_first_layers > 0 left bell_pending_ set");
+            require(eng.pass_count() == 4 && eng.chunk_slot_count() == 4,
+                    "12 layers with whole_first_layers=3 did not record 4 chunk graphs");
+            require(vec_exact(first_def, ref_def),
+                    "whole_first_layers > 0 per-chunk doorbell serve was not bit-exact");
+
+            // STRATA_METAL_BELL=0 falls back cleanly to standard synchronous host routing.
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto nobell_nodef = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(vec_close(nobell_nodef, ref_nodef, 1e-5f),
+                    "STRATA_METAL_BELL=0 synchronous host fallback diverged from doorbell");
+            const auto nobell_def = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(vec_close(nobell_def, ref_def, 1e-5f),
+                    "STRATA_METAL_BELL=0 deferred host fallback diverged from deferred doorbell");
+        }
+        {
+            // Engine::step() Metal Doorbell: chunked & unchunked whole-pass recording, direct fallback on recording
+            // failure, bell_defer_ on vs off, bell_pending_ unwind recovery, --cache-bias fallback, and
+            // trim_step_graphs() eviction cleanup.
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_CHUNK");
+
+            auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (a[i] != b[i]) return false;
+                return true;
+            };
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
+
+            const std::vector<int> seqs4 = {0, 1, 2, 3};
+            const std::vector<int32_t> toks4 = {1, 3, 5, 7};
+            const std::vector<int> seqs2 = {0, 2};
+            const std::vector<int32_t> toks2 = {2, 6};
+
+            StepBellEngine eng;
+            // 0) Verify in_step_ Metal Doorbell gating without STRATA_METAL_BELL_FORCE=1 (< 12 workers vs >= 12 vs defer):
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "in_step_ bell_on(2) must be false when defer_rank < 0 and workers < 12 without FORCE=1");
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be true when defer_rank >= 0, !tail_by_rows(), and metal_bell_defer_ok()");
+            eng.tail_by_rows_flag = true;
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be false when tail_by_rows() is true and workers < 12");
+            eng.tail_by_rows_flag = false;
+            eng.bell_defer_ok_flag = false;
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be false when metal_bell_defer_ok() is false");
+            eng.bell_defer_ok_flag = true;
+            eng.set_workers(12);
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "in_step_ bell_on(2) must be true when workers >= 12 even with defer_rank < 0");
+            eng.set_workers(2);
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "STRATA_METAL_BELL_FORCE=1 must enable in_step_ bell_on(2) for < 12 workers");
+            setenv("STRATA_METAL_BELL", "0", 1);
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "STRATA_METAL_BELL=0 must still override STRATA_METAL_BELL_FORCE=1 during in_step_");
+
+            // Synchronous CPU references (STRATA_METAL_BELL=0) for defer_rank=-1 and defer_rank=1.
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto cpu_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            const auto cpu_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(std::any_of(cpu_nodef.begin(), cpu_nodef.end(), [](float v) { return v != 0.f; }),
+                    "StepBellEngine CPU reference produced all zeros");
+
+            // 1) Unchunked Metal Doorbell in step() (STRATA_METAL_BELL_CHUNK=0): Step 1 warmup -> Step 2 record -> Step 3 replay.
+            //    Set STRATA_METAL_BELL_FORCE=1 to exercise non-deferred step() Metal Doorbell with 2 workers.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            eng.invalidate();
+            eng.reset_stats();
+            const auto warm = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending(), "step() layer-by-layer Metal doorbell left bell_pending_ set");
+            require(vec_close(warm, cpu_nodef, 1e-4f), "step() layer-by-layer Metal doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() layer-by-layer Metal doorbell stats mismatch");
+
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto unchunk_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && eng.took_record() && eng.step_pass_count() == 1 &&
+                        eng.chunk_slot_count() == 0,
+                    "step() unchunked Metal doorbell did not record single whole pass cleanly");
+            require(vec_close(unchunk_nodef, cpu_nodef, 1e-4f), "step() unchunked doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() unchunked doorbell stats mismatch");
+
+            const auto unchunk_nodef_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending() && vec_exact(unchunk_nodef_rep, unchunk_nodef),
+                    "step() unchunked doorbell replay mismatch");
+
+            // Unchunked with bell_defer_ ON (--defer-rank 1): 9 layers defer rank-1 misses across 4 rows (36 deferred).
+            eng.reset_stats();
+            const auto unchunk_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(eng.took_record() && !eng.test_bell_pending(), "step() unchunked deferred doorbell did not record cleanly");
+            require(vec_close(unchunk_def, cpu_def, 1e-4f), "step() unchunked deferred doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 36,
+                    "step() unchunked deferred doorbell stats mismatch");
+
+            // 2) Chunked Metal Doorbell in step() (STRATA_METAL_BELL_CHUNK=4 -> 3 chunks: [0,4), [4,8), [8,10)).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto chunk_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record() && !eng.test_bell_pending(), "step() chunked doorbell did not record cleanly");
+            require(eng.step_pass_count() == 3 && eng.chunk_slot_count() == 3 && !eng.has_null_step_pass(),
+                    "step() chunked doorbell did not record 3 chunk graphs");
+            const std::vector<std::pair<int, int>> want_slots = {{0, 4}, {4, 8}, {8, 10}};
+            require(eng.sorted_chunk_slots() == want_slots,
+                    "step() chunked doorbell slot ranges did not match [0,4), [4,8), [8,10)");
+            require(vec_exact(chunk_nodef, unchunk_nodef),
+                    "step() chunked doorbell (defer_rank=-1) was not bit-exact with unchunked");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() chunked doorbell (defer_rank=-1) stats mismatch");
+
+            const auto chunk_nodef_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending() && vec_exact(chunk_nodef_rep, unchunk_nodef),
+                    "step() chunked doorbell replay mismatch");
+
+            // Mid-pass throw while chunk 0's final slot is still pending (bell_pending_ == true):
+            // BellOff must invoke bell_unwind() so AGX never wedges and bell_pending_ clears cleanly.
+            eng.set_throw_on_launch(2);
+            bool threw_mid = false;
+            try {
+                (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            } catch (const std::runtime_error&) {
+                threw_mid = true;
+            }
+            require(threw_mid && eng.saw_bell_pending_on_throw(),
+                    "step() mid-pass throw did not observe bell_pending_ == true before unwind");
+            require(!eng.test_bell_pending(), "step() bell_pending_ remained set after BellOff unwind");
+            const auto after_unwind = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && vec_exact(after_unwind, unchunk_nodef),
+                    "step() chunked doorbell after mid-pass unwind was not bit-exact");
+
+            // Chunked with bell_defer_ ON (--defer-rank 1): runs without STRATA_METAL_BELL_FORCE=1 even with 2 workers!
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            eng.reset_stats();
+            const auto chunk_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(eng.took_record() && !eng.test_bell_pending(), "step() chunked deferred doorbell did not record cleanly");
+            require(vec_exact(chunk_def, unchunk_def),
+                    "step() chunked doorbell (--defer-rank=1) was not bit-exact with unchunked");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 36,
+                    "step() chunked doorbell (--defer-rank=1) stats mismatch");
+            const auto chunk_def_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(!eng.took_record() && !eng.test_bell_pending() && vec_exact(chunk_def_rep, unchunk_def),
+                    "step() chunked doorbell (--defer-rank=1) replay mismatch");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+
+            // 3) Direct fallback on recording failure (initial rec_short_ and mid-loop failure after chunk 0).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            const size_t graphs_before_fail = eng.graph_count();
+
+            eng.set_rec_short(true);
+            eng.reset_stats();
+            const auto fb_init = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending() && eng.step_pass_count() == 0 &&
+                        eng.chunk_slot_count() == 0 && !eng.has_null_step_pass() &&
+                        eng.graph_count() == graphs_before_fail,
+                    "step() initial rec_short_ fallback leaked graphs or left stale entries");
+            require(vec_close(fb_init, unchunk_nodef, 1e-5f),
+                    "step() initial rec_short_ direct fallback diverged from unchunked doorbell");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() initial rec_short_ direct fallback stats mismatch");
+
+            eng.set_rec_short(false);
+            eng.set_fail_after_first_chunk(true);
+            eng.reset_stats();
+            const auto fb_mid = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 &&
+                        !eng.has_null_step_pass() && eng.graph_count() == graphs_before_fail,
+                    "step() mid-loop recording failure leaked partial chunk graph");
+            require(vec_close(fb_mid, unchunk_nodef, 1e-5f),
+                    "step() mid-loop direct fallback diverged from unchunked doorbell");
+
+            // Unchunked direct fallback when rec_short_ == true.
+            (void) eng.took_record();   // clear sticky recorded_ from fb_mid's chunk 0 capture
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            eng.set_rec_short(true);
+            eng.reset_stats();
+            const auto fb_unchunk = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && !eng.test_bell_pending() && eng.step_pass_count() == 0 &&
+                        !eng.has_null_step_pass() && eng.graph_count() == graphs_before_fail,
+                    "step() unchunked rec_short_ fallback leaked graphs or stored null pass");
+            require(vec_close(fb_unchunk, unchunk_nodef, 1e-5f),
+                    "step() unchunked direct fallback diverged from unchunked doorbell");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() unchunked direct fallback stats mismatch");
+
+            // Recovery after clearing rec_short_.
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.set_rec_short(false);
+            (void) eng.took_record();
+            const auto recovered = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record() && !eng.test_bell_pending() && eng.step_pass_count() == 3 &&
+                        eng.chunk_slot_count() == 3 && vec_exact(recovered, unchunk_nodef),
+                    "step() did not resume chunked recording cleanly after rec_short_ cleared");
+
+            // 4) --cache-bias > 0 disables Metal Doorbell in Engine::step() and falls back to CPU route_cached().
+            eng.invalidate();
+            eng.set_cache_bias(2.5f);
+            require(!eng.test_in_step_bell_on(4, /*defer_rank=*/-1) &&
+                        !eng.test_in_step_bell_on(4, /*defer_rank=*/0),
+                    "in_step_ bell_on() must stay disabled when opt_.cache_bias > 0");
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto cb_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 80 && eng.stats().cpu_experts == 0,
+                    "step() CPU cache_bias did not shift cold picks onto cached experts");
+
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            const auto cb_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 &&
+                        eng.stats().gpu_experts == 80 && eng.stats().cpu_experts == 0,
+                    "step() with cache_bias > 0 did not stay off Metal doorbell and match CPU route_cached()");
+            require(vec_close(cb_fallback, cb_cpu, 1e-4f),
+                    "step() cache_bias fallback diverged from CPU route_cached()");
+            eng.set_cache_bias(0.f);
+
+            // 4b) Rank-Gated --cache-bias-from-rank 1 + Two-Pass Batch-Consensus (--consensus-bias) + Contract S1!
+            eng.set_consensus_test_logits(true);
+            // Rank-gated: cache_bias=3.0 from_rank=1 keeps Row 0's cold Top-1 (e2=5.0) unbiased while shifting
+            // rows 1..3's tail slot from cold e3 (3.0) to VRAM e1 (0.5 + 3.0 = 3.5): 10 layers * (1 cold + 7 VRAM).
+            eng.invalidate();
+            eng.set_cache_bias(3.0f, /*from_rank=*/1, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto rg_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 70 && eng.stats().cpu_experts == 10,
+                    "step() CPU rank-gated cache_bias did not protect Row 0 cold Top-1");
+
+            // Like --cache-bias, --cache-bias-from-rank keeps step() off the Metal doorbell (bell_on()), so with the
+            // doorbell enabled the host route must give the same answer.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            const auto rg_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 70 &&
+                        eng.stats().cpu_experts == 10,
+                    "step() with rank-gated cache_bias did not stay off Metal doorbell");
+            require(vec_close(rg_fallback, rg_cpu, 1e-4f),
+                    "step() rank-gated cache_bias fallback diverged from CPU route_cached()");
+
+            // Pure batch-consensus: cache_bias=0.0, from_rank=1, consensus_bias=1.5 -> Row 0 forces e2 into C_forced,
+            // pulling rows 1..3's tail from e3 to e2 (proves exact expert-count convergence on both CPU & Metal GPU).
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/0, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_use();
+            const auto unb_cons_logits = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 10 && eng.total_use(3) == 30,
+                    "step() unbiased consensus baseline expert counts mismatch");
+
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/1, /*cons_bias=*/1.5f);
+            require(eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be true for in_step_ && !in_step_guesses_ && R>=2");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/true),
+                    "Contract S1 violated: consensus_routing_active must be false when in_step_guesses_ is true");
+            require(!eng.test_consensus_active(1, 1, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for R == 1");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/false, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false outside step()");
+            require(!eng.test_consensus_active(12, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for draft layer il >= n_layer_");
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 40 && eng.total_use(3) == 0 &&
+                        !vec_exact(cons_cpu, unb_cons_logits),
+                    "step() CPU batch-consensus routing did not redirect rows 1..3 onto C_forced");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() CPU batch-consensus stats mismatch");
+
+            // --consensus-bias also keeps step() off the Metal doorbell; the host route is the answer there too.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 40 &&
+                        eng.stats().cpu_experts == 40 && eng.total_use(0) == 40 && eng.total_use(2) == 40 &&
+                        eng.total_use(3) == 0,
+                    "step() with batch-consensus did not stay off Metal doorbell on C_forced");
+            require(vec_close(cons_fallback, cons_cpu, 1e-4f),
+                    "step() batch-consensus fallback diverged from CPU route_consensus()");
+
+            eng.set_consensus_test_logits(false);
+            eng.set_cache_bias(0.f, 0, 0.f);
+
+            // 5) tail_by_rows() == true: bell_defer_ stays off, record_step()/step_used_ tracks chunks,
+            //    trim_step_graphs() evicts chunk sets atomically + erases metal_bell_chunk_slots_,
+            //    and partial eviction/missing slot metadata recovers cleanly without throwing or leaking.
+            eng.invalidate();
+            eng.tail_by_rows_flag = true;
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/1); // rediscover L.card = 1
+            eng.run_trim_step_graphs(0, /*all=*/true);                // clear warmup rows_heads/rows_tails from step_used_
+            eng.reset_stats();
+            const auto tbr_4 = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(!eng.test_bell_pending() && eng.stats().deferred_experts == 0 && eng.stats().gpu_experts == 40 &&
+                        eng.stats().cpu_experts == 40,
+                    "step() with tail_by_rows() unexpectedly enabled bell_defer_ or left bell_pending_ set");
+            require(vec_exact(tbr_4, unchunk_nodef), "step() tail_by_rows() chunked doorbell diverged");
+            require(eng.step_pass_count() == 3 && eng.step_used_count() == 3 && eng.chunk_slot_count() == 3,
+                    "step() tail_by_rows() did not track chunk graphs in step_used_ and metal_bell_chunk_slots_");
+
+            // Record a second 3-chunk pass for seqs2 (total 6 chunks across 2 passes).
+            const auto tbr_2 = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && eng.step_pass_count() == 6 && eng.step_used_count() == 6 &&
+                        eng.chunk_slot_count() == 6,
+                    "step() tail_by_rows() did not record second 3-chunk pass");
+
+            // trim_step_graphs(keep=4, all=false) tries to evict 2 of the older 3-chunk pass -> atomic sibling
+            // eviction must drop all 3 chunks of the older pass and clean metal_bell_chunk_slots_ completely!
+            eng.run_trim_step_graphs(4, /*all=*/false);
+            require(eng.step_pass_count() == 3 && eng.step_used_count() == 3 && eng.chunk_slot_count() == 3,
+                    "trim_step_graphs() did not evict older chunk set atomically and clean metal_bell_chunk_slots_");
+
+            // Partial chunk corruption (missing middle chunk): step() must purge remaining chunks and re-record cleanly!
+            eng.corrupt_remove_middle_chunk();
+            require(eng.step_pass_count() == 2 && eng.chunk_slot_count() == 2,
+                    "test setup did not remove middle chunk");
+            const auto tbr_2_rebuilt = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && vec_exact(tbr_2_rebuilt, tbr_2) && eng.step_pass_count() == 3 &&
+                        eng.chunk_slot_count() == 3 && eng.step_used_count() == 3,
+                    "step() did not cleanly recover from partial chunk eviction");
+
+            // Missing metal_bell_chunk_slots_ entry: step() must purge and re-record cleanly without throwing!
+            eng.corrupt_erase_one_chunk_slot();
+            const auto tbr_2_rebuilt2 = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(!eng.test_bell_pending() && vec_exact(tbr_2_rebuilt2, tbr_2) && eng.step_pass_count() == 3 &&
+                        eng.chunk_slot_count() == 3 && eng.step_used_count() == 3,
+                    "step() did not cleanly recover from missing metal_bell_chunk_slots_ metadata");
+
+            // Full trim_step_graphs(0, all=true) must leave every step graph table empty.
+            eng.run_trim_step_graphs(0, /*all=*/true);
+            require(eng.step_pass_count() == 0 && eng.step_used_count() == 0 && eng.chunk_slot_count() == 0,
+                    "trim_step_graphs(0, true) left stale entries in step_passes_/step_used_/metal_bell_chunk_slots_");
+
+            // 6) step() with guesses != nullptr + --defer-rank 0 across recorded Metal Doorbell and STRATA_METAL_BELL=0
+            //    (moe_defer); Contract S1 (in_step_guesses_), rollback accept/reject equivalence, rsnap_slot graph key
+            //    safety, win_/step_seqs_ mutual exclusion, and window() halves FP16 snap_at_ byte stride.
+            eng.tail_by_rows_flag = false;
+            eng.invalidate();
+            eng.enable_batch_mtp_for_test();
+            const std::vector<int32_t> g_both = {7, 9};
+            const std::vector<int32_t> g_skip = {-1, -1};
+            const std::vector<int32_t> g_left = {7, -1};
+            const std::vector<int32_t> g_right = {-1, 9};
+
+            // Host moe_defer reference (STRATA_METAL_BELL=0)
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto g_ref = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) with --defer-rank 0 and STRATA_METAL_BELL=0 did not defer CPU misses");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "step(guesses) moe_defer reject (k=1) did not restore seq 0 t=0 state");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) moe_defer accept (k=2) did not preserve seq 1 t=1 state");
+
+            // Recorded chunked Metal Doorbell with guesses + --defer-rank 0
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.invalidate();
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2}); // rediscover L.card = 1
+            eng.reset_stats();
+            const auto g_bell_out = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) recorded Metal Doorbell with --defer-rank 0 did not defer CPU misses");
+            require(vec_close(g_bell_out, g_ref, 1e-4f),
+                    "step(guesses) recorded Metal Doorbell diverged from host moe_defer");
+            require(eng.last_in_step_guesses() && eng.last_can_record_n() == 2,
+                    "Contract S1: active guesses did not set in_step_guesses_=true / can_record(2)");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])) &&
+                        vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) recorded Metal Doorbell accept/reject rollback mismatch");
+
+            // Contract S1: all-skipped guesses {-1, -1} must keep in_step_guesses_=false and query can_record(1)
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_skip, /*defer_rank=*/0, {1, 1});
+            require(!eng.last_in_step_guesses() && eng.last_can_record_n() == 1,
+                    "Contract S1: all-skipped guesses={-1,-1} unexpectedly set in_step_guesses_=true or can_record(2)");
+
+            // rsnap_slot graph key safety: alternate {7, -1} and {-1, 9} with replay ON; both must restore cleanly
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key: {7,-1} rollback failed for seq 0");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_right, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(toks2[1])),
+                    "rsnap_slot graph key: {-1,9} rollback failed for seq 1");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key replay: {7,-1} rollback failed after {-1,9}");
+
+            // Mutual exclusion between window() (win_ > 0) and step() with guesses (!step_seqs_.empty())
+            eng.set_win_for_test(2);
+            bool threw_win = false;
+            try {
+                eng.step(seqs2.data(), toks2.data(), 2, g_both.data());
+            } catch (const std::logic_error&) {
+                threw_win = true;
+            }
+            eng.set_win_for_test(0);
+            require(threw_win, "step() did not throw while win_ > 0 (shared snap_ mutual exclusion)");
+
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, /*kept=*/{});
+            bool threw_step = false;
+            try {
+                eng.window(toks2.data(), 2);
+            } catch (const std::logic_error&) {
+                threw_step = true;
+            }
+            eng.clear_step_seqs_for_test();
+            require(threw_step, "window() did not throw while !step_seqs_.empty() (shared snap_ mutual exclusion)");
+
+            // Engine::run() halves with --snap-dtype fp16: second half (at=2) must advance snap_at_ by 2 * snap_stride_ * 2B
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto halves_restored = eng.test_window_halves_fp16(toks4, /*keep_n=*/3);
+            require(eng.halves_snap_at_seen().size() == 2,
+                    "window() halves test did not execute both halves on layer 0");
+            const ptrdiff_t half_delta = static_cast<const uint8_t*>(eng.halves_snap_at_seen()[1]) -
+                                         static_cast<const uint8_t*>(eng.halves_snap_at_seen()[0]);
+            require(half_delta == ptrdiff_t(2 * eng.fp16_snap_stride_bytes()),
+                    "Engine::run() halves snap_at_ did not use 16-bit snap_ptr/snap_stride_ byte stride");
+            require(vec_exact(halves_restored, eng.tok_embed_fp16_ref(toks4[2])),
+                    "window() halves FP16 keep(3) did not restore exact FP16 slot 2 state");
+            unsetenv("STRATA_METAL_BELL");
+        }
+        {
+            // Unified rollback snapshot, --snap-dtype fp16/bf16 + overflow fallback, and --batch-mtp auto gate hysteresis
+            BatchMtpGateEngine::Config c_f32;
+            c_f32.can_batch_mtp = true;
+            c_f32.enable_batch_mtp = true;
+            c_f32.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+            c_f32.can_snap16 = true;
+            c_f32.snap_dtype = strata::poly::SnapDtype::kF32;
+            BatchMtpGateEngine snap_f32(c_f32);
+            require(snap_f32.snap_is_shared(),
+                    "snap_ and step_snap_ did not share one unified rollback snapshot allocation");
+
+            BatchMtpGateEngine::Config c_fp16 = c_f32;
+            c_fp16.snap_dtype = strata::poly::SnapDtype::kFP16;
+            BatchMtpGateEngine snap_fp16(c_fp16);
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kFP16 &&
+                        snap_fp16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        snap_fp16.has_snap_ovf_buf(),
+                    "--snap-dtype fp16 did not halve snapshot allocation or allocate overflow detector");
+            const void* fp16_ptr_before = snap_fp16.snap_base_ptr();
+            snap_fp16.simulate_snap_ovf_and_check();
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_fp16.snap_base_ptr() == fp16_ptr_before &&
+                        snap_fp16.snap_ovf_fallbacks() == 1 && snap_fp16.read_snap_ovf() == 0u,
+                    "FP16 overflow did not lazily auto-switch to BF16 with zero reallocation");
+
+            BatchMtpGateEngine::Config c_bf16 = c_f32;
+            c_bf16.snap_dtype = strata::poly::SnapDtype::kBF16;
+            BatchMtpGateEngine snap_bf16(c_bf16);
+            require(snap_bf16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_bf16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        !snap_bf16.has_snap_ovf_buf(),
+                    "--snap-dtype bf16 did not halve snapshot allocation");
+
+            BatchMtpGateEngine::Config c_unsup16 = c_fp16;
+            c_unsup16.can_snap16 = false;
+            BatchMtpGateEngine snap_unsup16(c_unsup16);
+            require(snap_unsup16.actual_snap_dtype() == strata::poly::SnapDtype::kF32 &&
+                        snap_unsup16.snap_alloc_bytes() == snap_f32.snap_alloc_bytes(),
+                    "unsupported architecture did not fall back --snap-dtype fp16 to f32");
+
+            // Adaptive --batch-mtp auto gate: preconditions, hysteresis cooldown, 64-step re-probe, and CPU ratio
+            BatchMtpGateEngine::Config c_auto = c_f32;
+            c_auto.batch_mtp_mode = strata::poly::BatchMtpMode::kAuto;
+            c_auto.batch_mtp_max_seqs = 2;
+            c_auto.batch_mtp_min_hit = 0.60f;
+            c_auto.defer_rank = -1;
+            BatchMtpGateEngine gate(c_auto);
+            gate.set_all_cached_for_test(true);
+            require(gate.test_should_draft(4),
+                    "--batch-mtp auto with all_cached() did not allow drafting regardless of defer_rank/active_seqs");
+
+            gate.set_all_cached_for_test(false);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=-1 unexpectedly allowed drafting");
+            gate.set_defer_rank_for_test(0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=0 and active_seqs=2 should start ON");
+            require(!gate.test_should_draft(3),
+                    "--batch-mtp auto partial-cache with active_seqs=3 > max_seqs=2 did not skip drafting");
+            require(gate.test_should_draft(2),
+                    "transient active_seqs > max_seqs unexpectedly latched gate OFF when returning to active_seqs=2");
+
+            // Low VRAM hit rate trips gate OFF after warmup, holds 8 steps, then recovers when hit_ema >= 0.60
+            for (int i = 0; i < 12; ++i) gate.test_record_step(/*d_gpu=*/30, /*d_cpu=*/70, /*d_cpu_ms=*/20.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low VRAM hit rate (< 0.55)");
+            for (int i = 0; i < 20; ++i) gate.test_record_step(/*d_gpu=*/90, /*d_cpu=*/10, /*d_cpu_ms=*/5.0, 100.0);
+            for (int h = 0; h < 8; ++h)
+                require(!gate.test_should_draft(2), "--batch-mtp auto did not honor 8-step hysteresis cooldown");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON once hit_ema >= min_hit after cooldown");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown unexpectedly flipped OFF");
+
+            // Low acceptance rate trips gate OFF, triggers 1-step re-probe on step 64, and recovers on good probe
+            for (int i = 0; i < 12; ++i) gate.test_record_accept(2, 0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low acceptance (< 0.25)");
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "OFF cooldown did not hold");
+            for (int s_off = 0; s_off < 63; ++s_off)
+                require(!gate.test_should_draft(2), "re-probe fired too early before 64 skipped steps");
+            require(gate.test_should_draft(2), "--batch-mtp auto did not fire 1-step re-probe on step 64");
+            gate.test_record_accept(2, 2);
+            require(gate.test_should_draft(2), "--batch-mtp auto did not recover ON after successful re-probe");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown after re-probe failed");
+
+            // Healthy high-overlap CPU ratio (~0.88-0.91 under Metal bell_defer_) must NOT false-trip gate OFF.
+            for (int i = 0; i < 25; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/90.0, 100.0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto falsely tripped OFF on healthy 0.90 overlapped CPU ratio");
+
+            // Saturated CPU bottleneck ratio (> 0.94) trips gate OFF even with good hit/accept, recovers below 0.88
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/98.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF when cpu_ratio_ema > 0.94");
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/40.0, 100.0);
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "CPU-ratio OFF cooldown failed");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON when cpu_ratio_ema dropped below 0.88");
+        }
+        }
+        if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {
+            std::puts("Metal draft doorbell tests: SKIP (native Metal bell API not available)");
+        } else {
+            // Track R4-2: 1-slot Metal Doorbell in draft_step() for partial VRAM cache (il = n_layer_).
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
+
+            DraftBellEngine eng;
+            // 1) 0 misses, partial misses (4/8), and all 8 misses: parity vs STRATA_METAL_BELL=0 + stats/use/recent.
+            for (const int n_cold : {0, 4, 8}) {
+                eng.set_draft_misses(n_cold);
+                setenv("STRATA_METAL_BELL", "0", 1);
+                eng.reset_counters();
+                float p_ref = 0.f;
+                const int32_t tok_ref = eng.draft(5, 0, &p_ref);
+                require(!eng.last_used_bell && eng.bell_state_clean(),
+                        "STRATA_METAL_BELL=0 unexpectedly used draft doorbell");
+                const auto logits_ref = eng.read_logits();
+
+                unsetenv("STRATA_METAL_BELL");
+                eng.reset_counters();
+                float p_bell = 0.f;
+                const int32_t tok_bell = eng.draft(5, 0, &p_bell);
+                require(eng.last_used_bell && eng.bell_state_clean(),
+                        "1-slot draft doorbell did not run or left bell state dirty");
+                const auto logits_bell = eng.read_logits();
+                require(vec_close(logits_bell, logits_ref, 1e-4f),
+                        "1-slot draft doorbell logits diverged from synchronous moe() reference");
+                require(tok_bell == tok_ref && std::fabs(p_bell - p_ref) < 1e-4f,
+                        "1-slot draft doorbell token/prob diverged from synchronous moe() reference");
+                require(eng.stats().gpu_experts == (DraftBellEngine::kUsed - n_cold) &&
+                            eng.stats().cpu_experts == n_cold && eng.stats().deferred_experts == 0,
+                        "1-slot draft doorbell expert stats mismatch");
+                require(eng.all_trunk_use_zero(), "draft doorbell touched trunk use_/recent_ entries");
+                const int n_cached = DraftBellEngine::kUsed - n_cold;
+                for (int e = 0; e < DraftBellEngine::kExperts; ++e) {
+                    const bool picked = (e < n_cached) || (e >= 8 && e < 8 + n_cold);
+                    require(eng.use_at(DraftBellEngine::kDraftLayer, e) == (picked ? 1 : 0) &&
+                                eng.recent_at(DraftBellEngine::kDraftLayer, e) == (picked ? 1.f : 0.f),
+                            "draft doorbell il=n_layer_ use_/recent_ accounting mismatch");
+                }
+            }
+
+            // 2) Chained multi-step draft(i = 0, 1, 2): skips pre-sync on i > 0 cleanly and matches BELL=0.
+            int32_t ref_chain[3] = {}, bell_chain[3] = {};
+            float ref_p[3] = {}, bell_p[3] = {};
+            std::vector<float> ref_l[3], bell_l[3];
+            const int chain_misses[3] = {0, 4, 8};
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            int32_t cur_tok = 3;
+            for (int step = 0; step < 3; ++step) {
+                eng.set_draft_misses(chain_misses[step]);
+                cur_tok = eng.draft(cur_tok, step, &ref_p[step]);
+                ref_chain[step] = cur_tok;
+                ref_l[step] = eng.read_logits();
+            }
+
+            unsetenv("STRATA_METAL_BELL");
+            eng.reset_counters();
+            cur_tok = 3;
+            for (int step = 0; step < 3; ++step) {
+                eng.set_draft_misses(chain_misses[step]);
+                cur_tok = eng.draft(cur_tok, step, &bell_p[step]);
+                bell_chain[step] = cur_tok;
+                bell_l[step] = eng.read_logits();
+                require(eng.last_used_bell && eng.bell_state_clean(),
+                        "chained draft doorbell step failed or left dirty bell state");
+                require(vec_close(bell_l[step], ref_l[step], 1e-4f) &&
+                            bell_chain[step] == ref_chain[step] &&
+                            std::fabs(bell_p[step] - ref_p[step]) < 1e-4f,
+                        "chained draft doorbell step diverged from reference");
+            }
+            require(eng.ahead_pos() == 0 && eng.ahead_tok() == 3,
+                    "chained draft did not preserve i==0 ahead_pos_/ahead_tok_");
+            require(eng.stats().gpu_experts == 12 && eng.stats().cpu_experts == 12,
+                    "chained 3-step draft doorbell cumulative expert stats mismatch");
+
+            // 3) Under-sized use_/recent_ (n_layer_ * n_expert_ only): il = n_layer_ bounds check prevents OOB write.
+            eng.shrink_use_and_recent_to_trunk();
+            eng.set_draft_misses(4);
+            float p_oob = 0.f;
+            const int32_t tok_oob = eng.draft(3, 0, &p_oob);
+            require(eng.last_used_bell && eng.bell_state_clean() && eng.all_trunk_use_zero(),
+                    "under-sized use_/recent_ bounds check failed on il=n_layer_");
+            require(std::isfinite(p_oob) && tok_oob >= 0 && tok_oob < DraftBellEngine::kVocab,
+                    "under-sized use_/recent_ draft produced invalid token/prob");
+            eng.restore_use_and_recent_full();
+
+            // 4) metal_bell_ring_layer() failure fallback: falls back cleanly to moe() with matching output.
+            eng.set_draft_misses(4);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            float p_fb_ref = 0.f;
+            const int32_t tok_fb_ref = eng.draft(7, 0, &p_fb_ref);
+            const auto logits_fb_ref = eng.read_logits();
+
+            unsetenv("STRATA_METAL_BELL");
+            eng.reset_draft_card();
+            eng.fail_route_card = true;
+            float p_fb = 0.f;
+            const int32_t tok_fb = eng.draft(7, 0, &p_fb);
+            require(!eng.last_used_bell && eng.bell_state_clean() && eng.draft_card_state() == 0,
+                    "metal_bell_ring_layer failure did not fall back cleanly");
+            require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_fb == tok_fb_ref,
+                    "metal_bell_ring_layer fallback output diverged from reference");
+            eng.fail_route_card = false;
+            eng.reset_draft_card();
+
+            // 5) Exception-safety: throw after draft_bell_pending_=true and bell_record_wait(2), before bell_serve().
+            //    DraftBellOff must call bell_unwind() so GPU never deadlocks, and subsequent draft() must succeed!
+            eng.set_draft_misses(4);
+            eng.throw_after_moe_card = true;
+            bool caught = false;
+            try {
+                float p_err = 0.f;
+                (void) eng.draft(7, 0, &p_err);
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            eng.throw_after_moe_card = false;
+            require(caught && eng.bell_state_clean(),
+                    "exception before bell_serve() did not unwind draft doorbell cleanly");
+
+            // Immediate normal draft() after unwind verifies shared event monotonicity and parity.
+            float p_after = 0.f;
+            const int32_t tok_after = eng.draft(7, 0, &p_after);
+            require(eng.last_used_bell && eng.bell_state_clean(),
+                    "draft doorbell did not recover cleanly after bell_unwind()");
+            require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_after == tok_fb_ref,
+                    "post-unwind draft doorbell output diverged from reference");
+        }
+        // Calm-swap 6.5 GiB ceiling, overflow-safe swap growth, rekeep/pool_reseed alignment,
+        // bounded pool_reseed fill budget, and opt-in --swap-adaptive trade throttling.
+        {
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            constexpr uint64_t total16 = 16 * kGiB;
+            constexpr uint64_t calm_ceil = (uint64_t(13) << 29);   // 6.5 GiB
+            const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+
+            // 1. metal_small_ram_avail_from_vm: calm swap < 6.5 GiB allows reclaimable; >= 6.5 GiB or wired+comp > 65% falls back.
+            const auto v_calm = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil - kMiB);
+            require(v_calm && *v_calm == 5 * kGiB, "calm swap < 6.5 GiB should use reclaimable host avail");
+            const auto v_ceil = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil);
+            require(v_ceil && *v_ceil == 800 * kMiB, "swap >= 6.5 GiB must fall back to conservative file-backed avail");
+            const auto v_comp = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 3 * kGiB, 5 * kGiB, 8 * kGiB, 0);
+            require(v_comp && *v_comp == 800 * kMiB, "wired + compressor > 65% must fall back to file-backed avail");
+
+            // 2. metal_small_ram_cap_for: calm static swap in [4, 6.5) GiB trims gently (<= 768 MiB); growing or >= 6.5 GiB trims aggressively.
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 3 * kGiB, false) == cap16, "swap < 4 GiB should keep 48% cap");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false) == cap16 - 512 * kMiB, "calm 5 GiB swap should trim 512 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, false) == cap16 - 768 * kMiB, "calm 6.5 GiB - 1 swap should cap trim at 768 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, false) == cap16 - 2 * kGiB, "swap == 6.5 GiB must enforce aggressive -2 GiB trim");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true) == cap16 - 2 * kGiB, "growing 5 GiB swap must enforce aggressive -2 GiB trim");
+
+            // 3. Overflow-safe metal_swap_is_growing().
+            const MemoryEngine::MetalVmStats vm_flat{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB, 5 * kGiB), "flat swap is not growing");
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB + 100 * kMiB, 5 * kGiB), "falling swap is not growing");
+            const MemoryEngine::MetalVmStats vm_jump{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 33 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_jump, 5 * kGiB, 5 * kGiB), "jump > 32 MiB must report growing");
+            const MemoryEngine::MetalVmStats vm_creep{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 129 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_creep, 5 * kGiB + 120 * kMiB, 5 * kGiB), "creep > 128 MiB above low must report growing");
+            const MemoryEngine::MetalVmStats vm_ovf{2 * kGiB, 2 * kGiB, 5 * kGiB, UINT64_MAX - 16, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_ovf, UINT64_MAX - 8, UINT64_MAX - 8), "overflow-safe swap growth check must not wrap");
+
+            // 4. metal_pool_reseed_allowed() + rekeep()/pool_reseed() alignment & bounded fill budget.
+            const char* reason = nullptr;
+            require(MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) && !reason,
+                    "calm 5 GiB swap with healthy RAM must allow pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(true, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "rekeep-shrunk") == 0, "rekeep-shrunk must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 900 * kMiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "low-ram") == 0, "low-ram must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_jump, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "swap-growing") == 0, "swap-growing must deny pool_reseed");
+            const MemoryEngine::MetalVmStats vm_ceil{2 * kGiB, 2 * kGiB, 5 * kGiB, calm_ceil, true};
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_ceil, calm_ceil, calm_ceil, &reason) &&
+                    std::strcmp(reason, "swap>=6.5GiB") == 0, "swap >= 6.5 GiB must deny pool_reseed");
+
+            // rekeep() + pool_reseed() end-to-end: calm 5.5 GiB swap allowed; wired+comp > 65% denied; backoff propagates; baseline untouched.
+            MemoryEngine rs;
+            rs.total_ram = total16;
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.set_swap_baseline(5500 * kMiB, 5500 * kMiB);
+            rs.small_host = 4000 * kMiB;
+            rs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            rs.call_rekeep();
+            require(!rs.rekeep_backed_off_flag(), "rekeep() must allow calm 5.5 GiB swap");
+            require(rs.swap_prev() == 5500 * kMiB && rs.swap_low() == 5500 * kMiB, "rekeep() must not mutate swap baseline");
+
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.mock_vm_stats = {2500 * kMiB, 8500 * kMiB, 5 * kGiB, 0, true};
+            rs.call_rekeep();
+            require(rs.rekeep_backed_off_flag(), "rekeep() must back off when wired + comp > 65%");
+            rs.call_pool_reseed();
+            require(rs.reseed_skips() == 1 && rs.current_prompt_rows() == 0, "pool_reseed() must skip after rekeep() backoff");
+
+            // Bounded fill budget: 4 slots x 1 MiB, floor = 1280 MiB, small_host = 1282 MiB -> fills == 2 (2 MiB).
+            MemoryEngine bf;
+            bf.total_ram = total16;
+            bf.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+            bf.host = 850 * kMiB;
+            bf.small_host = 1282 * kMiB;
+            bf.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            bf.call_pool_reseed();
+            require(bf.reseed_skips() == 0, "bounded calm-swap pool_reseed() must not skip");
+            require(bf.last_reseed_fills() == 2 && bf.last_reseed_bytes() == (size_t(2) << 20),
+                    "pool_reseed() must cap fill bytes so avail - fill_bytes >= host_min_free_bytes_");
+
+            // 4b. metal_mind_memory(): blocks growth under growing swap, swap >= 6.5 GiB, or wired+comp > 65%;
+            //     allows calm static mid-swap [2, 6.5) GiB recovery on 2nd non-growing sample; allows clean (< 2 GiB)
+            //     severe-underfill recovery on 1st sample; applies severe-swap ceiling (>= 6.5 GiB); shrinks immediately at target == 0.
+            {
+                MemoryEngine sw;
+                sw.total_ram = total16;
+                sw.policy_fixture();
+                const size_t dense_b = 2200 * kMiB;
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.host = 8 * kGiB;
+                sw.small_host = 8 * kGiB;
+
+                // Actively growing swap (+64 MiB/sample in [2, 6.5) GiB): growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2048 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "1st mid-swap sample must wait for calm confirmation");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2112 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap jumped +64 MiB");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2240 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap crept upward");
+
+                // Heavy swap (>= 6.5 GiB) even when flat: growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, calm_ceil, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap >= 6.5 GiB");
+
+                // Under wired + compressor > 65% (even with 0 swap): growth MUST be blocked!
+                const uint64_t limit65 = (total16 / 100) * 65 + ((total16 % 100) * 65) / 100;
+                sw.mock_vm_stats = {3 * kGiB, (limit65 - 3 * kGiB) + 1, 8 * kGiB, 0, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while wired + compressor > 65% RAM");
+
+                // Calm static mid-swap (3.5 GiB flat, wired+comp <= 65%): recovers on 2nd consecutive non-growing sample.
+                sw.set_swap_baseline(3500 * kMiB, 3500 * kMiB);
+                sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "calm static mid-swap must require 2 consecutive samples before growing");
+                require(sw.mind() && sw.resizes == 1 && sw.resized_to == cap16 - dense_b,
+                        "calm static mid-swap did not recover on 2nd consecutive non-growing sample");
+
+                // Clean Mac (swap < 2 GiB, wired + compressor <= 65%): severe underfill recovers on 1st sample!
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 512 * kMiB, true};
+                require(sw.mind() && sw.resizes == 2 && sw.resized_to == cap16 - dense_b,
+                        "clean 16 GiB Mac did not recover expert cache on 1st sample after pressure cleared");
+
+                // Severe swap (7.5 GiB): trims cap by 2 GiB -> shrinks cleanly once, then stays stable.
+                sw.mock_metal_used = dense_b + sw.resized_to;
+                sw.mock_vm_stats = {2500 * kMiB, 6500 * kMiB, 8 * kGiB, 7500 * kMiB, true};
+                const size_t expect_sw_target = (cap16 - 2 * kGiB) - dense_b;
+                require(sw.mind() && sw.resizes == 3 && sw.resized_to == expect_sw_target,
+                        "severe 7.5 GiB swap did not trim working-set cap smoothly");
+
+                // Target == 0 always shrinks immediately even if held < 512 MiB!
+                sw.set_cache_bytes(100 * kMiB);
+                sw.mock_metal_used = dense_b + 100 * kMiB;
+                sw.small_host = 0;
+                sw.host = 0;
+                require(sw.mind() && sw.resizes == 4 && sw.resized_to == 0,
+                        "target == 0 must shrink immediately even when held < 512 MiB");
+            }
+
+            // 5. adaptive_swap_trade_cap (--swap-adaptive): tiers, in_flight subtraction, overflow safety.
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 800 * kMiB, 1024 * kMiB, 0) == 0, "below floor must halt swaps");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 0) == 2, "below soft_mid must cap at 2");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 1) == 1, "in_flight must subtract from cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 2000 * kMiB, 1024 * kMiB, 0) == 6, "below soft_hi must cap at 6");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
+        }
+        {
+            // Metal partial-cache auto-window prediction and host-headroom clamping.
+            using strata::poly::Engine;
+            require(Engine::metal_auto_window(8, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 8 -> 2 (Qwen4/Qwen3.5)");
+            require(Engine::metal_auto_window(8, true, false, true) == 8,
+                    "metal_auto_window must keep 8 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 4 -> 2 (GLM5/Inkling2)");
+            require(Engine::metal_auto_window(4, true, false, true) == 4,
+                    "metal_auto_window must keep 4 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, false) == 4,
+                    "metal_auto_window must keep 4 when STRATA_AUTO_WINDOW=0");
+            require(Engine::metal_auto_window(8, false, true, true) == 8,
+                    "metal_auto_window must keep 8 when model has no recurrent state");
+            require(Engine::metal_auto_window(1, true, true, true) == 1,
+                    "metal_auto_window must never raise window 1");
+
+            MemoryEngine eng(true);
+            constexpr uint64_t GiB = uint64_t(1) << 30;
+            // Small-RAM 16 GiB balanced cap (48% = ~7.68 GiB): 6 GiB used + 4 GiB experts -> partial cache.
+            eng.total_ram = 16 * GiB;
+            eng.mock_metal_used = size_t(6) * GiB;
+            eng.configure_auto_window_fixture(4, size_t(350) << 20);  // ~4.1 GiB total experts > ~1.68 GiB room
+            require(eng.test_predict_partial_cache(),
+                    "16 GiB balanced Metal with 4 GiB experts > 1.68 GiB cap room should predict partial cache");
+            // Same experts with plenty of cap room on 64 GiB (no small_cap): tiny experts -> all cached.
+            eng.total_ram = 64 * GiB;
+            eng.host = 40 * GiB;
+            eng.mock_metal_used.reset();
+            eng.configure_auto_window_fixture(4, size_t(1) << 20);
+            require(!eng.test_predict_partial_cache(),
+                    "64 GiB Metal with 12 MiB experts and 40 GiB available should predict all-cached");
+            // > 24 GiB balanced Metal with tight live host headroom (4 GiB reserve leaves only 8 MiB < 12 MiB experts).
+            eng.host = 4 * GiB + (size_t(8) << 20);
+            require(eng.test_predict_partial_cache(),
+                    "64 GiB balanced Metal with tightened host headroom should predict partial cache");
+            eng.host = 40 * GiB;
+            // Explicit STRATA_GPU_EXPERTS cap below total experts -> partial cache; equal -> all cached.
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 2);
+            require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
+            require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
