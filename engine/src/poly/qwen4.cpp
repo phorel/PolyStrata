@@ -562,12 +562,42 @@ void Qwen4::load_geometry() {
             }
         }
         if (!ple_direct_) ple_table_ = table_bytes;
+        // The gather (dequant_tok in prepare_ple) reads random rows of this table, and the kernel's readahead drags
+        // in ~128 KiB per 4 KiB fault that is almost never touched: a 50,078-token read pulled 42 GiB from
+        // disk for the ~1 GiB of rows it needed, and layer ple_layer_'s turn — 94% of that read — waited 78 s
+        // on the faults.  MADV_RANDOM turns the readahead off for exactly this range; the rest of the
+        // mapping keeps its defaults.  Page alignment as in start_ple_warmer().  mmap path only: --ple-direct
+        // reads the table from disk and never maps it (ple_table_ stays null).
+#if defined(__linux__)
+        if (ple_table_) {
+            const uintptr_t a = (uintptr_t) ple_table_ & ~(uintptr_t) 4095;
+            const uintptr_t b = ((uintptr_t) (ple_table_ + payload) + 4095) & ~(uintptr_t) 4095;
+            const int r = b > a ? madvise((void*) a, b - a, MADV_RANDOM) : 0;
+            std::fprintf(stderr, "strata-poly: Qwen4 PLE table %zu MiB: madvise(MADV_RANDOM) %s\n", payload >> 20,
+                         r == 0 ? "applied" : "failed");
+        }
+#endif
         if (ple_gg_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
                          ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
                          (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : "mmap");
         }
         has_ple_ = true;
+        // The gather (dequant_tok in prepare_ple) reads random rows of a table larger than RAM, whose pages keep
+        // being evicted: the PLE turn's time is disk time, and its rate is the queue depth the rows fault at.
+        // The engine pool (8 threads) sits at the QD 8 ceiling — measured on this ecryptfs+NVMe box: 53K IOPS /
+        // 207 MB/s at QD 8, 79K at QD 16, 99K / 386 MB/s at QD 32.  A dedicated pool faults the gather at QD 32
+        // (the caller drains too: Workers(32) is 31 workers + this thread), roughly halving the turn's disk time.
+        // Idle workers sleep; STRATA_PLE_THREADS overrides the width.
+        {
+            int pt = 32;
+            if (const char* e = std::getenv("STRATA_PLE_THREADS")) {
+                const int v = std::atoi(e);
+                if (v > 0) pt = std::min(v, 256);
+            }
+            ple_workers_ = std::make_unique<Workers>(pt);
+            std::fprintf(stderr, "strata-poly: Qwen4 PLE gather pool: %d threads (STRATA_PLE_THREADS)\n", pt);
+        }
     } else if (!opt_.ple_gguf.empty()) {
         throw std::runtime_error("--ple-gguf: this model has no PLE n-gram table");
     }
@@ -2962,7 +2992,10 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
         }
     };
-    if (n >= 4 && workers_) workers_->run(n, dequant_tok);
+    // Fault the rows through the PLE pool's width (see load_geometry): the gather is disk-time, and the pool's
+    // queue depth is what sets the rate.  Falls back to the engine pool where no PLE pool was made.
+    Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
+    if (n >= 4 && gather) gather->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
 
     if (direct_dst || !upload_gpu) {
