@@ -647,6 +647,7 @@ private:
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
     float* ple_ro_in_ = nullptr;
     bool tree_en_ = false;
+    bool tree_force_ = false;
     float tree_temp_ = 1.0f;
     float tree_decay_ = 0.96f;
     int tree_width_ = 4;

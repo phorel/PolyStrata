@@ -59,12 +59,13 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
 /// with ml_out (n_head floats a token pair) each token's (max, sum) of its softmax is written there for merging.
 bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long long* at, int room, float* out,
              int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream,
-             bool whole = false, float* ml_out = nullptr);
+             bool whole = false, float* ml_out = nullptr, const uint16_t* tree_mask = nullptr);
 
 /// fdec_q8() over an fp16 cache (keys and vals, kv_heads * dim halves a row), read where it lies.
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
-              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
+              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr,
+              const uint16_t* tree_mask = nullptr);
 
 /// Parameters for ring-buffered / sliding-window HD=256 GQA decode attention with on-device `pos_dev`
 /// start-chunk derivation (Basalt 230c9405). Used by captured DMTP / DFlash2 draft graphs.
@@ -94,7 +95,8 @@ inline bool fdec_xor_ring_q8(const float*, Kvq8, Kvq8, const FdecRingParams&, in
     return false;
 }
 inline bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int,
-                       int, int, float, float*, size_t, void*, bool = false, float* = nullptr) {
+                       int, int, float, float*, size_t, void*, bool = false, float* = nullptr,
+                       const uint16_t* = nullptr) {
     return false;
 }
 #else
@@ -123,7 +125,8 @@ bool fdec_xor_ring_q8(const float* q, Kvq8 k_ring, Kvq8 v_ring, const FdecRingPa
 /// Opt-in XOR-swizzled Tensor Core decode over native unrotated NVFP4-G16 caches (`STRATA_POLY_FDEC_XOR=1`).
 bool fdec_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
                 const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale,
-                float* scratch, size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
+                float* scratch, size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr,
+                const uint16_t* tree_mask = nullptr);
 #endif
 
 }  // namespace strata::poly

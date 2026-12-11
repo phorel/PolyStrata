@@ -556,10 +556,12 @@ void Qwen4::load_geometry() {
         ro_verify_en_ = !(rv && rv[0] == '0');
 #if !defined(STRATA_USE_HIP)
         const char* tv = std::getenv("STRATA_POLY_TREE");
+        tree_force_ = (tv && tv[0] == '1');
         tree_en_ = !(tv && tv[0] == '0');
 #else
         const char* tv = std::getenv("STRATA_POLY_TREE");
-        tree_en_ = tv && tv[0] == '1';
+        tree_force_ = (tv && tv[0] == '1');
+        tree_en_ = tree_force_;
 #endif
         if (const char* e = std::getenv("STRATA_POLY_TREE_TEMP"); e && *e) tree_temp_ = std::strtof(e, nullptr);
         if (const char* e = std::getenv("STRATA_POLY_TREE_DECAY"); e && *e) tree_decay_ = std::strtof(e, nullptr);
@@ -2887,6 +2889,19 @@ void Qwen4::on_loaded() {
         }
     }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (tree_en_ && !tree_force_ && !all_cached()) {
+        std::string err;
+        if (df2_ && df2_->tree_mode()) {
+            df2_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+            (void) df2_->prepare(df2_->landing(), err);
+        }
+        if (dmtp_ && dmtp_->tree_mode()) {
+            dmtp_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+            (void) dmtp_->prepare(err);
+        }
+    }
+#endif
     if (has_ple_ && runs(ple_layer_)) start_ple_warmer();
 }
 
@@ -3311,8 +3326,13 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         float* ys[2] = {kraw_, v_};
         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     }
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
-                   nullptr, axes, sections_, at ? at + 1 : nullptr);
+    if (tree_verify_ && at) {
+        head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
+                            st_, sections_, at + 1);
+    } else {
+        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
+                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    }
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
         if (!pool) throw std::logic_error("Qwen4 BasinKV: missing current sequence pool");
@@ -4342,8 +4362,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     }
     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
 #endif
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    if (tree_verify_ && at) {
+        head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
+                            st_, sections_, at + 1);
+    } else {
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                       rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    }
     attn_store(B, S, pos, n, qkv_proj_done);
 
     const Kvq8 kq8 = q8 ? Kvq8{S.k_codes, S.k_scales, kv_rs_} : Kvq8{};
@@ -4358,30 +4383,48 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (tree_verify_ && d_tree_ && !use_qsa) {
-        const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
-        q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
-        bool ok_v3 = false;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-        if (q4_qsa_v3_enabled()) {
-            void* q8_dst = q_wo ? q8_ : nullptr;
-            float* out_dst = q_wo ? nullptr : att_;
-            ok_v3 = nvfp4_kv()
-                ? q4_qsa_attend_v3(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, S.k_nvfp4, S.v_nvfp4,
-                                   qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
-                                   head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst)
-                : q4_qsa_attend_v3(q_, kc, vc, kq8, vq8, nullptr, nullptr,
-                                   qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
-                                   head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst);
-            if (ok_v3) attn_gated_done = true;
-        }
-#endif
-        if (!ok_v3) {
+        // Fast path: reuse fdec_xor/fdec_kernel with 8-byte device tree mask (4x less KV BW than per-token QSA
+        // attend, zero sel_ids build, and 0-ULP identical arithmetic to AR & linear decode).
+        const uint16_t* tmask = d_tree_->mask;
+        bool ok_fdec = false;
+        if (fdec_) {
             if (nvfp4_kv()) {
-                q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
-                                    att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                ok_fdec = fdec_xor_enabled() &&
+                          fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                     n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
             } else {
-                q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
-                              att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                ok_fdec = q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                       attn_scale_, score_, score_floats_, st_, false, nullptr, tmask)
+                             : fdec_f16(q_, S.keys, S.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                        n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
+            }
+        }
+        if (!ok_fdec) {
+            const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
+            q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
+            bool ok_v3 = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (q4_qsa_v3_enabled()) {
+                void* q8_dst = q_wo ? q8_ : nullptr;
+                float* out_dst = q_wo ? nullptr : att_;
+                ok_v3 = nvfp4_kv()
+                    ? q4_qsa_attend_v3(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, S.k_nvfp4, S.v_nvfp4,
+                                       qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst)
+                    : q4_qsa_attend_v3(q_, kc, vc, kq8, vq8, nullptr, nullptr,
+                                       qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst);
+                if (ok_v3) attn_gated_done = true;
+            }
+#endif
+            if (!ok_v3) {
+                if (nvfp4_kv()) {
+                    q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                                        att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                } else {
+                    q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                                  att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                }
             }
         }
     } else
@@ -5566,9 +5609,12 @@ void Qwen4::alloc_ro_verify() {
                                             "QSA tree idx_kraw stash");
         }
         if ((df2_ && df2_->tree_mode()) || (dmtp_ && dmtp_->tree_mode())) {
+            int64_t show_lim = std::min<int64_t>(tree_dense_limit_, qsa_sel_cap_);
+            if (idx_top_k_ > 0) show_lim = std::min<int64_t>(show_lim, idx_top_k_);
             std::fprintf(stderr,
-                         "strata-poly: qwen4: Lattice-DDTree B<=%d active (temp=%.2f, decay=%.2f, width=%d, dense<=%lld)\n",
-                         opt_.window, tree_temp_, tree_decay_, tree_width_, (long long) tree_dense_limit_);
+                         "strata-poly: qwen4: Lattice-DDTree B<=%d ready (temp=%.2f, decay=%.2f, width=%d, dense<=%lld%s)\n",
+                         opt_.window, tree_temp_, tree_decay_, tree_width_, (long long) show_lim,
+                         tree_force_ ? ", forced" : ", all-cached");
         }
     }
 }
@@ -5592,8 +5638,10 @@ bool Qwen4::tree_verify_supported() const {
 bool Qwen4::tree_verify_active(int t) const {
     if (!tree_verify_supported() || t < 2 || t > 8 || rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
         return false;
+    if (!tree_force_ && !all_cached()) return false;
     if (qsa_sel_cap_ <= 0) return false;
-    const int64_t lim = std::min<int64_t>(tree_dense_limit_, qsa_sel_cap_);
+    int64_t lim = std::min<int64_t>(tree_dense_limit_, qsa_sel_cap_);
+    if (idx_top_k_ > 0) lim = std::min<int64_t>(lim, idx_top_k_);
     return pos_ + t <= lim;
 }
 

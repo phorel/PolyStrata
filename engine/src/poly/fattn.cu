@@ -362,7 +362,8 @@ __global__ void __launch_bounds__(kDecWarps * WARP_SIZE)
 fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint16_t* __restrict__ ks,
             const void* __restrict__ vc, const uint16_t* __restrict__ vs, long long pos,
             const long long* __restrict__ at, int first, int tokens, int total_tokens, bool whole, int n_head,
-            int kv_heads, float scale, float* __restrict__ part, float* __restrict__ ml, size_t rs, int keys) {
+            int kv_heads, float scale, float* __restrict__ part, float* __restrict__ ml, size_t rs, int keys,
+            const uint16_t* __restrict__ tree_mask) {
     constexpr int Q = MT * 16, QS = kD + 8, PS = kTile + 8;
     __shared__ __align__(16) half Qs[Q * QS];
     __shared__ __align__(16) half Ps[Q * PS];
@@ -491,7 +492,11 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
                         const long long key = tb + 16 * w + 8 * nt + 2 * t + j;
                         float& x = s[mt][nt][2 * r + j];
                         const long long tok_last = whole ? last : (p0 + tok);
-                        x = tok < tokens && key <= tok_last ? x * scale : -INFINITY;
+                        bool ok = tok < tokens && key <= tok_last;
+                        if (ok && tree_mask && key >= base_pos) {
+                            ok = ((tree_mask[first + tok] >> (int) (key - base_pos)) & 1u) != 0;
+                        }
+                        x = ok ? x * scale : -INFINITY;
                         mx = fmaxf(mx, x);
                     }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -821,7 +826,8 @@ template <int KV_MODE, int NTL, int Group>
 __global__ void __launch_bounds__(128, 2)
 fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const void* vc, const uint16_t* vs_ptr,
                 long long pos, const long long* at, int first, int tokens, int total_tokens, bool whole, int n_head,
-                int kv_heads, float scale_log2, float* part, float* ml, size_t rs, int keys) {
+                int kv_heads, float scale_log2, float* part, float* ml, size_t rs, int keys,
+                const uint16_t* __restrict__ tree_mask) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool kDyn = (NTL == 2);
     constexpr int LD = kDyn ? kD : (kD + 8);
@@ -992,14 +998,20 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
                     }
                 }
                 const int ia = 16 * j + g, ib = ia + 8;
+                const uint16_t ma = (tree_mask && (ia / Group) < tokens) ? tree_mask[first + (ia / Group)] : 0xffffu;
+                const uint16_t mb = (tree_mask && (ib / Group) < tokens) ? tree_mask[first + (ib / Group)] : 0xffffu;
                 float mxa = NEG, mxb = NEG;
 #pragma unroll
                 for (int nc = 0; nc < kXorChunk / 8; ++nc) {
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const long long key = c0 + nc * 8 + 2 * c + e;
-                        s[nc][e] = (key < rhi[ia]) ? (s[nc][e] * scale_log2) : NEG;
-                        s[nc][2 + e] = (key < rhi[ib]) ? (s[nc][2 + e] * scale_log2) : NEG;
+                        const bool oka =
+                            (key < rhi[ia]) && (!tree_mask || key < base_pos || ((ma >> (int) (key - base_pos)) & 1u));
+                        const bool okb =
+                            (key < rhi[ib]) && (!tree_mask || key < base_pos || ((mb >> (int) (key - base_pos)) & 1u));
+                        s[nc][e] = oka ? (s[nc][e] * scale_log2) : NEG;
+                        s[nc][2 + e] = okb ? (s[nc][2 + e] * scale_log2) : NEG;
                         mxa = fmaxf(mxa, s[nc][e]);
                         mxb = fmaxf(mxb, s[nc][2 + e]);
                     }
@@ -1085,7 +1097,10 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
             if (c0 < tile_hi[0]) {
                 for (int i = warp; i < R; i += 4) {
                     const long long key = c0 + lane;
-                    const float sv = (key < rhi[i]) ? (st_smem.ss[i][lane] * scale_log2) : NEG;
+                    const uint16_t mi = (tree_mask && (i / Group) < tokens) ? tree_mask[first + (i / Group)] : 0xffffu;
+                    const bool oki =
+                        (key < rhi[i]) && (!tree_mask || key < base_pos || ((mi >> (int) (key - base_pos)) & 1u));
+                    const float sv = oki ? (st_smem.ss[i][lane] * scale_log2) : NEG;
                     float mx = sv;
 #pragma unroll
                     for (int o_s = 16; o_s > 0; o_s >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o_s));
@@ -1776,7 +1791,7 @@ template <int KV_MODE, int Group>
 bool run_dec_xor(const float* q, const void* kc, const uint16_t* ks_ptr, const void* vc, const uint16_t* vs_ptr,
                  int64_t pos, int n, const long long* at, int room, float* out, int dim, int n_head, int kv_heads,
                  float scale, float* scratch, size_t scratch_floats, void* stream, bool whole, float* ml_out,
-                 size_t rs = 0) {
+                 size_t rs = 0, const uint16_t* tree_mask = nullptr) {
     const int rows = (int) (at ? room : pos + n);
     if (n <= 0 || rows <= 0 || !kc || !vc || !fdec_fits(dim, n_head, kv_heads, rows, scratch_floats)) return false;
     int dev = 0;
@@ -1800,12 +1815,12 @@ bool run_dec_xor(const float* q, const void* kc, const uint16_t* ks_ptr, const v
             if (!ensure_fdec_xor_attr<KV_MODE, 1, Group>(dev)) return false;
             strata::kernels::launch_pdl(fdec_xor_kernel<KV_MODE, 1, Group>, blocks, dim3(128), 0, s,
                                         q, kc, ks_ptr, vc, vs_ptr, (long long) pos, at, first, c, n, whole, n_head,
-                                        kv_heads, scale_log2, scratch, ml, rs, keys);
+                                        kv_heads, scale_log2, scratch, ml, rs, keys, tree_mask);
         } else {
             if (!ensure_fdec_xor_attr<KV_MODE, 2, Group>(dev)) return false;
             strata::kernels::launch_pdl(fdec_xor_kernel<KV_MODE, 2, Group>, blocks, dim3(128), sizeof(FdecXorDynSmem), s,
                                         q, kc, ks_ptr, vc, vs_ptr, (long long) pos, at, first, c, n, whole, n_head,
-                                        kv_heads, scale_log2, scratch, ml, rs, keys);
+                                        kv_heads, scale_log2, scratch, ml, rs, keys, tree_mask);
         }
         strata::kernels::launch_pdl(fdec_xor_merge_kernel<Group>, dim3(n_head, c), dim3(kD), 0, s,
                                     scratch, ml, out, (long long) pos, at, first, n, whole, n_head, kv_heads, ml_out,
@@ -1818,10 +1833,11 @@ bool run_dec_xor(const float* q, const void* kc, const uint16_t* ks_ptr, const v
 template <bool F16, int Group>
 bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs, int64_t pos, int n,
              const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
-             size_t scratch_floats, void* stream, bool whole, float* ml_out, size_t rs = 0) {
+             size_t scratch_floats, void* stream, bool whole, float* ml_out, size_t rs = 0,
+             const uint16_t* tree_mask = nullptr) {
     if (fdec_xor_is_on()) {
         if (run_dec_xor<F16 ? 0 : 1, Group>(q, kc, ks, vc, vs, pos, n, at, room, out, dim, n_head, kv_heads, scale,
-                                            scratch, scratch_floats, stream, whole, ml_out, rs)) {
+                                            scratch, scratch_floats, stream, whole, ml_out, rs, tree_mask)) {
             return true;
         }
     }
@@ -1837,7 +1853,7 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
         const dim3 blocks(splits, kv_heads);
         const auto kernel = c * Group <= 16 ? fdec_kernel<1, F16, Group> : fdec_kernel<2, F16, Group>;
         kernel<<<blocks, kDecWarps * WARP_SIZE, 0, s>>>(q, kc, ks, vc, vs, (long long) pos, at, first, c, n, whole,
-                                                        n_head, kv_heads, scale, scratch, ml, rs, keys);
+                                                        n_head, kv_heads, scale, scratch, ml, rs, keys, tree_mask);
         fdec_merge_kernel<Group><<<dim3(n_head, c), kD, 0, s>>>(scratch, ml, out, (long long) pos, at, first, n, whole,
                                                                 n_head, kv_heads, ml_out, keys);
     }
@@ -1849,24 +1865,26 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
 
 bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long long* at, int room, float* out,
              int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream,
-             bool whole, float* ml_out) {
+             bool whole, float* ml_out, const uint16_t* tree_mask) {
     // the keys' and the values' rows are one stride apart: a layout either interleaves both or neither
     return kq8.scales && vq8.scales && kq8.rs == vq8.rs &&
            (n_head == 16 * kv_heads
                 ? run_dec<false, 16>(q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, pos, n, at, room, out, dim,
-                                     n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs)
+                                     n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs,
+                                     tree_mask)
                 : run_dec<false, 8>(q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, pos, n, at, room, out, dim,
-                                    n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs));
+                                    n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs,
+                                    tree_mask));
 }
 
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
-              size_t scratch_floats, void* stream, bool whole, float* ml_out) {
+              size_t scratch_floats, void* stream, bool whole, float* ml_out, const uint16_t* tree_mask) {
     return n_head == 16 * kv_heads
                ? run_dec<true, 16>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
-                                  scale, scratch, scratch_floats, stream, whole, ml_out)
+                                  scale, scratch, scratch_floats, stream, whole, ml_out, 0, tree_mask)
                : run_dec<true, 8>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
-                                 scale, scratch, scratch_floats, stream, whole, ml_out);
+                                 scale, scratch, scratch_floats, stream, whole, ml_out, 0, tree_mask);
 }
 
 bool fdec_xor_enabled() { return fdec_xor_is_on(); }
@@ -1950,13 +1968,14 @@ bool fdec_xor_ring_q8(const float* q, Kvq8 k_ring, Kvq8 v_ring, const FdecRingPa
 
 bool fdec_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
                 const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale,
-                float* scratch, size_t scratch_floats, void* stream, bool whole, float* ml_out) {
+                float* scratch, size_t scratch_floats, void* stream, bool whole, float* ml_out,
+                const uint16_t* tree_mask) {
     if (!fdec_xor_is_on() || !k_nvfp4 || !v_nvfp4) return false;
     return n_head == 16 * kv_heads
                ? run_dec_xor<2, 16>(q, k_nvfp4, nullptr, v_nvfp4, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
-                                    scale, scratch, scratch_floats, stream, whole, ml_out)
+                                    scale, scratch, scratch_floats, stream, whole, ml_out, 0, tree_mask)
                : run_dec_xor<2, 8>(q, k_nvfp4, nullptr, v_nvfp4, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
-                                   scale, scratch, scratch_floats, stream, whole, ml_out);
+                                   scale, scratch, scratch_floats, stream, whole, ml_out, 0, tree_mask);
 }
 
 #else
@@ -1984,17 +2003,17 @@ bool fdec_xor_ring_q8(const float*, Kvq8, Kvq8, const FdecRingParams&, int, int,
 }
 
 bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int, int,
-                int, float, float*, size_t, void*, bool, float*) {
+                int, float, float*, size_t, void*, bool, float*, const uint16_t*) {
     return false;
 }
 
 bool fdec_q8(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*, int, int, int, float, float*, size_t,
-             void*, bool, float*) {
+             void*, bool, float*, const uint16_t*) {
     return false;
 }
 
 bool fdec_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, const long long*, int, float*, int, int, int,
-              float, float*, size_t, void*, bool, float*) {
+              float, float*, size_t, void*, bool, float*, const uint16_t*) {
     return false;
 }
 
