@@ -2339,13 +2339,15 @@ class StrataEngine:
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1` for this request. A request's `cvec` (if given) wins; otherwise the global web toggle is used.
-        The old name `experimental_speed_projection` is still read as an alias for `cvec`."""
+        The engine defaults to `cvec=1` when absent, so the default enabled state omits the key to keep the wire
+        protocol byte-identical when no override is active. The old name `experimental_speed_projection` is still
+        read as an alias for `cvec`."""
         on = sampling.get("cvec")
         if on is None:
             on = sampling.get("experimental_speed_projection")
         if isinstance(on, bool):
             return f" cvec={int(on)}"
-        return " cvec=1" if CVEC_STATE["enabled"] else " cvec=0"
+        return "" if CVEC_STATE["enabled"] else " cvec=0"
 
     def turn_key(self, ids) -> str:
         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
@@ -3271,7 +3273,7 @@ class StrataEngine:
             cancel._strata_prompt_bytes = prompt_bytes
         # cvec batch gate: requests with a different cvec value decode in separate batches. Wait for a matching
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
-        my_cvec = 1 if " cvec=1" in keys0 else 0
+        my_cvec = 0 if " cvec=0" in keys0 else 1
         with self.slot_cv:
             self._cvec_next_id += 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
