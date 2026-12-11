@@ -18,6 +18,23 @@ namespace strata::poly {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream);
 
+#if defined(STRATA_GPU_SYCL)
+/// The byte offset of the halves Mmq::quantize() writes in its buffer for rows x cols.
+size_t mmq_halves_at(int64_t rows, int64_t cols);
+/// q4_gr_norm_quant() without Q8_1, xn also written as Mmq::quantize(xn, ...) of rows x (hc * n_embd) writes it into mq
+/// (the same halves), for the prompt's product of xn.  With inv: xn's floats are not written, each row's 1 / rms goes to
+/// inv[row * hc + stream] for q4_gr_gate_mean_r().
+void q4_gr_norm_half(const float* r, const float* w_norm, float* xn, void* mq, int n_embd, int hc, int rows, float eps,
+                     void* stream, float* inv = nullptr);
+/// q4_gr_write_norm_quant() the same way.
+void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_inject, const float* w_norm, float* xn,
+                           void* mq, int n_embd, int hc, int rows, float eps, void* stream, float* inv = nullptr);
+/// q4_gr_gate_mean_quant() with xn made again from r, the norm's inv and w_norm (r * inv * w_norm, gr_norm's products):
+/// the same values as from the xn q4_gr_norm_half() would have written.  4 streams.
+void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, const float* gate, float* mixed,
+                       void* mixed_xq, int n_embd, int hc, int rows, void* stream);
+#endif
+
 /// Residual scatter write in place on r [rows, hc * n_embd]:
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,

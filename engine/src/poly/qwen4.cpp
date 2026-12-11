@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,6 +55,16 @@
 
 namespace strata::poly {
 namespace {
+#if defined(STRATA_GPU_SYCL)
+// layer_tail()'s deferred FFN residual write for a prompt batch (on unless STRATA_SYCL_Q4_DEFER_GR=0)
+bool q4_sycl_defer_gr() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_Q4_DEFER_GR");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+#endif
 
 constexpr int kConv = 4;
 constexpr float kMinWeightSum = 6.103515625e-5f;
@@ -2289,6 +2300,9 @@ void Qwen4::assign_scratch() {
     // GR buffers (kept outside recurrent/attention union; gr_xn_ >= 2*hc_dim_ for MTP eh_concat even at buf_rows_==1)
     gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
     gr_gate_ = fbuf(n * (size_t) hc_dim_);
+#if defined(STRATA_GPU_SYCL)
+    gr_inv_ = fbuf(n * (size_t) hc_);
+#endif
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
@@ -2653,7 +2667,8 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 
 // ---- Fused Gated Residual ----
 
-void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n) {
+void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                      const float* r_xn) {
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
         return mat_uses_q8_1(d, n);
@@ -2722,6 +2737,14 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 #endif
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+#if defined(STRATA_GPU_SYCL)
+    if (r_xn) {
+        q4_gr_gate_mean_r(r_xn, gr_inv_, fp(w.norm), gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+        return;
+    }
+#else
+    (void) r_xn;
+#endif
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
 
@@ -2851,6 +2874,16 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
+#if defined(STRATA_GPU_SYCL)
+    if (const int ht = gr_half_type(w_first, n); ht >= 0) {   // the norm writes xn's halves for the products of xn
+        SameX same(*this);
+        const bool no_xn = gr_no_xn(w);
+        q4_gr_norm_half(r_in, fp(w.norm), gr_xn_, mqx_, n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        hold_x(gr_xn_, hc_dim_, n, ht);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_in : nullptr);
+        return;
+    }
+#endif
     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
 }
@@ -2894,10 +2927,46 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
+#if defined(STRATA_GPU_SYCL)
+    if (const int ht = gr_half_type(w_first, n); ht >= 0) {
+        SameX same(*this);
+        const bool no_xn = gr_no_xn(w);
+        q4_gr_write_norm_half(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, mqx_, n_embd_, hc_, n, rms_eps_, st_,
+                              no_xn ? gr_inv_ : nullptr);
+        hold_x(gr_xn_, hc_dim_, n, ht);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr);
+        return;
+    }
+#endif
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
                            n_embd_, hc_, n, rms_eps_, st_);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
 }
+
+#if defined(STRATA_GPU_SYCL)
+// The type of a prompt's first GR product when lin() would quantize xn whole into mqx_ for it (Mmq, no guard), the
+// norm writing those halves instead (STRATA_SYCL_QUANTIZE_ONCE=0: never); else -1
+int Qwen4::gr_half_type(const Dev& w, int n) const {
+    const int t = (int) w.type;
+    if (!quantize_once() || !mmq_ || !mqx_ || n < kStageRows || !w.p || w.type == kTypeF32 || w.type == kTypeBF16)
+        return -1;
+    if (w.n_in != hc_dim_ || hc_dim_ % 32 != 0 || !Mmq::fits(t, w.n_out, w.n_in) || (half_sum_guard_ && Mmq::half_sums(t)))
+        return -1;
+    if (mmq_halves_at(n, hc_dim_) + (size_t) n * (size_t) hc_dim_ * 2 > mqx_bytes_) return -1;
+    return t;
+}
+
+// With xn's halves held for its product (gr_half_type()), whether the gate mean is the only reader of xn's floats: the
+// inject merged into down_inject (or none, one product of xn), 4 streams, and STRATA_SYCL_Q4_GR_NO_XN not 0.  Then the
+// norm writes each row's 1 / rms in place of xn and the gate mean makes xn's values again from r (the same products).
+bool Qwen4::gr_no_xn(const GrWeights& w) const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_Q4_GR_NO_XN");
+        return !(v && v[0] == '0');
+    }();
+    return on && !w.inject.p && hc_ == 4 && gr_inv_;
+}
+#endif
 
 // ---- PLE N-gram Engram (blk.1) ----
 
@@ -3817,6 +3886,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 
     float* proj = proj_;
     float* z = z_;
+    std::optional<SameX> same;   // the projections of xn_ below (the splits write proj_, z_, beta_ and alpha_ only)
+    same.emplace(*this);
     float* alpha = alpha_;
     float* beta = beta_;
     if (B.wqkv_gate.p && B.beta_alpha.p) {
@@ -3873,6 +3944,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             q4_split_2d(beta_alpha_, beta_, alpha_, v_heads_, v_heads_, n, st_);
         }
     }
+    same.reset();
 
     if (rows_of_) {
 #if !defined(STRATA_GPU_METAL)
@@ -5605,6 +5677,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     }
 
     if (!qkv_proj_done) {
+        SameX same(*this);
         if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
         const Dev* ws2[2] = {&B.wk, &B.wv};
         float* ys2[2] = {kraw_, v_};
@@ -6063,6 +6136,17 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     }
 #else
+#if defined(STRATA_GPU_SYCL)
+    // A prompt batch's FFN residual write waits for the next layer's hc_attn gr_read_after_write, as Metal's whole-pass
+    // recording does: its norm kernel adds the same fma(block_out, 2 sigmoid(inject / hc), r) before it reads the row,
+    // so r_ has the same bits and a whole r_ round trip a layer is saved.  STRATA_SYCL_Q4_DEFER_GR=0: write it here.
+    if (!moe_left_ && n >= kStageRows && q4_sycl_defer_gr() && !loop_on() && !opt_.dump && il + 1 < hi_ &&
+        !blocks_[(size_t) (il + 1)].has_ple &&
+        !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)) {
+        gr_deferred_write_ = true;
+        return;
+    }
+#endif
     if (std::exchange(moe_left_, false)) {
         float* tap_dst = nullptr;
         int64_t tap_stride = 0;

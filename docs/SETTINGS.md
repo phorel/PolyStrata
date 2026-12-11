@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (462)
+## Switches you can turn on (465)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -307,7 +307,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_CACHE_ROWS` | number | NVIDIA and AMD | [qwen4.md](models/qwen4.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_PLE_DIRECT` | on / off | NVIDIA and AMD | [MAC.md](MAC.md) |
+| `STRATA_PLE_DIRECT` | on / off | NVIDIA and AMD | [INTEL.md](INTEL.md), [MAC.md](MAC.md) |
 | `STRATA_POLY_BATCH_MTP_CAP` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_BELL_CAP` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_CONV_DISK_DIR` | on / off | NVIDIA and AMD | - |
@@ -455,6 +455,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SWAP_HALF` | number | NVIDIA and AMD | - |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_MOE_HALF` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_GDN_CHUNK` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_PATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_TAIL_RENORM` | on / off | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_TMAC_ISA` | on / off | NVIDIA and AMD | - |
@@ -480,7 +483,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (195)
+## Switches that go back to earlier behaviour (203)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -596,7 +599,7 @@ version made it the default.
 | `STRATA_POLY_FDEC_XOR` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_FULL_GRAPH` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GDN_PROMPT` | on / off | NVIDIA and AMD | - | - |
-| `STRATA_POLY_GR_FAST` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_GR_FAST` | on / off | NVIDIA and AMD, Intel Arc | - | - |
 | `STRATA_POLY_GR_FUSED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_HIP_GROUPED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_MIRROR_LENT` | on / off | NVIDIA | - | [inkling.md](models/inkling.md) |
@@ -659,6 +662,7 @@ version made it the default.
 | `STRATA_SYCL_EXIT_DRAIN` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GDN_CHUNK` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_GEMV_SG` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GRAPHS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_IQ4_LOOKUP` | number | Intel Arc | - | - |
 | `STRATA_SYCL_IQ4_PAIR_REUSE` | on / off | Intel Arc | - | - |
@@ -666,11 +670,18 @@ version made it the default.
 | `STRATA_SYCL_MMQ_DENSE` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_MMQ_F16` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_MMQ_PARTS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_MMQ_PRE` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_MMQ_SWIGLU` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_MMQ_XMX` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_MMQ_XMX_REG` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q2_WORD_EXPAND` | on / off | Intel Arc | - | - |
+| `STRATA_SYCL_Q4_ATTN_VAHEAD` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_DEFER_GR` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_GDN_COLS` | number | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_GR_NO_XN` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QSA_CHUNK_DOWN` | on / off | Intel Arc | - | - |
 | `STRATA_SYCL_QSA_VALUE8_K8_VEC` | on / off | Intel Arc | - | - |
+| `STRATA_SYCL_QUANTIZE_ONCE` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
 | `STRATA_TOPK_SAMPLE` | number | NVIDIA and AMD | - | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_TOPK_SPLIT` | number | NVIDIA and AMD | - | [DETAILS.md](DETAILS.md) |
 | `STRATA_TOPK_STREAM` | on / off | NVIDIA and AMD, Intel Arc | - | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |

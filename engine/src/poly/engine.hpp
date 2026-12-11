@@ -196,10 +196,16 @@ struct Options {
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
                                   ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). Metal only.
-    int ple_direct = 0;           ///< 1 = --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
-                                  ///< disk through the Direct row reader (the Flash Next engine's own, F_NOCACHE
-                                  ///< on macOS); 0 (default, --ple-mmap) = the table is mapped on host, as before;
-                                  ///< -1 = auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB
+    /// 1 = --ple-direct: a qwen4exp PLE n-gram table read row by row from disk through the Direct row reader (the
+    /// Flash Next engine's own, F_NOCACHE on macOS); 0 (--ple-mmap) = the table is mapped on host, as before; -1 =
+    /// auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB.  0 is the default, 1 on SYCL: mapped,
+    /// the table's speed there followed how much of its 10.7 GB the page cache kept (an Arc B390 4K prompt at 628 to
+    /// 1185 tokens/s mapped, 1120 to 1175 direct, the same logits bits).
+#if defined(STRATA_GPU_SYCL)
+    int ple_direct = 1;
+#else
+    int ple_direct = 0;
+#endif
     std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
                                   ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
@@ -1380,6 +1386,26 @@ protected:
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
+    /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
+    /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
+    struct SameX {
+        Engine& e;
+        explicit SameX(Engine& en) : e(en) {
+            if (e.same_x_++ == 0) e.held_x_ = nullptr;
+        }
+        ~SameX() {
+            if (--e.same_x_ == 0) e.held_x_ = nullptr;
+        }
+        SameX(const SameX&) = delete;
+        SameX& operator=(const SameX&) = delete;
+    };
+    static bool quantize_once();
+    /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
+    void hold_x(const float* x, int64_t cols, int n, int type) {
+        if (same_x_ == 0) return;
+        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
+    }
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
@@ -2144,6 +2170,10 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    int same_x_ = 0;                                        ///< SameX scopes open
+    const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
+    int64_t held_cols_ = 0;
+    int held_n_ = 0, held_type_ = -1;
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...

@@ -438,4 +438,12 @@ void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
     strata::sycl_dev::q(stream).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { out[i] = strata::sycl_dev::bf16_to_float(w[i]); });
 }
 
+// n IEEE FP16 values as floats (an FP16 rollback snapshot's restore; exact)
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
+    if (!n) return;
+    strata::sycl_dev::q(stream).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        out[i] = float(sycl::bit_cast<sycl::half>(w[i]));
+    });
+}
+
 }  // namespace strata::poly

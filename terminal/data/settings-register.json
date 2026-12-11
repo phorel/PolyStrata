@@ -1917,9 +1917,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:573",
-    "docs/INTEL.md:673",
-    "docs/INTEL.md:674"
+    "docs/INTEL.md:653",
+    "docs/INTEL.md:753",
+    "docs/INTEL.md:754"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -2008,7 +2008,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8431,
+     "line": 8675,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2116,7 +2116,8 @@
    "name": "STRATA_B6_MMVQ_ROWS",
    "backends": [
     "cuda",
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
@@ -2127,8 +2128,14 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 713,
+     "line": 746,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 521,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -2618,7 +2625,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4599,
+     "line": 4734,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2745,7 +2752,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4616,
+     "line": 4751,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2778,7 +2785,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4625,
+     "line": 4760,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3402,7 +3409,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8470,
+     "line": 8714,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3929,7 +3936,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14324,
+     "line": 14597,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4013,7 +4020,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8773,
+     "line": 9018,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4289,7 +4296,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:217",
-    "docs/INTEL.md:562"
+    "docs/INTEL.md:642"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -4343,7 +4350,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8630,
+     "line": 8875,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5305,7 +5312,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:635",
-    "docs/INTEL.md:579",
+    "docs/INTEL.md:659",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -5715,7 +5722,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5138,
+     "line": 5357,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7856,7 +7863,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4642,
+     "line": 4777,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9412,7 +9419,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:575"
+    "docs/INTEL.md:655"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -9734,7 +9741,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2363,
+     "line": 2474,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9780,7 +9787,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2367,
+     "line": 2478,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10147,7 +10154,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:569"
+    "docs/INTEL.md:649"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -10419,7 +10426,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8157,
+     "line": 8401,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10439,7 +10446,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:563",
-    "docs/BASINKV.md:155",
+    "docs/BASINKV.md:156",
     "docs/COMMUNITY_BENCHMARKS.md:70",
     "docs/DETAILS.md:1127",
     "docs/GLM.md:284",
@@ -10447,7 +10454,8 @@
     "docs/Q8_KV.md:393",
     "docs/RADEON_PRO_5500M.md:67",
     "docs/bench-results/2026-12-04-community-rtx-a5000-laptop-qwen4-dflash2-vs-mtp/README.md:146",
-    "docs/models/inkling.md:433"
+    "docs/models/inkling.md:433",
+    "docs/models/qwen4.md:332"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -11248,7 +11256,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:488",
+    "docs/INTEL.md:568",
     "docs/RADEON_780M.md:84",
     "docs/STRIX_HALO.md:111"
    ],
@@ -11292,7 +11300,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:488"
+    "docs/INTEL.md:568"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -11437,7 +11445,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:652"
+    "docs/INTEL.md:732"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -12152,9 +12160,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:271",
-    "docs/INTEL.md:560",
-    "docs/INTEL.md:657",
-    "docs/INTEL.md:671"
+    "docs/INTEL.md:640",
+    "docs/INTEL.md:737",
+    "docs/INTEL.md:751"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -12904,25 +12912,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8163,
+     "line": 8407,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4538,
+     "line": 4821,
      "backend": "cuda-hip",
      "fn": "cap_env"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4614,
+     "line": 4897,
      "backend": "cuda-hip",
      "fn": "cap_env"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4710,
+     "line": 4993,
      "backend": "cuda-hip",
      "fn": "cap_env"
     }
@@ -12942,9 +12950,10 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:532",
-    "docs/BASINKV.md:155",
+    "docs/BASINKV.md:156",
     "docs/models/inkling.md:552",
-    "docs/models/inkling.md:559"
+    "docs/models/inkling.md:559",
+    "docs/models/qwen4.md:332"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -12965,7 +12974,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7826,
+     "line": 8070,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12998,7 +13007,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7833,
+     "line": 8077,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13031,7 +13040,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7819,
+     "line": 8063,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17099,7 +17108,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:440"
+    "docs/INTEL.md:442"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -17527,7 +17536,7 @@
     },
     {
      "file": "engine/sycl/src/poly/inkling_attend.cpp",
-     "line": 976,
+     "line": 974,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -17541,7 +17550,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:439"
+    "docs/INTEL.md:441"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -18577,7 +18586,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:574"
+    "docs/INTEL.md:654"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -21193,8 +21202,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:219",
-    "docs/INTEL.md:547",
-    "docs/INTEL.md:567",
+    "docs/INTEL.md:627",
+    "docs/INTEL.md:647",
     "docs/INTEL_ARC.md:200"
    ],
    "first_commit": "4106d1a7c1",
@@ -22188,7 +22197,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13264,
+     "line": 13537,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22221,7 +22230,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13175,
+     "line": 13448,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22254,7 +22263,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13187,
+     "line": 13460,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22287,13 +22296,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13164,
+     "line": 13437,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13270,
+     "line": 13543,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22427,13 +22436,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13049,
+     "line": 13322,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 6709,
+     "line": 7280,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -22472,7 +22481,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 177,
+     "line": 190,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22538,7 +22547,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1609,
+     "line": 1642,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22861,7 +22870,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1654,
+     "line": 1687,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22968,7 +22977,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13072,
+     "line": 13345,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -23211,7 +23220,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19340,
+     "line": 19652,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23244,7 +23253,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 152,
+     "line": 165,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23392,7 +23401,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2714,
+     "line": 2719,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23999,7 +24008,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 3408,
+     "line": 3641,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24470,7 +24479,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 160,
+     "line": 173,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -24511,7 +24520,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 168,
+     "line": 181,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24665,7 +24674,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8107,
+     "line": 8351,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25614,7 +25623,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15269,
+     "line": 15542,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25686,7 +25695,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8015,
+     "line": 8259,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25721,7 +25730,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8105,
+     "line": 8349,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25754,7 +25763,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8014,
+     "line": 8258,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26054,7 +26063,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8009,
+     "line": 8253,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -26136,7 +26145,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19779,
+     "line": 20091,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26169,7 +26178,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7982,
+     "line": 8226,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -26370,8 +26379,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:134",
-    "docs/INTEL.md:556",
-    "docs/INTEL.md:567",
+    "docs/INTEL.md:636",
+    "docs/INTEL.md:647",
     "docs/INTEL_ARC.md:69",
     "docs/INTEL_ARC.md:152",
     "docs/INTEL_ARC.md:200",
@@ -26935,7 +26944,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:570"
+    "docs/INTEL.md:650"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -27311,7 +27320,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:571"
+    "docs/INTEL.md:651"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -27598,7 +27607,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:570"
+    "docs/INTEL.md:650"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -29965,7 +29974,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 505,
+     "line": 507,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -35165,8 +35174,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:273",
-    "docs/INTEL.md:559",
-    "docs/INTEL.md:676",
+    "docs/INTEL.md:639",
+    "docs/INTEL.md:756",
     "docs/release-notes-0.2.0.md:57"
    ],
    "first_commit": "4106d1a7c1",
@@ -36778,7 +36787,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 527,
+     "line": 560,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36968,7 +36977,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4608,
+     "line": 4743,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36982,6 +36991,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/INTEL.md:471",
     "docs/MAC.md:200"
    ],
    "first_commit": null,
@@ -37095,7 +37105,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 594,
+     "line": 627,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37159,7 +37169,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15014,
+     "line": 15287,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37192,7 +37202,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8068,
+     "line": 8312,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37225,7 +37235,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8112,
+     "line": 8356,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37258,7 +37268,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7940,
+     "line": 8184,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37291,7 +37301,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8487,
+     "line": 8731,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37324,7 +37334,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 5458,
+     "line": 5618,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37357,7 +37367,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4596,
+     "line": 4731,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37391,25 +37401,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9355,
+     "line": 9600,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9385,
+     "line": 9630,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13289,
+     "line": 13562,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4755,
+     "line": 5038,
      "backend": "cuda-hip",
      "fn": "nopool_env"
     }
@@ -37445,7 +37455,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8058,
+     "line": 8302,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37478,7 +37488,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8034,
+     "line": 8278,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37511,7 +37521,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8044,
+     "line": 8288,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37550,7 +37560,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4554,
+     "line": 4752,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37610,7 +37620,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14953,
+     "line": 15226,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37645,7 +37655,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1145,
+     "line": 1147,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37680,7 +37690,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2618,
+     "line": 2629,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37726,7 +37736,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2621,
+     "line": 2632,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -37772,7 +37782,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2623,
+     "line": 2634,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -37818,7 +37828,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2622,
+     "line": 2633,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -37864,7 +37874,7 @@
    "reads": [
     {
      "file": "engine/src/poly/conversations.hpp",
-     "line": 2625,
+     "line": 2636,
      "backend": "cuda-hip",
      "fn": "env_i64"
     }
@@ -38148,7 +38158,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1515,
+     "line": 1548,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38187,7 +38197,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1579,
+     "line": 1612,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38597,13 +38607,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 860,
+     "line": 893,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1545,
+     "line": 1578,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38638,7 +38648,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1313,
+     "line": 1346,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38671,7 +38681,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1448,
+     "line": 1481,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38704,13 +38714,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4905,
+     "line": 5111,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1496,
+     "line": 1529,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38743,7 +38753,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1384,
+     "line": 1417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38783,7 +38793,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1304,
+     "line": 1337,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38902,7 +38912,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1308,
+     "line": 1341,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39008,7 +39018,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1357,
+     "line": 1390,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39048,13 +39058,13 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4922,
+     "line": 5128,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1300,
+     "line": 1333,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -39099,13 +39109,13 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4945,
+     "line": 5151,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4574,
+     "line": 4709,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -39116,11 +39126,11 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5097
+     "line": 5280
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5099
+     "line": 5282
     }
    ],
    "engine_defaults": [],
@@ -39147,7 +39157,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4585,
+     "line": 4720,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39181,13 +39191,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7930,
+     "line": 8174,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9422,
+     "line": 9667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39222,7 +39232,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8120,
+     "line": 8364,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39288,7 +39298,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19311,
+     "line": 19623,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39354,7 +39364,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8094,
+     "line": 8338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39382,13 +39392,20 @@
   {
    "name": "STRATA_POLY_GR_FAST",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
      "line": 149,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/qwen4.cpp",
+     "line": 672,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -39519,7 +39536,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19331,
+     "line": 19643,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39552,7 +39569,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4575,
+     "line": 4710,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -39618,7 +39635,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4594,
+     "line": 4729,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -39651,7 +39668,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 697,
+     "line": 730,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39684,25 +39701,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4962,
+     "line": 5168,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5058,
+     "line": 5264,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8736,
+     "line": 8981,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14554,
+     "line": 14827,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -39739,7 +39756,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14608,
+     "line": 14881,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -39907,7 +39924,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4590,
+     "line": 4725,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39940,7 +39957,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4583,
+     "line": 4718,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39974,7 +39991,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cu",
-     "line": 6576,
+     "line": 6736,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -40112,7 +40129,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8090,
+     "line": 8334,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40145,7 +40162,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8004,
+     "line": 8248,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40180,7 +40197,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8117,
+     "line": 8361,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40213,7 +40230,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19323,
+     "line": 19635,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40516,13 +40533,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16785,
+     "line": 17097,
      "backend": "cuda-hip",
      "fn": "env_every"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16926,
+     "line": 17238,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -40555,7 +40572,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16785,
+     "line": 17097,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -40588,7 +40605,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15269,
+     "line": 15542,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40621,7 +40638,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15268,
+     "line": 15541,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40654,7 +40671,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15267,
+     "line": 15540,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40689,7 +40706,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 15268,
+     "line": 15541,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -40724,7 +40741,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8050,
+     "line": 8294,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40763,7 +40780,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8131,
+     "line": 8375,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40799,7 +40816,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9485,
+     "line": 9730,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40832,13 +40849,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8026,
+     "line": 8270,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3408,
+     "line": 3691,
      "backend": "cuda-hip",
      "fn": "env_sn"
     }
@@ -40871,7 +40888,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4597,
+     "line": 4795,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40904,7 +40921,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8006,
+     "line": 8250,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40940,7 +40957,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16982,
+     "line": 17294,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40973,13 +40990,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 18658,
+     "line": 18970,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4459,
+     "line": 4742,
      "backend": "cuda-hip",
      "fn": "env_h"
     }
@@ -41012,7 +41029,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 16985,
+     "line": 17297,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41045,7 +41062,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4577,
+     "line": 4712,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41078,7 +41095,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7884,
+     "line": 8128,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41146,13 +41163,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8078,
+     "line": 8322,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4557,
+     "line": 4692,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -41220,7 +41237,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7431,
+     "line": 7657,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -41250,7 +41267,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7429,
+     "line": 7655,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -41280,7 +41297,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7430,
+     "line": 7656,
      "backend": "cuda",
      "fn": "env_int"
     }
@@ -41677,7 +41694,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7840,
+     "line": 8084,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42422,7 +42439,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:210",
-    "docs/INTEL.md:566"
+    "docs/INTEL.md:646"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -43103,7 +43120,7 @@
     "docs/AMD_HIP_PERFORMANCE.md:15",
     "docs/AMD_HIP_PERFORMANCE.md:19",
     "docs/INTEL.md:242",
-    "docs/INTEL.md:564",
+    "docs/INTEL.md:644",
     "docs/INTEL_INT8_EXPERTS.md:15",
     "docs/INTEL_INT8_EXPERTS.md:16",
     "docs/INTEL_INT8_EXPERTS.md:18",
@@ -43547,7 +43564,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:565"
+    "docs/INTEL.md:645"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -44995,9 +45012,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:529",
-    "docs/INTEL.md:576",
-    "docs/INTEL.md:672"
+    "docs/INTEL.md:609",
+    "docs/INTEL.md:656",
+    "docs/INTEL.md:752"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -46438,7 +46455,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:572"
+    "docs/INTEL.md:652"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -47683,7 +47700,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/models/qwen4.md:335"
+    "docs/models/qwen4.md:549"
    ],
    "first_commit": "0e9f8b6009",
    "first_date": "2026-12-07",
@@ -47935,7 +47952,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 685,
+     "line": 718,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47974,13 +47991,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 858,
+     "line": 891,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 985,
+     "line": 1018,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48019,7 +48036,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 849,
+     "line": 882,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48054,7 +48071,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 845,
+     "line": 878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48089,7 +48106,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 706,
+     "line": 739,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48124,7 +48141,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 546,
+     "line": 579,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48591,7 +48608,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 599,
+     "line": 601,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49606,7 +49623,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5137,
+     "line": 5356,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51274,7 +51291,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4548,
+     "line": 4683,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -51289,11 +51306,11 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4550
+     "line": 4685
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4552
+     "line": 4687
     }
    ],
    "engine_defaults": [],
@@ -52193,7 +52210,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4634,
+     "line": 4769,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54739,7 +54756,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1140,
+     "line": 1272,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54753,8 +54770,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:412",
-    "docs/INTEL.md:435"
+    "docs/INTEL.md:414",
+    "docs/INTEL.md:437"
    ],
    "first_commit": "3b0a7c0c7b",
    "first_date": "2026-12-07",
@@ -54789,7 +54806,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:434"
+    "docs/INTEL.md:436"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -54824,7 +54841,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:433"
+    "docs/INTEL.md:435"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -54892,7 +54909,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:541"
+    "docs/INTEL.md:621"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -54927,7 +54944,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:540"
+    "docs/INTEL.md:620"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -54962,7 +54979,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:432"
+    "docs/INTEL.md:434"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -54983,7 +55000,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2585,
+     "line": 2683,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54997,7 +55014,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:431"
+    "docs/INTEL.md:433"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -55150,7 +55167,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 189,
+     "line": 192,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55164,7 +55181,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:438"
+    "docs/INTEL.md:440"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -55185,7 +55202,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 217,
+     "line": 220,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55199,7 +55216,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:442"
+    "docs/INTEL.md:444"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -55220,7 +55237,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 198,
+     "line": 201,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55234,7 +55251,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:442"
+    "docs/INTEL.md:444"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -55426,7 +55443,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 648,
+     "line": 761,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55440,7 +55457,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:436"
+    "docs/INTEL.md:438"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -55475,7 +55492,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:561"
+    "docs/INTEL.md:641"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -55616,7 +55633,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:160",
-    "docs/INTEL.md:577"
+    "docs/INTEL.md:657"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -55630,14 +55647,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_SYCL_GRAPHS",
+   "name": "STRATA_SYCL_GEMV_SG",
    "backends": [
     "sycl"
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 517,
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 77,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55651,7 +55668,42 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:437"
+    "docs/INTEL.md:522"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 takes the work-group kernel for one token's BF16/F32 products (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GRAPHS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 535,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:439"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -56008,7 +56060,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2566,
+     "line": 2664,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56022,7 +56074,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:429"
+    "docs/INTEL.md:431"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -56043,7 +56095,42 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2570,
+     "line": 2668,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:432"
+   ],
+   "first_commit": "a1d82b8eb5",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "a1d82b8eb5",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 keeps no fp16 copies of the dense matrices",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_PARTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2499,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56066,19 +56153,101 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "sycl/poly",
-   "note": "strata-poly on SYCL: =0 keeps no fp16 copies of the dense matrices",
+   "note": "strata-poly on SYCL: =0 decodes the K formats' blocks a step at a time",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_SYCL_MMQ_PARTS",
+   "name": "STRATA_SYCL_MMQ_PRE",
    "backends": [
     "sycl"
    ],
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2432,
+     "line": 2516,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2532,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2543,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:521"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 reads the XMX expert products' weights two blocks ahead for every format (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_SWIGLU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2719,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:520"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 runs a prompt's expert gate/up product and SwiGLU as two launches (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MMQ_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2565,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56101,41 +56270,6 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "sycl/poly",
-   "note": "strata-poly on SYCL: =0 decodes the K formats' blocks a step at a time",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_SYCL_MMQ_XMX",
-   "backends": [
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2467,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "on",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/INTEL.md:426"
-   ],
-   "first_commit": "a1d82b8eb5",
-   "first_date": "2026-12-07",
-   "since": null,
-   "last_commit": "a1d82b8eb5",
-   "last_date": "2026-12-07",
-   "status": "rollback",
-   "owner": "sycl/poly",
    "note": "strata-poly on SYCL: =0 takes the integer kernel for the experts' prompt products",
    "retire_after": "",
    "retired_in": ""
@@ -56148,7 +56282,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2424,
+     "line": 2491,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56162,7 +56296,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:427"
+    "docs/INTEL.md:429"
    ],
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
@@ -56172,6 +56306,41 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL: =0 the XMX products read B through local memory",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_MOE_HALF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 2759,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:525"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's expert down products write halves and moe_sum adds them (other bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56287,6 +56456,222 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_Q4_ATTN_VAHEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 58,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:516"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's QSA attention loads each value as it adds it (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_DEFER_GR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 62,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:517"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 writes a prompt layer's FFN residual at once instead of in the next layer's read (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GDN_CHUNK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 425,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:484",
+    "docs/INTEL.md:485",
+    "docs/INTEL.md:503",
+    "docs/INTEL.md:523"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's delta-net layers in chunks (other bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GDN_COLS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 413,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:515"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: columns a sub-group of a prompt's delta-net recurrence (4; 2 or 8; 0 = one, the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GR_NO_XN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:518"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 a prompt's HC norm writes its normalized rows instead of 1/rms (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_PATTN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 501,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:484",
+    "docs/INTEL.md:485",
+    "docs/INTEL.md:503",
+    "docs/INTEL.md:524"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's QSA attention on fp16 XMX products (other bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QSA_CHUNK_DOWN",
    "backends": [
     "sycl"
@@ -56355,6 +56740,41 @@
    "status": "rollback",
    "owner": "sycl",
    "note": "ON by default; =0 turns it off: the vector variant of the QSA value kernel with 8 keys (sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp:2569). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QUANTIZE_ONCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10776,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:519"
+   ],
+   "first_commit": "0e5fc2157f",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "0e5fc2157f",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 quantizes a prompt's input again for each product that reads it (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56432,7 +56852,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 7847,
+     "line": 8091,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56793,7 +57213,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_test.cu",
-     "line": 1952,
+     "line": 2642,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57995,7 +58415,7 @@
     "docs/BATCHING.md:207",
     "docs/DETAILS.md:1513",
     "docs/DETAILS.md:2053",
-    "docs/INTEL.md:541",
+    "docs/INTEL.md:621",
     "docs/bench-results/2026-10-05-community-arc-b65/benchy-v1/README.md:14",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:109"
    ],
@@ -58070,7 +58490,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 4573,
+     "line": 4708,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
@@ -58245,7 +58665,7 @@
     },
     {
      "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 149,
+     "line": 152,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58259,8 +58679,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:443",
-    "docs/INTEL.md:557",
+    "docs/INTEL.md:445",
+    "docs/INTEL.md:637",
     "docs/INTEL_ARC.md:205"
    ],
    "first_commit": "4106d1a7c1",
@@ -58367,7 +58787,7 @@
     },
     {
      "file": "engine/sycl/src/poly/runtime.cpp",
-     "line": 170,
+     "line": 173,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58381,8 +58801,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:443",
-    "docs/INTEL.md:558",
+    "docs/INTEL.md:445",
+    "docs/INTEL.md:638",
     "docs/INTEL_ARC.md:196",
     "docs/STRIX_HALO.md:31"
    ],
@@ -59345,7 +59765,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:568"
+    "docs/INTEL.md:648"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -59503,7 +59923,7 @@
     "docs/INTEL.md:212",
     "docs/INTEL.md:255",
     "docs/INTEL.md:265",
-    "docs/INTEL.md:555",
+    "docs/INTEL.md:635",
     "docs/INTEL_ARC.md:68",
     "docs/INTEL_ARC.md:158",
     "docs/INTEL_ARC.md:199",
@@ -59870,7 +60290,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1776,
+     "line": 1779,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59906,7 +60326,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2412,
+     "line": 2417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59939,7 +60359,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2290,
+     "line": 2295,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60078,7 +60498,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 184,
+     "line": 186,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60108,7 +60528,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 183,
+     "line": 185,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60338,13 +60758,13 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2021,
+     "line": 2025,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6119,
+     "line": 6342,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

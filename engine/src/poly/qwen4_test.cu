@@ -4230,9 +4230,9 @@ int main(int argc, char** argv) {
     test_loop_kernels(rng, st);
     test_loop_adapter_loader(rng, st);
     test_head2_pick(st);
+#if !defined(STRATA_GPU_SYCL)   // the NVFP4 cache, the batched FP16 append and the 4-bit draft head have no SYCL code
     test_kv_nvfp4(rng, st);
     test_batch_kv_f16(rng, st);
-#if !defined(STRATA_GPU_SYCL)
     test_draft_head_q4_and_vocab(st);
     test_bell_add_q4_defer(rng, st);
 #endif

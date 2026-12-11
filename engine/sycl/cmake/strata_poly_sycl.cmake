@@ -54,8 +54,10 @@ target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 # the kernels strata-poly calls
 set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
                   ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
-                  ${_poly_dir}/src/poly/inkling_draft.cpp)
-add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp ${_poly_kernels})
+                  ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
+                  ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp)
+add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp
+            ${_poly_dir}/src/poly/dflash2_unported.cpp ${_poly_kernels})
 target_include_directories(strata_poly_sycl_kernels PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
 set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags}")
 # Inkling 2's kernels at -fp-model=precise: every operation as written, no reciprocal or approximate division and no
@@ -64,18 +66,20 @@ set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly
 # kernels it replaces, and the qk clip's scale in ink_qkv() (a token) and ink_qkv_win() (a window of guesses) differed
 # wherever the clip took effect, so a window's checked tokens were not what one token at a time computed.
 set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
+                            ${_poly_dir}/src/poly/qwen4.cpp ${_poly_dir}/src/poly/qwen4_qsa.cpp
+                            ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                             PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 
-# the engine: engine/cmake/strata_poly.cmake's strata-poly, without its .cu files and Qwen4 (qwen4.cpp)
+# the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
 add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
-            ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp
+            ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
             ${_poly_src}/platform/memory.cpp)
 # BasinKV (--basinkv) is CUDA's and HIP's (basinkv.cu): its host-only pool says so, and the engine refuses it at load
@@ -103,7 +107,7 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
@@ -145,7 +149,7 @@ if(BUILD_TESTING)
   set_tests_properties(poly_sycl_graph_threads PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
   # Inkling 2's kernel tests from src/poly: host code only (CUDA runtime calls and the kernels' entry points), so they
   # compile unchanged as C++ over poly_compat, as the engine does, against this port's kernels
-  foreach(t inkling2 inkling2_attend)
+  foreach(t inkling2 inkling2_attend qwen4)
     set_source_files_properties(${_poly_src}/poly/${t}_test.cu PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
     add_executable(poly_sycl_${t}_test ${_poly_src}/poly/${t}_test.cu)
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
@@ -158,4 +162,6 @@ if(BUILD_TESTING)
   # `ctest -L inkling`
   add_test(NAME poly_sycl_inkling2 COMMAND poly_sycl_inkling2_test)
   set_tests_properties(poly_sycl_inkling2 PROPERTIES LABELS "sycl;gpu;inkling" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
+  add_test(NAME poly_sycl_qwen4 COMMAND poly_sycl_qwen4_test)
+  set_tests_properties(poly_sycl_qwen4 PROPERTIES LABELS "sycl;gpu;poly;qwen4" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
 endif()

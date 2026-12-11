@@ -4528,10 +4528,27 @@ template void verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stat
                                      kPolyEngineAbiRev>(const Engine*, const PolyEngineAbiLayout&, const char*);
 
 // The engine for a model file: its general.architecture says which.
-std::unique_ptr<Engine> Engine::open(const Options& o) {
-    const Shards file(o.model, o.shards, !o.ple_gguf.empty());
+std::unique_ptr<Engine> Engine::open(const Options& given) {
+    const Shards file(given.model, given.shards, !given.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    Options o = given;
+#if defined(STRATA_GPU_SYCL)
+    // Qwen4 on SYCL has no DFlash2 drafter yet (its kernels are not ported): a --draft-model is dropped and the draft
+    // block (MTP) guesses instead.
+    if (name == "qwen4exp" && !o.draft_model.empty()) {
+        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: no DFlash2 drafter yet, the draft block (MTP) guesses\n");
+        o.draft_model.clear();
+    }
+    // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.
+    if (name == "qwen4exp" && o.batch > 0)
+        throw std::runtime_error("Qwen4 on SYCL: --batch (several answers written together) has no SYCL code yet");
+    // Qwen4 on SYCL keeps its rollback snapshots in F32: the 16-bit ones (--snap-dtype) have no SYCL code yet.
+    if (name == "qwen4exp" && o.snap_dtype != SnapDtype::kF32) {
+        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: --snap-dtype fp16 and bf16 have no SYCL code yet, F32 snapshots\n");
+        o.snap_dtype = SnapDtype::kF32;
+    }
+#endif
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
@@ -4696,12 +4713,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
         if (inkling) return std::make_unique<Inkling2>();
-#if defined(STRATA_GPU_SYCL)
-        // Qwen4's kernels (qwen4.cu, dflash2_poly.cu) are not on SYCL yet: said here, not at its first kernel
-        if (qwen4) throw std::runtime_error(o.model + " is a Qwen4 ('qwen4exp') model, which the SYCL build does not run yet");
-#else
         if (qwen4) return std::make_unique<Qwen4>();
-#endif
 #if !defined(STRATA_GPU_METAL)
         if (name == "laguna") return std::make_unique<Laguna>();
 #endif
@@ -10744,6 +10756,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         }
     }
 #endif
+    SameX same(*this);
     lin(w1, x, y1, n, xq);
     lin(w2, x, y2, n, xq);
 }
@@ -10755,6 +10768,18 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
     s.up = L.h_s_up.empty() ? nullptr : fp(L.s_up);
     s.ids = ids;
     return s;
+}
+
+bool Engine::quantize_once() {
+#if defined(STRATA_GPU_SYCL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_QUANTIZE_ONCE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+#else
+    return false;
+#endif
 }
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
@@ -10809,10 +10834,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq, nullptr, nullptr, n, n, y, w.n_out, st_);
             return;
         }
-        float* xs = const_cast<float*>(x);
-        if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
-        Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
-        if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
+        const bool keep = quantize_once() && same_x_ > 0 && !guard;
+        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
+        if (!held) {
+            float* xs = const_cast<float*>(x);
+            if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
+            Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
+            if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
+        }
+        held_x_ = keep ? x : nullptr;
+        held_cols_ = w.n_in, held_n_ = n, held_type_ = (int) w.type;
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
@@ -10860,7 +10891,15 @@ int Engine::card_rows() const {
     const int bell_rows = std::max(opt_.window, std::min(step_rows, kBellMaxRows));
     const int bell_rr = (bell_multi_ && bells()) ? std::min(bell_rows * n_used_, bell_cap_jobs_) : 0;
 #endif
-    return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_, bell_rr});
+#if defined(STRATA_GPU_SYCL)
+    // On SYCL every window's experts are routed on the card, as a token's alone (card_moe()).  A window of more than
+    // four tokens (the draft block's or lookup's, up to eight with snapshots spread) went the host's way, whose
+    // experts' sums had other bits than eval()'s, so guesses changed the answer's probabilities (Qwen3.6).
+    const int window_rows = opt_.window;
+#else
+    const int window_rows = block_guess_ ? opt_.window : 1;
+#endif
+    return std::max({kSumRows, window_rows * n_used_, step_rows * n_used_, bell_rr});
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -16352,6 +16391,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // copy engine is taking to the card, and the cached experts' launches behind it
         if (by_at) copy2(h_slot_at_, d_slot_at_, 2 * n_cached, nullptr, nullptr, 0, st_);
     }
+    // STRATA_SYCL_MOE_HALF=1: the down products' sums as halves into dx_ and moe_sum_half() over them (a change of bits,
+    // half of dx_'s bytes written and read), where every row is the card's
+#if defined(STRATA_GPU_SYCL)
+    const bool dxh = !by_at && !L.mixed() && n_cpu == 0 && !guard && Mmq::half_fits(dt, n_embd_, ff);
+#endif
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
     const auto mul_at = [&](const uint8_t* w, int g0, int t, int64_t w_rows, int64_t w_cols, int m, const void* xq,
                             const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from) {
@@ -16480,18 +16524,33 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             j += m;
         }
+        // SYCL: gate_up's products go through swiglu in its kernel, its halves into mq2_ as swiglu_clamp_i8_rows()
+        // writes them (the same bits), where every row is the card's and there are no expert scales
+#if defined(STRATA_GPU_SYCL)
+        const bool swi = fused && !by_at && !L.mixed() && !tok_of && n_cpu == 0 && rc == rg && rc > 0 && !es.gate &&
+                         !es.up && Mmq::swiglu_fits(gt, gu_rows, n_embd_);
+#else
+        constexpr bool swi = false;
+#endif
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
                 mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of);
             });
         } else {
             for (const Run& r : runs_) {
+#if defined(STRATA_GPU_SYCL)
+                if (swi) {
+                    mmq_->mul_swiglu(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_,
+                                     d_cb + (size_t) r.c * cb_row + r.j, iota_, q_rows, r.most, mq2_, rc, limit, st_);
+                    continue;
+                }
+#endif
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
                           iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
-        if (rc > 0) {
+        if (rc > 0 && !swi) {
             if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else {
@@ -16515,9 +16574,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
             });
         } else {
-            for (const Run& r : runs_)
+            for (const Run& r : runs_) {
+#if defined(STRATA_GPU_SYCL)
+                if (dxh) {
+                    mmq_->mul_half(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
+                                   d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
+                    continue;
+                }
+#endif
                 mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
                           d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
+            }
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
         }
@@ -16817,6 +16884,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             each_class([&](int k, int top) {
                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+#if defined(STRATA_GPU_SYCL)
+                if (dxh) {
+                    mmq_->mul_half(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
+                                   n_embd_, st_);
+                    return;
+                }
+#endif
                 mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
                           st_);
             });
@@ -16949,7 +17023,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
     }
-    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+#if defined(STRATA_GPU_SYCL)
+    if (dxh) moe_sum_half(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    else
+#endif
+        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
