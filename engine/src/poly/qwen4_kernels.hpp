@@ -120,6 +120,42 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+/// A K/V cache's rows as up to four planes: K codes or values, K scales, V codes or values, V scales.  Plane i of row r
+/// is rb[i] bytes at p[i] + r * rb[i]; a plane of 0 bytes is not there (FP16 and NVFP4 keep K and V in planes 0 and 2).
+struct KvRows {
+    const uint8_t* p[4] = {};
+};
+/// The bytes of each plane of a row of the rows gathered into (and of the VRAM ring), and q4: > 0 where pinned RAM
+/// holds Q4_0 rows of q4 bytes (K in plane 0, V in plane 2) for a Q8_0 ring; a cell read from there is written as the
+/// Q8_0 codes and scales dequant_q4_to_q8() makes of it.
+struct KvRowSize {
+    int rb[4] = {};
+    int q4 = 0;
+};
+/// The cells sel_ids [rows, sel_cap] select (sel_count [rows] each) copied into row `cell` of `dst` (its pointers are
+/// written to): from `dev`, a ring of `ring` rows, for cells >= ring_lo, else from `host` (device pointers to pinned
+/// RAM).  A cell copies once per `epoch` (stamp [cells] holds the last epoch each cell was copied in).
+void q4_qsa_gather(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, uint32_t* stamp,
+                   uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst, KvRowSize sz,
+                   void* stream);
+/// A layer's cache of the cells older than the ring that a token's attend read from pinned RAM: `rows` rows in `buf`
+/// (rows as the gather's `dst`), cell_slot [cells] (the slot a cell was given) and slot_cell [rows] (the cell a slot
+/// holds, -1 none) agree for a cell it holds.  clock and added are one counter each on the card.  rows 0: none.
+struct QsaMissCache {
+    KvRows buf;
+    int32_t* cell_slot = nullptr;
+    int32_t* slot_cell = nullptr;
+    uint32_t* clock = nullptr;
+    uint32_t* added = nullptr;
+    int rows = 0;
+};
+/// As q4_qsa_gather(), into row t * sel_cap + j of `dst` for each selected cell, no stamps: `slots` [rows, sel_cap]
+/// gets those rows, the ids an attend over `dst` reads (rows * sel_cap rows of dst).  With `mc`, a cell older than the
+/// ring comes from that cache where it holds it, and the cells read from RAM are added to it (once a call: `stamp`
+/// and `epoch`, as q4_qsa_gather()'s).
+void q4_qsa_gather_slots(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, long long ring_lo,
+                         int ring, KvRows dev, KvRows host, KvRows dst, int32_t* slots, KvRowSize sz, void* stream,
+                         const QsaMissCache* mc = nullptr, uint32_t* stamp = nullptr, uint32_t epoch = 0);
 /// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
 /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
 void q4_qsa_attend_g8(bool on);

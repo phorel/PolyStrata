@@ -6491,6 +6491,7 @@ void Engine::narrow_stage() {
 void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
+    lend_give();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
         sync_st("dense_tc release");
@@ -20523,6 +20524,52 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     if ((!pool_on_ || !pool_claimed_) && carry_map_.mapped > prev_carry)
         dxgi_reclaim_.note_alloc(carry_map_.mapped - prev_carry);
     return (float*) carry_map_.base;
+}
+
+bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
+#if defined(STRATA_GPU_METAL)
+    (void) m, (void) bytes, (void) most, (void) what;
+    return false;
+#else
+    if (!vmm_ || split_ || bytes == 0) return false;
+    if (!m.base) vmm_reserve(m, std::max(bytes, most));
+    if (bytes > m.reserved) return false;
+    if (m.mapped >= bytes) return true;
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
+    sync_st(what);
+    const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (pool_on_) free_b = vpool_bytes();
+    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (exp_ && free_b < want + quarter) {
+        const size_t had = arena_.mapped;
+        shrink_cache(want + quarter - free_b);
+        held_is_budget();
+        lend_cut_ += had - arena_.mapped;
+    }
+    if (std::find(lent_maps_.begin(), lent_maps_.end(), &m) == lent_maps_.end()) lent_maps_.push_back(&m);
+    try {
+        vmm_map(m, bytes, SIZE_MAX, what);
+    } catch (const std::runtime_error&) {
+        return false;   // what was cut goes back at end_read()
+    }
+    return true;
+#endif
+}
+
+void Engine::lend_give() {
+#if !defined(STRATA_GPU_METAL)
+    if (lent_maps_.empty() && lend_cut_ == 0) return;
+    if (!lent_maps_.empty()) {
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
+        sync_st("a read's lent buffers");
+        for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
+        lent_maps_.clear();
+    }
+    if (exp_ && lend_cut_ > 0) grow_cache(lend_cut_, true);
+    lend_cut_ = 0;
+#endif
 }
 
 void Engine::carry_give() {

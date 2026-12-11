@@ -2060,6 +2060,64 @@ int main() {
                 }
                 expect(stream_ok, "NVFP4 KV: Qwen4 --kv-resident 24 ring streaming matches resident logits");
 
+                // --kv-resident 24, each KV format: the cells gathered on the card (a read's gather once a layer and call, a token's
+                // gather into rows of its own, the cache of older cells) match the resident cache, also after a rewind
+                // (load_state + load_rows) that rewrites cells the cache of older cells held, continued through eval()
+                // rather than read().
+                {
+                    // 20 tokens decoded past 70 put cells from 40 on behind the ring (90 - 24) into the cache of older
+                    // cells; alt runs past the ring from the rewind (40 + 40 > 40 + 24), so those cells, rewritten,
+                    // are behind it again: a cache the rewind left in place would give the old ones
+                    std::vector<int32_t> long_p(70), alt(40), dec2(20);
+                    for (int i = 0; i < 70; ++i) long_p[(size_t) i] = (i * 11 + 5) % 64;
+                    for (int i = 0; i < 40; ++i) alt[(size_t) i] = (i * 13 + 7) % 64;
+                    for (int i = 0; i < 20; ++i) dec2[(size_t) i] = (i * 17 + 3) % 64;
+                    const int n_after = 6;
+                    auto scenario = [&](KvFmt fmt, int resident, std::vector<float>& mid, std::vector<float>& end) {
+                        Options o = make_q4_opts(fmt, 0, resident, false);
+                        o.kv_grow = true;   // --kv-resident streams only a growing cache (Engine drops it otherwise)
+                        auto eng = Engine::open(o);
+                        if (!eng->read(long_p.data(), 40)) return false;
+                        std::vector<uint8_t> rows((size_t) 40 * eng->row_bytes()), st(eng->state_bytes());
+                        eng->save_rows(0, 40, rows.data());
+                        eng->save_state(st.data());
+                        if (!eng->read(long_p.data() + 40, 30)) return false;
+                        for (int32_t tok : dec2) eng->eval(&tok, 1, true);
+                        mid.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                        eng->load_state(st.data(), 40);
+                        eng->load_rows(rows.data(), 0, 40, 0, 40);
+                        eng->eval(alt.data(), (int) alt.size(), false);
+                        for (int i = 0; i < n_after; ++i) eng->eval(&dec2[(size_t) i], 1, true);
+                        end.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                        return eng->pos() == 40 + (int64_t) alt.size() + n_after;
+                    };
+                    auto maxdiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+                        double md = a.size() == b.size() && !a.empty() ? 0.0 : INFINITY;
+                        for (size_t v = 0; v < a.size() && v < b.size(); ++v)
+                            md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                        return md;
+                    };
+                    const std::pair<KvFmt, const char*> fmts[] = {
+                        {KvFmt::kQ8_0, "Q8_0"}, {KvFmt::kQ4_0, "Q4_0"}, {KvFmt::kFp16, "FP16"}, {KvFmt::kNvfp4, "NVFP4"}};
+                    for (const auto& [fmt, name] : fmts) {
+                        std::vector<float> rm, re, gm, ge;
+                        bool ran = false;
+                        double d_m = INFINITY, d_e = INFINITY;
+                        try {
+                            ran = scenario(fmt, 0, rm, re) && scenario(fmt, 24, gm, ge);
+                            d_m = maxdiff(rm, gm), d_e = maxdiff(re, ge);
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "  Qwen4 %s --kv-resident 24 QSA gather failed: %s\n", name, e.what());
+                        }
+                        std::fprintf(stderr, "  %s QSA gather vs resident: %.3e / %.3e\n", name, d_m, d_e);
+                        // the gathered cells are the resident cache's bytes in the same order, through the same
+                        // attend kernel: bit-exact
+                        const std::string what = std::string(name) + " KV: Qwen4 --kv-resident 24 QSA gather on the "
+                                                 "card matches resident logits bit-exact, also after a rewind through eval()";
+                        expect(ran && d_m == 0.0 && d_e == 0.0, what.c_str());
+                    }
+                }
+
                 // Default-off (--kv fp16) path remains deterministic and unaffected
                 bool fp16_ok = false;
                 try {

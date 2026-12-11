@@ -587,6 +587,38 @@ private:
     void* h_qsa_v_ = nullptr;
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
+    // --kv-resident (CUDA): a prompt read's QSA layers past the VRAM ring gather the cells their tokens select, each
+    // once per layer and call, into staging arrays a row a cell, from the ring where it still holds them and from
+    // pinned RAM through its device mapping, all on the card, and attend a chunk of tokens at once.  The arrays are
+    // VRAM the expert cache lends the read (lend_map()).  A row is up to four planes (qsa_plane_bytes(): K, K scales,
+    // V, V scales; FP16 and NVFP4 have no scale planes), as the ring holds it: Q4_0 rows from RAM become Q8_0.
+    Mapped qsa_gm_[4];
+    uint32_t* qsa_stamp_ = nullptr;
+    uint32_t qsa_epoch_ = 0;
+    bool qsa_gather_on() const;
+    size_t qsa_plane_bytes(int plane) const;
+    size_t qsa_row_bytes() const { return qsa_plane_bytes(0) + qsa_plane_bytes(1) + qsa_plane_bytes(2) + qsa_plane_bytes(3); }
+    bool qsa_host_rows(const CacheSlot& S) const { return S.h_k_codes || S.h_k_q4 || S.h_keys || S.h_k_nvfp4; }
+    bool qsa_gather_rows(int64_t cells);
+    bool qsa_gather_fits(int64_t cells) const;
+    // ... and the other calls past the ring (a token's, a window's): each token's cells into rows of their own
+    // (qsa_slot_ tokens at a time), qsa_slot_ids_ the attend's ids.
+    uint8_t* qsa_slot_buf_[4] = {};   ///< by plane
+    int32_t* qsa_slot_ids_ = nullptr;
+    int qsa_slot_ = 0;
+    // A streamed QSA layer's cache of cells older than the ring that its tokens read from RAM (q4_qsa_gather_slots()),
+    // so that a step reads from RAM only the cells no earlier step did: qsa_mc_rows_ rows a layer (by slot of slots_;
+    // 4096).  Cells below qsa_mc_hi_ may be in it; a rewind below that clears it.
+    struct QsaCache {
+        uint8_t* buf[4] = {};   ///< by plane
+        int32_t* cell_slot = nullptr;
+        int32_t* slot_cell = nullptr;
+    };
+    std::vector<QsaCache> qsa_mc_;
+    uint32_t* qsa_mc_ctr_ = nullptr;   ///< [2 * slots]: each layer's clock and the call's count of cells added
+    int qsa_mc_rows_ = 0;
+    int64_t qsa_mc_hi_ = 0;
+    void qsa_mc_clear();
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
     std::shared_ptr<BasinKvBlockStore> basin_store_;   ///< --basinkv-pool-mib: the shared cold-block pool, else null

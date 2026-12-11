@@ -3191,6 +3191,166 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 }
 
 namespace {
+__device__ __forceinline__ void qsa_copy_row(uint8_t* dst, const uint8_t* src, int bytes, int lane) {
+    if ((bytes & 15) == 0) {
+        const uint4* s4 = (const uint4*) src;
+        uint4* d4 = (uint4*) dst;
+        for (int i = lane; i < (bytes >> 4); i += 32) d4[i] = s4[i];
+    } else {
+        for (int i = lane; i < bytes; i += 32) dst[i] = src[i];
+    }
+}
+
+// Row r of `src` into row k of `dst`, by a warp.  q4: src holds Q4_0 rows (K in plane 0, V in plane 2), each written
+// as Q8_0 codes and scales exactly as dequant_q4_to_q8_kernel writes them (one Q4_0 block a lane).
+__device__ __forceinline__ void qsa_copy_cell(const KvRows& dst, long long k, const KvRows& src, long long r,
+                                              const KvRowSize& sz, bool q4, int lane) {
+    if (!q4) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (sz.rb[i] > 0) qsa_copy_row((uint8_t*) dst.p[i] + k * sz.rb[i], src.p[i] + r * sz.rb[i], sz.rb[i], lane);
+        return;
+    }
+#pragma unroll
+    for (int h = 0; h < 4; h += 2) {
+        const uint8_t* in = src.p[h] + r * sz.q4;
+        int8_t* codes = (int8_t*) dst.p[h] + k * sz.rb[h];
+        uint16_t* scales = (uint16_t*) (dst.p[h + 1] + k * sz.rb[h + 1]);
+        const int nb = sz.rb[h + 1] / (int) sizeof(uint16_t);
+        for (int b = lane; b < nb; b += 32) {
+            const uint8_t* blk = in + (size_t) b * 18;   // block_q4_0: fp16 d, then 16 bytes of nibbles
+            scales[b] = (uint16_t) (blk[0] | (blk[1] << 8));
+            int8_t* cr = codes + b * 32;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = blk[2 + j];
+                cr[j] = (int8_t) ((int) (byte & 0x0F) - 8);
+                cr[j + 16] = (int8_t) ((int) (byte >> 4) - 8);
+            }
+        }
+    }
+}
+
+// One warp a selected cell: the first warp to stamp cell c with this epoch copies its K/V row into row c of the
+// staging arrays, from the VRAM ring where the ring still holds it (c >= ring_lo), else from the pinned host copy
+// through its device mapping.  The warps that find the stamp already set leave it to that one.
+__global__ void q4_qsa_gather_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
+                                     const int32_t* __restrict__ sel_count, int rows, uint32_t* __restrict__ stamp,
+                                     uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst,
+                                     KvRowSize sz) {
+    const long long w = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long t = w / sel_cap;
+    const int j = (int) (w - t * sel_cap);
+    if (t >= rows || j >= sel_count[t]) return;
+    const long long c = sel_ids[t * sel_cap + j];
+    uint32_t old = 0;
+    if (lane == 0) old = atomicExch(stamp + c, epoch);
+    old = __shfl_sync(0xffffffffu, old, 0);
+    if (old == epoch) return;
+    const bool hit = c >= ring_lo;
+    qsa_copy_cell(dst, c, hit ? dev : host, hit ? c % ring : c, sz, !hit && sz.q4 > 0, lane);
+}
+
+// One warp a selected cell: row t * sel_cap + j of `dst` takes cell sel_ids[t, j] from the ring (c >= ring_lo), else
+// from the layer's cache of older cells where it holds that cell (slot_cell[cell_slot[c]] == c), else from pinned RAM;
+// `slots` [t, j] names that row, for the attend that reads `dst` through it.
+__global__ void q4_qsa_gather_slots_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
+                                           const int32_t* __restrict__ sel_count, int rows, long long ring_lo,
+                                           int ring, KvRows dev, KvRows host, KvRows dst,
+                                           int32_t* __restrict__ slots, KvRowSize sz, QsaMissCache mc) {
+    const long long w = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long t = w / sel_cap;
+    const int j = (int) (w - t * sel_cap);
+    if (t >= rows || j >= sel_count[t]) return;
+    const long long k = t * sel_cap + j;
+    const long long c = sel_ids[k];
+    const KvRows* src = &host;
+    long long r = c;
+    bool q4 = sz.q4 > 0;
+    if (c >= ring_lo) {
+        src = &dev;
+        r = c % ring;
+        q4 = false;
+    } else if (mc.rows > 0) {
+        const int s = mc.cell_slot[c];
+        if (s >= 0 && mc.slot_cell[s] == (int32_t) c) {
+            src = &mc.buf;
+            r = s;
+            q4 = false;
+        }
+    }
+    qsa_copy_cell(dst, k, *src, r, sz, q4, lane);
+    if (lane == 0) slots[k] = (int32_t) k;
+}
+
+// After the gather: each cell it read from pinned RAM (older than the ring, not in the cache), once a call (the stamp),
+// takes the next slot of the layer's cache, copied from the row the gather put it in.  At most mc.rows a call
+// (*mc.added counts them, zeroed before), so that no two cells of a call take one slot.
+__global__ void q4_qsa_cache_add_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
+                                        const int32_t* __restrict__ sel_count, int rows, long long ring_lo,
+                                        uint32_t* __restrict__ stamp, uint32_t epoch, KvRows dst, KvRowSize sz,
+                                        QsaMissCache mc) {
+    const long long w = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long t = w / sel_cap;
+    const int j = (int) (w - t * sel_cap);
+    if (t >= rows || j >= sel_count[t]) return;
+    const long long k = t * sel_cap + j;
+    const long long c = sel_ids[k];
+    if (c >= ring_lo) return;
+    int s = mc.cell_slot[c];
+    if (s >= 0 && mc.slot_cell[s] == (int32_t) c) return;
+    s = -1;
+    if (lane == 0 && atomicExch(stamp + c, epoch) != epoch && atomicAdd(mc.added, 1u) < (unsigned) mc.rows)
+        s = (int) (atomicAdd(mc.clock, 1u) % (unsigned) mc.rows);
+    s = __shfl_sync(0xffffffffu, s, 0);
+    if (s < 0) return;
+    if (lane == 0) mc.slot_cell[s] = -1;
+    qsa_copy_cell(mc.buf, s, dst, k, sz, false, lane);
+    __syncwarp();
+    if (lane == 0) {
+        mc.slot_cell[s] = (int32_t) c;
+        mc.cell_slot[c] = s;
+    }
+}
+}  // namespace
+
+void q4_qsa_gather_slots(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, long long ring_lo,
+                         int ring, KvRows dev, KvRows host, KvRows dst, int32_t* slots, KvRowSize sz, void* stream,
+                         const QsaMissCache* mc, uint32_t* stamp, uint32_t epoch) {
+    if (rows <= 0 || sel_cap <= 0) return;
+    const long long warps = (long long) rows * sel_cap;
+    const int threads = 256;
+    const unsigned blocks = (unsigned) ((warps * 32 + threads - 1) / threads);
+    const QsaMissCache none{};
+    const bool cache = mc && mc->rows > 0 && stamp;
+    q4_qsa_gather_slots_kernel<<<blocks, threads, 0, cs(stream)>>>(sel_ids, sel_cap, sel_count, rows, ring_lo, ring,
+                                                                  dev, host, dst, slots, sz, cache ? *mc : none);
+    if (!cache) {
+        launched("q4_qsa_gather_slots");
+        return;
+    }
+    (void) cudaMemsetAsync(mc->added, 0, sizeof(uint32_t), cs(stream));   // an error shows in launched()
+    q4_qsa_cache_add_kernel<<<blocks, threads, 0, cs(stream)>>>(sel_ids, sel_cap, sel_count, rows, ring_lo, stamp,
+                                                               epoch, dst, sz, *mc);
+    launched("q4_qsa_gather_slots");
+}
+
+void q4_qsa_gather(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, uint32_t* stamp,
+                   uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst, KvRowSize sz,
+                   void* stream) {
+    if (rows <= 0 || sel_cap <= 0) return;
+    const long long warps = (long long) rows * sel_cap;
+    const int threads = 256;
+    const long long blocks = (warps * 32 + threads - 1) / threads;
+    q4_qsa_gather_kernel<<<(unsigned) blocks, threads, 0, cs(stream)>>>(sel_ids, sel_cap, sel_count, rows, stamp,
+                                                                       epoch, ring_lo, ring, dev, host, dst, sz);
+    launched("q4_qsa_gather");
+}
+
+namespace {
 bool g_qsa_g8 = true;   // q4_qsa_attend_g8(): tests compare the two batch instances
 }  // namespace
 

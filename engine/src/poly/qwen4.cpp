@@ -2102,6 +2102,46 @@ void Qwen4::alloc_caches() {
             }
             slots_[(size_t) order[idx]].next_attn_slot = next_s;
         }
+        if (qsa_sel_cap_ > 0 && qsa_gather_on()) {
+            qsa_slot_ = std::clamp(opt_.window, 1, 8);
+            const size_t cells = (size_t) qsa_slot_ * (size_t) qsa_sel_cap_;
+            for (int i = 0; i < 4; ++i)
+                if (qsa_plane_bytes(i) > 0)
+                    qsa_slot_buf_[i] = (uint8_t*) dmalloc(cells * qsa_plane_bytes(i), "QSA token gather rows");
+            qsa_slot_ids_ = (int32_t*) dmalloc(cells * sizeof(int32_t), "QSA token gather ids");
+            if (!qsa_stamp_) {
+                qsa_stamp_ = (uint32_t*) dmalloc((size_t) opt_.max_context * sizeof(uint32_t), "QSA gather stamps");
+                ck(cudaMemset(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t)), "QSA gather stamps");
+            }
+            // 4096 rows a layer took 60K decode's gather from 294 to 126 us a call; 8192 gave 93, 16384 79
+            qsa_mc_rows_ = 4096;
+            if (qsa_mc_rows_ > 0) {
+                const size_t R = (size_t) qsa_mc_rows_;
+                qsa_mc_.assign(slots_.size(), {});
+                int n_mc = 0;
+                for (size_t i = 0; i < slots_.size(); ++i) {
+                    const CacheSlot& S = slots_[i];
+                    if (!qsa_host_rows(S) || S.il < 0 || S.il >= (int) blocks_.size() || blocks_[(size_t) S.il].idx_block <= 0)
+                        continue;
+                    QsaCache& M = qsa_mc_[i];
+                    for (int p = 0; p < 4; ++p)
+                        if (qsa_plane_bytes(p) > 0)
+                            M.buf[p] = (uint8_t*) dmalloc(R * qsa_plane_bytes(p), "QSA cell cache rows");
+                    M.cell_slot = (int32_t*) dmalloc((size_t) opt_.max_context * sizeof(int32_t), "QSA cell cache map");
+                    M.slot_cell = (int32_t*) dmalloc(R * sizeof(int32_t), "QSA cell cache cells");
+                    ck(cudaMemset(M.cell_slot, 0xff, (size_t) opt_.max_context * sizeof(int32_t)), "QSA cell cache");
+                    ck(cudaMemset(M.slot_cell, 0xff, R * sizeof(int32_t)), "QSA cell cache");
+                    ++n_mc;
+                }
+                qsa_mc_ctr_ = (uint32_t*) dmalloc(2 * slots_.size() * sizeof(uint32_t), "QSA cell cache counters");
+                ck(cudaMemset(qsa_mc_ctr_, 0, 2 * slots_.size() * sizeof(uint32_t)), "QSA cell cache counters");
+                std::fprintf(stderr, "strata-poly: %d streamed QSA layers keep %d of their older cells on the card "
+                                     "(%.0f MiB)\n",
+                             n_mc, qsa_mc_rows_,
+                             (double) n_mc * (double) (R * (qsa_row_bytes() + 4) +
+                                                       (size_t) opt_.max_context * 4) / (1 << 20));
+            }
+        }
         if (qsa_sel_cap_ > 0) {
             h_sel_ids_ = (int32_t*) hmalloc((size_t) rows_ * (size_t) qsa_sel_cap_ * sizeof(int32_t), "QSA host sel_ids");
             h_sel_count_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "QSA host sel_count");
@@ -3077,7 +3117,65 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
 // chunks while the first layers run; each call's prepare_ple() waits for the chunks it needs and finds the rows in the
 // row cache.  Only with the Direct reader and one sequence (read() has no co-reads then).
 
+bool Qwen4::qsa_gather_on() const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    const KvFmt f = opt_.kv_format;
+    return kv_ring() > 0 && qsa_sel_cap_ > 0 &&
+           (f == KvFmt::kQ8_0 || f == KvFmt::kQ4_0 || f == KvFmt::kFp16 || nvfp4_kv());
+#endif
+}
+
+// A gathered row's planes as the ring holds them: Q8_0 codes and scales (Q4_0 too: its ring is Q8_0), else K and V
+// alone (FP16, NVFP4) in planes 0 and 2.
+size_t Qwen4::qsa_plane_bytes(int plane) const {
+    const size_t width = (size_t) n_kv_ * head_dim_;
+    if (nvfp4_kv()) return plane % 2 == 0 ? nvfp4_row_bytes() : 0;
+    if (codes_read()) return plane % 2 == 0 ? width : width / 32 * sizeof(uint16_t);
+    return plane % 2 == 0 ? width * sizeof(uint16_t) : 0;
+}
+
+// The staging arrays mapped for `cells` cells (a step of 16K at a time), and the stamps once.  False where the
+// card cannot lend them: the read keeps the per-token gather.
+bool Qwen4::qsa_gather_rows(int64_t cells) {
+    const int64_t most = opt_.max_context;
+    const int64_t rows = std::min<int64_t>(most, (cells + 16383) / 16384 * 16384);
+    for (int i = 0; i < 4; ++i) {
+        const size_t b = qsa_plane_bytes(i);
+        if (b > 0 && !lend_map(qsa_gm_[i], (size_t) rows * b, (size_t) most * b, "QSA gather rows")) return false;
+    }
+    if (!qsa_stamp_) {
+        qsa_stamp_ = (uint32_t*) dmalloc((size_t) most * sizeof(uint32_t), "QSA gather stamps");
+        ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) most * sizeof(uint32_t), cs(st_)), "QSA gather stamps");
+    }
+    static bool said = false;
+    if (!std::exchange(said, true)) {
+        std::fprintf(stderr, "strata-poly: a read's QSA layers past the VRAM ring gather their cells on the card "
+                             "(%.0f MiB lent for %lld cells)\n",
+                     (double) ((size_t) rows * qsa_row_bytes()) / (1 << 20), (long long) rows);
+    }
+    return true;
+}
+
+void Qwen4::qsa_mc_clear() {
+    if (qsa_mc_hi_ == 0) return;
+    for (const QsaCache& M : qsa_mc_)
+        if (M.slot_cell)
+            ck(cudaMemsetAsync(M.slot_cell, 0xff, (size_t) qsa_mc_rows_ * sizeof(int32_t), cs(st_)), "QSA cell cache");
+    qsa_mc_hi_ = 0;
+}
+
+bool Qwen4::qsa_gather_fits(int64_t cells) const {
+    if (!qsa_stamp_) return false;
+    for (int i = 0; i < 4; ++i)
+        if (qsa_gm_[i].mapped < (size_t) cells * qsa_plane_bytes(i)) return false;
+    return true;
+}
+
 void Qwen4::read_begins(const int32_t* tokens, int n) {
+    if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
+    if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
     if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
     ple_ahead_reset();
     ple_pr_seq_ = bound_;
@@ -4406,7 +4504,7 @@ void Qwen4::attn_stream_dense(CacheSlot& B, int slot_idx, int64_t pos, int n, co
 }
 
 // --kv-resident + QSA sparse: gather only the <= 2051 selected rows per token from pinned host RAM into kv_stage_[0].
-void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, const float* q, float* out,
+void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, int n, const float* q, float* out,
                             const float* idx_q, const float* idx_pool) {
     const int ring = kv_ring();
     const bool q8 = codes_read();
@@ -4421,6 +4519,67 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
     const size_t f16_row = kv_stride * sizeof(uint16_t);
     const float* iq_base = idx_q ? idx_q : idx_q_;
     const float* pool_base = idx_pool ? idx_pool : CS.idx_pool;
+    // On the card (qsa_gather_on()): the read's staging arrays (qsa_gather_rows()) where they hold this call's cells,
+    // else each token's cells in rows of their own
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    bool gather = false;
+    long long ring_lo = 0;
+    KvRows g_dev, g_host, g_dst;
+    KvRowSize g_sz;
+    bool slots = false;
+    if (qsa_host_rows(CS) && pos + n > ring && qsa_gather_on()) {
+        const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
+        const void* hs[4] = {};
+        if (nvfp4_kv()) {
+            g_dev.p[0] = CS.k_nvfp4, g_dev.p[2] = CS.v_nvfp4, hs[0] = CS.h_k_nvfp4, hs[2] = CS.h_v_nvfp4;
+        } else if (codes_read()) {
+            g_dev = {{(const uint8_t*) CS.k_codes, (const uint8_t*) CS.k_scales, (const uint8_t*) CS.v_codes,
+                      (const uint8_t*) CS.v_scales}};
+            if (q4) hs[0] = CS.h_k_q4, hs[2] = CS.h_v_q4;
+            else hs[0] = CS.h_k_codes, hs[1] = CS.h_k_scales, hs[2] = CS.h_v_codes, hs[3] = CS.h_v_scales;
+        } else {
+            g_dev.p[0] = (const uint8_t*) CS.keys, g_dev.p[2] = (const uint8_t*) CS.vals;
+            hs[0] = CS.h_keys, hs[2] = CS.h_vals;
+        }
+        for (int i = 0; i < 4; ++i) g_sz.rb[i] = (int) qsa_plane_bytes(i);
+        g_sz.q4 = q4 ? (int) q4_row : 0;
+        bool mapped = true;
+        for (int i = 0; i < 4 && mapped; ++i) {
+            void* hp = nullptr;
+            if (hs[i]) mapped = cudaHostGetDevicePointer(&hp, (void*) hs[i], 0) == cudaSuccess;
+            g_host.p[i] = (const uint8_t*) hp;
+        }
+        if (!mapped) cudaGetLastError();
+        ring_lo = std::max<int64_t>(0, pos + n - ring);
+        gather = mapped && in_read_ && qsa_gather_fits(pos + n);
+        slots = mapped && !gather && qsa_slot_ids_;
+    }
+    // the attend over gathered rows `d` through ids [rows, sel_cap]
+    auto attend_rows = [&](const KvRows& d, const float* qq, const int32_t* ids, const int32_t* cnt, float* o,
+                           int rows) {
+#if !defined(STRATA_GPU_METAL)
+        if (nvfp4_kv()) {
+            q4_qsa_attend_nvfp4(qq, d.p[0], d.p[2], ids, qsa_sel_cap_, cnt, o, score_, score_floats_, head_dim_,
+                                n_head_, n_kv_, rows, attn_scale_, 0, st_);
+            return;
+        }
+#endif
+        q4_qsa_attend(qq, q8 ? nullptr : (const uint16_t*) d.p[0], q8 ? nullptr : (const uint16_t*) d.p[2],
+                      q8 ? Kvq8{(const int8_t*) d.p[0], (const uint16_t*) d.p[1]} : Kvq8{},
+                      q8 ? Kvq8{(const int8_t*) d.p[2], (const uint16_t*) d.p[3]} : Kvq8{}, ids, qsa_sel_cap_, cnt, o,
+                      score_, score_floats_, head_dim_, n_head_, n_kv_, rows, attn_scale_, 0, st_);
+    };
+    if (gather) {
+        g_dst = {{(const uint8_t*) qsa_gm_[0].base, (const uint8_t*) qsa_gm_[1].base, (const uint8_t*) qsa_gm_[2].base,
+                  (const uint8_t*) qsa_gm_[3].base}};
+        if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
+            ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)), "QSA stamps");
+            qsa_epoch_ = 1;
+        }
+    }
+#else
+    (void) slot_idx;
+#endif
 
     for (int off = 0; off < n; off += q_chunk) {
         const int m = std::min(q_chunk, n - off);
@@ -4444,6 +4603,42 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                           score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
             continue;
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (gather) {
+            q4_qsa_gather(qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, m, qsa_stamp_, qsa_epoch_, ring_lo, ring, g_dev,
+                          g_host, g_dst, g_sz, st_);
+            attend_rows(g_dst, q + (size_t) off * hq, qsa_sel_ids_, qsa_sel_count_, out + (size_t) off * hq, m);
+            continue;
+        }
+        if (slots) {
+            const KvRows d{{qsa_slot_buf_[0], qsa_slot_buf_[1], qsa_slot_buf_[2], qsa_slot_buf_[3]}};
+            QsaMissCache mc;
+            if (slot_idx >= 0 && slot_idx < (int) qsa_mc_.size() && qsa_mc_[(size_t) slot_idx].slot_cell) {
+                const QsaCache& M = qsa_mc_[(size_t) slot_idx];
+                mc.buf = {{M.buf[0], M.buf[1], M.buf[2], M.buf[3]}};
+                mc.cell_slot = M.cell_slot;
+                mc.slot_cell = M.slot_cell;
+                mc.clock = qsa_mc_ctr_ + 2 * slot_idx;
+                mc.added = qsa_mc_ctr_ + 2 * slot_idx + 1;
+                mc.rows = qsa_mc_rows_;
+                qsa_mc_hi_ = std::max<int64_t>(qsa_mc_hi_, ring_lo);
+            }
+            for (int t0 = 0; t0 < m; t0 += qsa_slot_) {
+                const int g = std::min(qsa_slot_, m - t0);
+                const int32_t* ids = qsa_sel_ids_ + (size_t) t0 * qsa_sel_cap_;
+                if (mc.rows > 0 && ++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
+                    ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)),
+                       "QSA stamps");
+                    qsa_epoch_ = 1;
+                }
+                q4_qsa_gather_slots(ids, qsa_sel_cap_, qsa_sel_count_ + t0, g, ring_lo, ring, g_dev, g_host, d,
+                                    qsa_slot_ids_, g_sz, st_, &mc, qsa_stamp_, qsa_epoch_);
+                attend_rows(d, q + (size_t) (off + t0) * hq, qsa_slot_ids_, qsa_sel_count_ + t0,
+                            out + (size_t) (off + t0) * hq, g);
+            }
+            continue;
+        }
+#endif
         ck(cudaMemcpyAsync(h_sel_ids_, qsa_sel_ids_, (size_t) m * (size_t) qsa_sel_cap_ * sizeof(int32_t),
                            cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_ids d2h");
         ck(cudaMemcpyAsync(h_sel_count_, qsa_sel_count_, (size_t) m * sizeof(int32_t),
@@ -4515,6 +4710,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
 
 void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n) {
     if (recording_) throw std::logic_error("a streamed attention layer is not recorded");
+    if (pos < qsa_mc_hi_) qsa_mc_clear();   // a rewind (load_state(), keep()): the cells from pos on are rewritten
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     if (B.idx_block > 0) {
@@ -4566,6 +4762,7 @@ int Qwen4::tail_key(int il, int) const {
 }
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
+    if (new_pos < qsa_mc_hi_) qsa_mc_clear();
     BasinKvPool* pool = basinkv_cur();
     if (!pool) return;
     for (const CacheSlot& S : slots_) {
@@ -6241,6 +6438,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+    qsa_mc_clear();
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
 #if defined(STRATA_GPU_METAL)
     if (bound_ == mtp_chain_bound_) {
@@ -7909,6 +8107,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
+    qsa_mc_clear();
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");

@@ -1883,6 +1883,13 @@ protected:
     bool carry_lent_ = false;
     float* carry_take(size_t bytes, size_t most);
     void carry_give();
+    /// VRAM the expert cache lends a read for a model's own buffer: `m` mapped to `bytes` (reserved to `most` on the
+    /// first call), cut from the cache where the card has not that much free.  end_read() gives every one back
+    /// (lend_give()).  False where it cannot be mapped (no VMM, split cards, a full card).
+    bool lend_map(Mapped& m, size_t bytes, size_t most, const char* what);
+    void lend_give();
+    std::vector<Mapped*> lent_maps_;
+    size_t lend_cut_ = 0;
     HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
     void* rs_ = nullptr;      ///< the stream of those copies
     void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
