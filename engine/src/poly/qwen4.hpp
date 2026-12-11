@@ -67,6 +67,11 @@ protected:
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+    bool tree_verify_supported() const override;
+    const PolyTreeSpec* block_tree() const override;
+    bool tree_verify_active(int t) const override;
+    void prepare_tree_verify(const PolyTreeSpec& tree) override;
+    void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
 #else
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
@@ -257,6 +262,7 @@ private:
         int basin_layer = -1;
         int seg_idx = -1;
         int gdn_ro_idx = -1;
+        int qsa_ro_idx = -1;
     };
 
     /// Opt-in Looped Qwen4 sidecar weights resident in VRAM (~22.8 MB for Qwen4-35B-A3B).
@@ -640,6 +646,17 @@ private:
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
     float* ple_ro_in_ = nullptr;
+    bool tree_en_ = false;
+    float tree_temp_ = 1.0f;
+    float tree_decay_ = 0.96f;
+    int tree_width_ = 4;
+    int64_t tree_dense_limit_ = 0;
+    PolyTreeSpec* d_tree_ = nullptr;
+    PolyTreeSpec* h_tree_pin_ = nullptr;
+    Q4KvCompactLayer* d_kv_compact_ = nullptr;
+    int kv_compact_count_ = 0;
+    float* qsa_ro_kraw_ = nullptr;
+    int qsa_ro_count_ = 0;
 #endif
 #endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
