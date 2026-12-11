@@ -3305,7 +3305,7 @@ void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
 void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    const long long* at = recording_ ? at_ : nullptr;
+    const long long* at = (recording_ || tree_verify_) ? at_ : nullptr;
     if (!kv_proj_done) {
         const Dev* ws[2] = {&B.wk, &B.wv};
         float* ys[2] = {kraw_, v_};
@@ -4002,7 +4002,7 @@ int Qwen4::head_key(int il, int n) const {
     int base = 0;
     if (!blocks_[(size_t) il].gdn) {
         if (tree_verify_) {
-            base = 31;
+            base = 32 + room_key(n);
         } else if (basinkv_on()) {
             const BasinKvPool* pool = basinkv_cur();
             base = (pool && pos_ + n > pool->resident_tokens()) ? 30 : room_key(n);
@@ -4303,7 +4303,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    const long long* at = recording_ ? at_ : nullptr;
+    const long long* at = (recording_ || tree_verify_) ? at_ : nullptr;
     const bool q8 = codes_read();
 
     const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
@@ -4358,30 +4358,29 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (tree_verify_ && d_tree_ && !use_qsa) {
-        q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, pos, n, st_, at);
+        const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
+        q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
         bool ok_v3 = false;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (q4_qsa_v3_enabled()) {
-            const size_t hq = (size_t) n_head_ * head_dim_;
             void* q8_dst = q_wo ? q8_ : nullptr;
             float* out_dst = q_wo ? nullptr : att_;
             ok_v3 = nvfp4_kv()
                 ? q4_qsa_attend_v3(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, S.k_nvfp4, S.v_nvfp4,
-                                   qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, out_dst, score_, score_floats_,
+                                   qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
                                    head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst)
                 : q4_qsa_attend_v3(q_, kc, vc, kq8, vq8, nullptr, nullptr,
-                                   qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, out_dst, score_, score_floats_,
+                                   qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
                                    head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst);
             if (ok_v3) attn_gated_done = true;
-            (void) hq;
         }
 #endif
         if (!ok_v3) {
             if (nvfp4_kv()) {
-                q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
                                     att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
             } else {
-                q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
                               att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
             }
         }

@@ -13995,7 +13995,7 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         return false;
     };
-    if (replay) {   // a pair a token: a window's tokens may go one by one, each from its own
+    if (replay || tree_verify_) {   // a pair a token: a window's tokens may go one by one, each from its own
         if (tree_verify_) {
             const long long t0_turn = turn(pos_);
             for (int t = 0; t < n; ++t) {
