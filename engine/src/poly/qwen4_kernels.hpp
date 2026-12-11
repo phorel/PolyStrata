@@ -72,6 +72,32 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
                      void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
 
+/// Commit row mapping for read-only verify (linear 0..n_keep-1 when path==nullptr, or tree path idx[0..n_keep-1]).
+struct Q4CommitPath {
+    int8_t idx[16];
+};
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Per-layer read-only GDN verify descriptor (zero writes to live past/state during verify).
+struct Q4GdnRoLayer {
+    float* past;      ///< [conv_dim * 3] live conv state
+    float* state;     ///< [v_heads * s_dim * s_dim] live GDN state
+    float* raw_qkv;   ///< [max_rows, conv_dim] pre-conv raw inputs stashed during RO verify
+    float* qkv;       ///< [max_rows, conv_dim] post-conv/L2 QKV stashed during RO verify
+    float* alpha;     ///< [max_rows, v_heads] decay stashed during RO verify
+    float* beta;      ///< [max_rows, v_heads] share stashed during RO verify
+};
+
+/// Read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `hist`; stashes `conv_in` into `ro_in`.
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Commits `n_keep` accepted PLE rows (linear 0..n_keep-1 or `path->idx[0..n_keep-1]`) into `hist`.
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream);
+#endif
+
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
                           const SeqStates& seqs, float* hidden, int channels, int conv_k, int dil, void* stream);
@@ -145,6 +171,22 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
+/// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
+void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                            const float* dt, const float* a, const float* state, const float* o_norm,
+                            float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                            float eps, void* stream);
+
+/// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
+/// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream);
+#endif
 
 #if !defined(STRATA_GPU_METAL)
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +

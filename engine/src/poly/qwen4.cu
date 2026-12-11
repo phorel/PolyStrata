@@ -532,6 +532,55 @@ q4_ple_hist_update_kernel(const float* __restrict__ conv_in, float* __restrict__
     for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// Read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `hist`; stashes `conv_in` into `ro_in`.
+__global__ void __launch_bounds__(256)
+q4_ple_conv_res_ro_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
+                          const float* __restrict__ w_conv, const float* __restrict__ hist,
+                          float* __restrict__ ro_in, float* __restrict__ hidden,
+                          int channels, int conv_k, int dil, int rows) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const int hlen = (conv_k - 1) * dil;
+    float h[16];
+    const float* hc_ptr = hist + (size_t) c * hlen;
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+
+    const float* wc = w_conv + (size_t) c * conv_k;
+    for (int t = 0; t < rows; ++t) {
+        const size_t idx = (size_t) t * channels + c;
+        const float x_cur = conv_in[idx];
+        ro_in[idx] = x_cur;
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) {
+            sum = fmaf(h[k * dil], wc[k], sum);
+        }
+        sum = fmaf(x_cur, wc[conv_k - 1], sum);
+        const float act = sum * q4_sigmoid(sum);
+        hidden[idx] += gated[idx] + act;
+
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = x_cur;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_ple_hist_commit_kernel(const float* __restrict__ ro_in, float* __restrict__ hist,
+                          int channels, int hlen, int n_keep, Q4CommitPath path, bool use_path) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float h[16];
+    float* hc_ptr = hist + (size_t) c * hlen;
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = use_path ? (int) path.idx[step] : step;
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = ro_in[(size_t) row * channels + c];
+    }
+    for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+}
+#endif
+
 // ---- 3. QSA Indexer & Sparse GQA Attention Kernels ----
 
 __device__ __forceinline__ void pool_and_rope_block(
@@ -1603,6 +1652,194 @@ q4_gdn_state_reg_seqs_kernel(const float* qkv, const float* decay,
                                seqs.state[k], out + row0 * d_inner, dim, n_head, k_heads, seqs.rows[k],
                                seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u);
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// Read-only fused GDN conv4+SiLU + Q/K L2 norm + alpha/beta gates: never mutates `past`; stashes raw inputs
+// (`ro_raw_qkv`) alongside `qkv_out`/`alpha_out`/`beta_out` for single-launch commit in keep().
+__global__ void __launch_bounds__(128)
+q4_gdn_conv_l2_gates_ro_kernel(const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
+                               const float* __restrict__ conv_w, const float* __restrict__ past,
+                               float* __restrict__ ro_raw_qkv, float* __restrict__ qkv_out,
+                               float* __restrict__ alpha_out, float* __restrict__ beta_out,
+                               const float* __restrict__ dt, const float* __restrict__ a,
+                               int s_dim, int k_heads, int v_heads, int rows, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = (int) blockIdx.x;
+    const int d = (int) threadIdx.x;
+
+    if (b == conv_heads) {
+        const int total = rows * v_heads;
+        for (int at = d; at < total; at += (int) blockDim.x) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            const float* ba = beta_alpha + (size_t) t * (size_t) (2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+            beta_out[at] = q4_sigmoid(raw_b);
+        }
+        return;
+    }
+
+    __shared__ float part[4];
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const size_t qg_stride = (size_t) (conv_dim + d_inner);
+    const int c = b * s_dim + d;
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = 1.0f / sqrtf(float(s_dim));
+
+    const float* wc = conv_w + (size_t) c * 4;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    const float* st = past + (size_t) c * 3;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < rows; ++t) {
+        const float v = qkv_gate[(size_t) t * qg_stride + c];
+        ro_raw_qkv[(size_t) t * conv_dim + c] = v;
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        float y = sum * q4_sigmoid(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part);
+            y = y / sqrtf(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[(size_t) t * conv_dim + c] = y;
+    }
+}
+
+// Read-only register-resident GDN state update: 0-ULP identical outputs to q4_gdn_state_reg_kernel,
+// but performs zero DRAM writes to live state `s` or snapshots.
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_ro_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
+                           const float* __restrict__ share, const float* __restrict__ s,
+                           float* __restrict__ out, int dim, int n_head, int k_heads, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * k_heads;
+    const size_t d_inner = (size_t) dim * n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * dim + j) * dim;
+    const float* col = s + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+
+    float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + (size_t) row * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[(size_t) hk * dim + lane + k * WARP];
+            kk[k] = x[keys + (size_t) hk * dim + lane + k * WARP];
+        }
+        v = x[2 * keys + (size_t) h * dim + j];
+        dc = decay[(size_t) row * n_head + h];
+        sh = share[(size_t) row * n_head + h];
+    };
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = fmaf(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fmaf(nv, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+        va = vb;
+        da = db;
+        sa = sb;
+    }
+}
+
+// Single-launch commit of ALL GDN layers' `state` and conv `past` for `n_keep` accepted tokens
+// (linear rows 0..n_keep-1 when !use_path, or path.idx[0..n_keep-1] when use_path).
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_commit_all_layers_kernel(const Q4GdnRoLayer* __restrict__ layers,
+                                int dim, int n_head, int k_heads, int n_keep,
+                                int state_blocks, Q4CommitPath path, bool use_path) {
+    const Q4GdnRoLayer info = layers[blockIdx.y];
+    const int bx = (int) blockIdx.x;
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * dim;
+        const int cb = bx - state_blocks;
+        if (cb >= conv_heads) return;
+        const int c = cb * dim + (int) threadIdx.x;
+        float* st = info.past + (size_t) c * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = use_path ? (int) path.idx[step] : step;
+            const float v = info.raw_qkv[(size_t) row * conv_dim + c];
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+        return;
+    }
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = bx / per_head, hk = h % k_heads;
+    const int j = (bx % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * k_heads;
+    const size_t d_inner = (size_t) dim * n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * dim + j) * dim;
+    float* col = info.state + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = use_path ? (int) path.idx[step] : step;
+        const float* x = info.qkv + (size_t) row * row_n;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[keys + (size_t) hk * dim + lane + k * WARP];
+        const float va = x[2 * keys + (size_t) h * dim + j];
+        const float da = info.alpha[(size_t) row * n_head + h];
+        const float sa = info.beta[(size_t) row * n_head + h];
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[k] = fmaf(da, c[k], ka[k] * delta);
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+}
+#endif
 
 // Fused per-head RMSNorm + strided sigmoid(z) gate + optional Q8_1 quantization directly into out_xq for B.wo.
 // Grid: rows * v_heads, Block: s_dim (128 = 4 full warps).
@@ -2969,6 +3206,31 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
     launched("q4_ple_conv_res");
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream) {
+    if (rows <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res_ro: hist_len must be 1..16");
+    q4_ple_conv_res_ro_kernel<<<grid_div(channels, 256), 256, 0, cs(stream)>>>(
+        conv_in, gated, w_conv, hist, ro_in, hidden, channels, conv_k, dil, rows);
+    launched("q4_ple_conv_res_ro");
+}
+
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream) {
+    if (n_keep <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_hist_commit: hist_len must be 1..16");
+    Q4CommitPath p{};
+    if (path) p = *path;
+    q4_ple_hist_commit_kernel<<<grid_div(channels, 256), 256, 0, cs(stream)>>>(
+        ro_in, hist, channels, hlen, n_keep, p, path != nullptr);
+    launched("q4_ple_hist_commit");
+}
+#endif
+
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
                           const SeqStates& seqs, float* hidden, int channels, int conv_k, int dil, void* stream) {
     if (seqs.n < 1 || seqs.n > SeqStates::kMax)
@@ -3203,6 +3465,58 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                    out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
     launched("q4_gdn_out_sigmoid_quant");
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                            const float* dt, const float* a, const float* state, const float* o_norm,
+                            float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                            float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_decode_fused_ro: requires s_dim == 128");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+
+    launch_pdl(q4_gdn_conv_l2_gates_ro_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
+               qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a,
+               s_dim, k_heads, v_heads, rows, eps);
+    launched("q4_gdn_conv_l2_gates_ro");
+
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    launch_pdl(q4_gdn_state_reg_ro_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
+               ro_qkv, ro_alpha, ro_beta, state, out, s_dim, v_heads, k_heads, rows);
+    launched("q4_gdn_state_reg_ro");
+
+    if (out_xq)
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
+    else
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
+    launched("q4_gdn_out_sigmoid_quant");
+}
+
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream) {
+    if (n_layers <= 0 || n_keep <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int threads = columns * WARP;   // 128 == s_dim
+    Q4CommitPath p{};
+    if (path) p = *path;
+    q4_gdn_commit_all_layers_kernel<4><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers),
+                                         dim3((unsigned) threads), 0, cs(stream)>>>(
+        d_layers, s_dim, v_heads, k_heads, n_keep, state_blocks, p, path != nullptr);
+    launched("q4_gdn_commit_all_layers");
+}
+#endif
 
 void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,

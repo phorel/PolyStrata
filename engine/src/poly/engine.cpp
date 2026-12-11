@@ -7919,8 +7919,13 @@ void Engine::alloc() {
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
-    // window(): the state after tokens of it, for keep(), and every token's logits
-    snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    // window(): the state after tokens of it, for keep(), and every token's logits.
+    // When ro_verify_supported() is true, window() never writes snapshots (only 1 slot is kept for burst_window()).
+    if (ro_verify_supported()) {
+        snap_places_ = (rec_n_ > 0 && opt_.window > 1) ? 1 : 0;
+    } else {
+        snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    }
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
     // step() with guesses: every sequence's state after its first row
@@ -7960,6 +7965,7 @@ void Engine::alloc() {
         park_bound();
         take_bound(0);
     }
+    alloc_ro_verify();
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
     // (batched()).  The model's layers: the draft block's experts never run a batch at a time.
@@ -8305,6 +8311,8 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     full_graph_synced_ = false;
+    ro_verify_ = false;
+    win_ro_verify_ = false;
     burst_n_ = 0;
     clear_fused_draft();
     OnCard here(device_, split_);
@@ -14178,7 +14186,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
     if (whole) {
-        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0,
+                             ro_verify_ ? 1 : 0};
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
@@ -16337,9 +16346,11 @@ void Engine::window(const int32_t* tokens, int t) {
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
+    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
     windowed_ = true;
-    snap_bits_ = snap_tokens(t);
-    snap_at_ = snap_;
+    ro_verify_ = use_ro;
+    snap_bits_ = use_ro ? 0u : snap_tokens(t);
+    snap_at_ = use_ro ? nullptr : snap_;
     if (want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
     try {
@@ -16348,11 +16359,14 @@ void Engine::window(const int32_t* tokens, int t) {
     } catch (...) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         windowed_ = false;
+        ro_verify_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
     }
     windowed_ = false;
+    ro_verify_ = false;
+    win_ro_verify_ = use_ro;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
@@ -16450,7 +16464,11 @@ void Engine::keep(int n) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    if (n < win_) {
+    if (win_ro_verify_) {
+        win_ro_verify_ = false;
+        commit_ro_verify(n);
+        if (n < win_) on_keep_truncate(pos_ + n, n, win_);
+    } else if (n < win_) {
         // The state after the last right token, when that token left it.  Else the one of the last token before
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.

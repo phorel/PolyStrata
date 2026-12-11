@@ -311,7 +311,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 22;
+constexpr uint32_t kPolyEngineAbiRev = 23;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1057,6 +1057,15 @@ protected:
         (void) t;
         return false;
     }
+    /// True: recurrent layers support read-only verify (zero snapshot writes during window() + single-launch commit
+    /// in keep()), so alloc() only needs 1 snapshot slot for burst_window() and keep() never replays the model.
+    virtual bool ro_verify_supported() const { return false; }
+    virtual bool ro_verify_active(int t) const {
+        (void) t;
+        return false;
+    }
+    virtual void alloc_ro_verify() {}
+    virtual void commit_ro_verify(int n) { (void) n; }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
@@ -1599,6 +1608,8 @@ protected:
     float* snap_at_ = nullptr;   ///< where the call under way leaves the first of its states
     unsigned snap_bits_ = 0;     ///< the tokens of the call under way that leave their state, a bit a token
     bool windowed_ = false;      ///< the call under way is a window's
+    bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
+    bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
     // step() with guesses: a place for every sequence's state after its first row, and what keep_step() settles
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
