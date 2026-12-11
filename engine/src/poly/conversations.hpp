@@ -555,6 +555,17 @@ public:
         due_.clear();
     }
 
+    /// A change that makes every held sequence stale (a control-vector switch): forget all of them, not just the
+    /// current one, so resume() cannot restore a state computed with the other setting.  The caller resets the engine.
+    void drop_all() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        for (auto& s : slots_) s = Slot{};
+        pinned_.clear();
+        due_.clear();
+        after_.clear();
+    }
+
+
     /// The engine's sequence is about to hold another conversation, read elsewhere (a batch slot's copy): the one
     /// it holds is parked, as resume() parks it, or forgotten.  adopt() then says what it holds.
     void leave() {

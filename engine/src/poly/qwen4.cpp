@@ -20,6 +20,8 @@
 #include "vram_physical.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/cold_budget.hpp"
+#include "strata/kernels/cvec.hpp"
+
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "qwen4_ple_mtp.hpp"
@@ -6084,6 +6086,12 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     if (opt_.defer_rank >= 0 && n <= kStageRows && gr_inj_def_ && can_defer_step(il)) {
         copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Control vector: steer every hc residual stream right after this layer's FFN write has landed in r_.
+    // write=false: r_ already holds the layer's output (the fused next-layer read is handled separately).
+    if (strata::kernels::cvec().covers(il))
+        strata::kernels::cvec_apply(r_, il, n, hc_dim_, nullptr, 0, nullptr, 0, /*write=*/false, cs(st_));
+#endif
     dbg("l_last", il, r_, hc_dim_);
     if (loop_on() && il == loop_core_end_ - 1) {
         auto copy_hc = [&](const float* src, float* dst) {

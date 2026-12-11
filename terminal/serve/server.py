@@ -68,6 +68,11 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Global control-vector switch (the web page's toggle). "loaded" is fixed at engine start; "enabled" is the
+# current global setting, on by default when a vector is loaded. The engine takes cvec=0|1 per request.
+CVEC_STATE = {"loaded": False, "enabled": True}
+
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
@@ -1760,6 +1765,11 @@ class StrataEngine:
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
+        # cvec gate belongs to the old engine: clear it with the gen bump, before new requests can be admitted
+        if "cvec_gate" in self.__dict__:
+            with self.slot_cv:
+                self.cvec_gate.clear()
+                self.slot_cv.notify_all()
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
@@ -1818,6 +1828,10 @@ class StrataEngine:
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            # cvec batch gate: cvec is one device-wide flag, so requests with different values must not decode at
+            # the same time. A batch is one cvec value; another value waits until this batch has fully ended.
+            self.cvec_gate: dict[int, list] = {}         # gen -> [active value (0|1|None), active request count]
+            self._cvec_next_id = 0                      # monotonic request ids (never reused: no id() aliasing)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -2324,10 +2338,14 @@ class StrataEngine:
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
-        started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
+        """`cvec=0|1` for this request. A request's `cvec` (if given) wins; otherwise the global web toggle is used.
+        The old name `experimental_speed_projection` is still read as an alias for `cvec`."""
+        on = sampling.get("cvec")
+        if on is None:
+            on = sampling.get("experimental_speed_projection")
+        if isinstance(on, bool):
+            return f" cvec={int(on)}"
+        return " cvec=1" if CVEC_STATE["enabled"] else " cvec=0"
 
     def turn_key(self, ids) -> str:
         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
@@ -2453,7 +2471,7 @@ class StrataEngine:
     def _send_bco(self, slot: int, prompt, payload_bytes: bytes | None = None) -> None:
         self._send_tokens(f"BCO {slot}", prompt, payload_bytes=payload_bytes)
 
-    def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
+    def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool, done=None) -> None:
         """#4451: a request left (cancel, disconnect, error) and the engine has not yet given the line that ends its
         exchange (`until`: DONE of a solo read, BADM of an admission) while it said nothing for DRAIN_TIMEOUT_S.  The control lines (and the
         admission's slot) stay with this exchange - nobody else is given them - until the engine confirms, so what it
@@ -2474,6 +2492,7 @@ class StrataEngine:
                         paused_slots.discard(slot)
 
         def run():
+            handed_done = False
             try:
                 line = self._drain_control(until, timeout=self.QUARANTINE_S, born=born, lines_q=lines_q)
                 if line is None:
@@ -2481,7 +2500,8 @@ class StrataEngine:
                 cont = bool(until == "BADM" and line and line.startswith("BADM ") and line.split()[2:3] == ["1"])
                 if slot is not None and self.gen == born:
                     if cont and self.alive():
-                        self._release_slot_when_done(slot, None, born)      # it went on in the slot: BSTOP, free at BDONE
+                        self._release_slot_when_done(slot, None, born, done=done)   # goes on in the slot: BSTOP, free at BDONE
+                        handed_done = done is not None    # _release_slot_when_done calls done at its BDONE
                     else:
                         with self.slot_cv:
                             busy[slot] = False
@@ -2494,6 +2514,8 @@ class StrataEngine:
             finally:
                 if holding:
                     self.ctl.release()
+                if done is not None and not handed_done:
+                    done()                                # no slot to wait for: release the cvec gate now
                 with self.slot_cv:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
@@ -2719,16 +2741,21 @@ class StrataEngine:
         if self.gen == born and self.alive():
             self._silent(what)
 
-    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None):
+    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None, done=None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
-        come before BDONE, all but the last are what the slot holds then (the next turn of its conversation)."""
+        come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).
+        `done`: called when the slot is truly free (or gone), so a cvec gate is released only after BDONE."""
         if slot >= len(self.slot_q):                    # the engine restarted with fewer slots: this one is gone
             with self.slot_cv:
                 self.slot_claims.discard(slot)
+            if done is not None:
+                done()
             return
         if born is not None and self.gen != born:       # #4451: the engine this slot belonged to is gone; BSTOP now would stop
-            return                                      # (and the wait below would read) a request of the NEW engine
+            if done is not None:                        # (and the wait below would read) a request of the NEW engine
+                done()
+            return
         born = self.gen if born is None else born
         try:
             self._send(f"BSTOP {slot}")
@@ -2739,7 +2766,9 @@ class StrataEngine:
         active_decode = self.__dict__.get("active_decode_slots")
         paused_slots = self.__dict__.get("slot_paused")
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
-            return               # do): these sets may be the NEW engine's, whose request holds this slot number now
+            if done is not None: # do): these sets may be the NEW engine's, whose request holds this slot number now
+                done()
+            return
         with self.slot_cv:
             # Transfer the claim before the waiter can free the slot. A queued BDONE may let the next request
             # claim it immediately; the previous request must not discard that new claim afterwards.
@@ -2787,6 +2816,8 @@ class StrataEngine:
                 if paused_slots is not None:
                     paused_slots.discard(slot)
                 self.slot_cv.notify_all()
+            if done is not None:                         # slot is free now (BDONE or engine gone): release the cvec gate
+                done()
         threading.Thread(target=wait, daemon=True).start()
 
     def _claim_slot(self, slot: int) -> None:
@@ -2929,6 +2960,83 @@ class StrataEngine:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
         return True
+
+    # ---- cvec batch gate ------------------------------------------------------------------
+    # cvec is one flag per device (not per slot), so all requests decoding at once must use the same value.
+    # Different values are admitted as separate batches: a second value waits until the first batch has fully
+    # ended (all its slots BDONE). These helpers run under slot_cv; the gate is per engine generation so a
+    # restart cannot let an old request's release decrement the new engine's count.
+
+    @staticmethod
+    def _cvec_admittable(st, v: int) -> bool:
+        """One predicate for both wait and try, so a waiter can never be told 'go' and then refused."""
+        if st is None:
+            return True
+        batch_free = st[1] == 0 or st[0] == v          # empty, or this value's batch is running
+        no_other_waiter = st[3] is None or st[3][0] == v
+        return batch_free and no_other_waiter
+
+    def _cvec_try(self, v: int, gen: int, owner) -> bool:
+        """Admit this request to the active cvec batch. Caller holds ctl and has not sent GEN/BGEN yet."""
+        with self.slot_cv:
+            st = self.cvec_gate.get(gen)
+            if st is None:
+                st = self.cvec_gate[gen] = [None, 0, set(), None]  # [value, count, released ids, waiting (v, owner)]
+            if not self._cvec_admittable(st, v):
+                if st[1] and st[0] != v and st[3] is None:
+                    st[3] = (v, owner)                   # different value waiting: stop taking the current batch
+                return False
+            if st[3] is not None and st[3][1] is owner:  # I was the waiter: clear my own claim
+                st[3] = None
+            st[0], st[1] = v, st[1] + 1
+            return True
+
+    def _cvec_done(self, gen: int, req_id=None, owner=None) -> None:
+        """This request left. Call once its slot is truly free (BDONE seen), so the flag cannot flip early.
+        `req_id` makes it idempotent (a background path and finally may both try); `owner` clears a waiter claim."""
+        with self.slot_cv:
+            st = self.cvec_gate.get(gen)
+            if st is not None:
+                if req_id is None or req_id not in st[2]:
+                    if req_id is not None:
+                        st[2].add(req_id)                # global-monotonic id: never cleared, so a late done is a no-op
+                    st[1] = max(0, st[1] - 1)
+                    if st[3] is not None and st[3][1] is owner:
+                        st[3] = None                     # a cancelled waiter releases its claim
+                    if st[1] == 0:
+                        st[0] = None                     # empty: the waiting batch (if any) takes over next
+            self.slot_cv.notify_all()
+
+    def _cvec_wait(self, v: int, cancel, owner):
+        """Generator: wait for a matching (or empty) batch without holding ctl or a slot. False = cancelled."""
+        beat = time.monotonic()
+        while True:
+            deadline = getattr(cancel, "_strata_queue_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                self._cvec_unwait(self.gen, owner)
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if cancel.is_set():
+                self._cvec_unwait(self.gen, owner)
+                return False
+            with self.slot_cv:
+                st = self.cvec_gate.get(self.gen)
+                ok = self._cvec_admittable(st, v)
+                if not ok and st is not None and st[1] and st[0] != v and st[3] is None:
+                    st[3] = (v, owner)                   # register early, before taking ctl
+                if ok:
+                    return True
+                self.slot_cv.wait(timeout=0.5)           # always wait: no busy spin when wait says go but try says no
+            if time.monotonic() - beat >= 10.0:         # heartbeat like _take_control, for disconnect detection
+                beat = time.monotonic()
+                yield None
+
+    def _cvec_unwait(self, gen: int, owner) -> None:
+        """Drop this request's pending waiter claim (cancel / timeout) so it cannot block others."""
+        with self.slot_cv:
+            st = self.cvec_gate.get(gen)
+            if st is not None and st[3] is not None and st[3][1] is owner:
+                st[3] = None
+            self.slot_cv.notify_all()
 
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
@@ -3161,12 +3269,31 @@ class StrataEngine:
         prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
         if prompt_bytes is not None:
             cancel._strata_prompt_bytes = prompt_bytes
-        ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
-        if not ok:
-            self._release_preslot(cancel)
-            return
-        holding, born = True, self.gen                  # (the engine it now has the control lines of)
+        # cvec batch gate: requests with a different cvec value decode in separate batches. Wait for a matching
+        # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
+        my_cvec = 1 if " cvec=1" in keys0 else 0
+        with self.slot_cv:
+            self._cvec_next_id += 1
+            cvec_gen_id = self._cvec_next_id             # monotonic, never reused
+        cvec_entered, cvec_gen = False, None
+        while True:
+            go = yield from self._cvec_wait(my_cvec, cancel, cvec_gen_id)
+            if not go:
+                self._release_preslot(cancel)
+                return
+            ok = yield from self._take_control(cancel, len(prompt), new=True,
+                                               prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
+            if not ok:
+                self._cvec_unwait(self.gen, cvec_gen_id)
+                self._release_preslot(cancel)
+                return
+            born = self.gen
+            if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
+                self.ctl.release()
+                continue                                # back to _cvec_wait, without ctl or slot
+            cvec_entered, cvec_gen = True, born
+            break
+        holding = True                                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
         active_decode, paused_slots, waiters = self._decode_permit_state()
@@ -3195,6 +3322,9 @@ class StrataEngine:
                         ok = yield from self._take_control(cancel, len(prompt))
                         if not ok:
                             return
+                        if cvec_entered and self.gen != cvec_gen:       # restart: my gate count was on the old engine
+                            self.ctl.release()
+                            raise EngineDied("the engine restarted while this request was queued; retry it")
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                         active_decode, paused_slots, waiters = self._decode_permit_state()
@@ -3342,6 +3472,9 @@ class StrataEngine:
                                 ok = yield from self._take_control(cancel, len(prompt))
                                 if not ok:
                                     return
+                                if cvec_entered and self.gen != cvec_gen:  # restart: gate count was on the old engine
+                                    self.ctl.release()
+                                    raise EngineDied("the engine restarted while this request was queued; retry it")
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                                 active_decode, paused_slots, waiters = self._decode_permit_state()
@@ -3719,10 +3852,15 @@ class StrataEngine:
             except EngineDied:
                 pass
             handed = False
+            cvec_done_cb = (lambda: self._cvec_done(cvec_gen, cvec_gen_id, cvec_gen_id)) if cvec_entered else None
+            cvec_gate_handled = False                   # the gate release is done or owned by a background path
             if undrained is not None:
                 # #4451: the engine has not said it is done with this request; whatever it prints later must not be read
                 # by the next one.  The control lines (and the admission's slot) stay quarantined until it does.
-                self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None, holding)
+                self._quarantine_control(undrained, born, lines_q, slot if undrained == "BADM" else None,
+                                         holding, done=cvec_done_cb)
+                if cvec_done_cb is not None:
+                    cvec_gate_handled = True            # quarantine's thread will call done exactly once
                 holding, handed = False, True
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
@@ -3777,10 +3915,15 @@ class StrataEngine:
                         active_decode.discard(slot)
                         paused_slots.discard(slot)
                         self.slot_cv.notify_all()
+                    if cvec_done_cb is not None and not cvec_gate_handled:
+                        cvec_done_cb()                  # slot freed here: release the cvec gate now
+                        cvec_gate_handled = True
                 elif phase == "slot":
                     held[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self._release_slot_when_done(slot, stream, born)    # keeps active_decode until BDONE
+                    self._release_slot_when_done(slot, stream, born, done=cvec_done_cb)   # keeps active_decode until BDONE
+                    if cvec_done_cb is not None:
+                        cvec_gate_handled = True        # the background path now owns the gate release
                 else:
                     with self.slot_cv:
                         busy[slot] = False
@@ -3788,6 +3931,12 @@ class StrataEngine:
                         active_decode.discard(slot)
                         paused_slots.discard(slot)
                         self.slot_cv.notify_all()
+                    if cvec_done_cb is not None and not cvec_gate_handled:
+                        cvec_done_cb()
+                        cvec_gate_handled = True
+            # Solo path, no slot, or an early exit: nothing owns a background release, so close the gate here.
+            if cvec_done_cb is not None and not cvec_gate_handled:
+                cvec_done_cb()
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
@@ -3942,7 +4091,9 @@ class StrataEngine:
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
-            self._send_gen("GEN", 0, " prefill=1", ids, proc0=proc0, via_send=False)
+            # carry the cvec key: the engine defaults cvec=1 when it is absent, which would compute this prefix
+            # with the wrong vector when the global/toggle is off (and it would later be dropped on the first flip)
+            self._send_gen("GEN", 0, " prefill=1" + keys, ids, proc0=proc0, via_send=False)
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
@@ -10218,7 +10369,8 @@ class Service:
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
                             self.history.append({
                                 "id": request_id,
-                                "projection": (sampling or {}).get("experimental_speed_projection") is not False
+                                "projection": ((sampling or {}).get("cvec", (sampling or {}).get(
+                                    "experimental_speed_projection")) is not False)
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
@@ -11524,6 +11676,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None or svc.has_vision(), "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
+                                 "cvec": dict(CVEC_STATE),
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
@@ -11629,6 +11782,25 @@ def make_handler(svc: Service):
                 return
             if path == "/config":
                 self._config_post()
+                return
+            if path == "/api/cvec":                          # the Monitor's global cvec toggle; key checked above
+                # API key: same as any POST - Authorization: Bearer <key> or x-api-key: <key> (OpenAI-style header).
+                if not CVEC_STATE["loaded"]:
+                    # No control vector loaded: ignore the toggle, report it as a no-op instead of an error.
+                    self._json(200, {"loaded": False, "enabled": False, "ignored": True})
+                    return
+                try:
+                    req = json.loads(self._body() or b"{}")
+                except ValueError:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "bad JSON"}})
+                    return
+                on = req.get("on")
+                if not isinstance(on, bool):
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "'on' must be true or false"}})
+                    return
+                CVEC_STATE["enabled"] = on
+                print(f"[strata] control vector {'on' if on else 'off'} globally (web toggle)", flush=True)
+                self._json(200, {"loaded": True, "enabled": on})
                 return
             if path in ("/api/models/load", "/api/models/unload"):
                 self._models_post(path)
@@ -13857,6 +14029,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.allowed_hosts:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
+    # A loaded control vector is on by default; the web page can turn it off globally until the next restart.
+    CVEC_STATE["loaded"] = any(str(x) in ("--control-vector", "--control-vector-scaled")
+                               for x in (cfg.get("args") or []))
+    CVEC_STATE["enabled"] = CVEC_STATE["loaded"]
+    if CVEC_STATE["loaded"]:
+        print("[strata] control vector on; the Monitor's cvec button can turn it off for all requests", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "

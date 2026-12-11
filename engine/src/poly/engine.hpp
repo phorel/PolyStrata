@@ -99,6 +99,13 @@ struct Options {
     std::string model;
     std::vector<std::string> shards;  ///< --shard PATH (repeatable): further GGUF files of the
                                       ///< model, for renamed or metadata-stripped splits
+
+    // control vector (--control-vector*): applied after each layer's FFN write, llama.cpp-compatible
+    std::vector<std::pair<std::string, float>> cvec_files;  ///< file:scale (repeatable / comma-separated)
+    int cvec_first = 0, cvec_last = -1;   ///< steered layers, inclusive (0/-1 = all)
+    int cvec_mode = 1;                    ///< 0 = project, 1 = add
+    int cvec_single = -1;                 ///< --cvec-dir single:L
+
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"

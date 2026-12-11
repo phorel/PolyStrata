@@ -35,6 +35,8 @@
 #include "mmq.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/cvec.hpp"
+
 #include "split_plan.hpp"
 #include "wide_cap.hpp"
 #include "strata/poly/cold_budget.hpp"
@@ -4817,6 +4819,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             e->stage_pool_bytes_ = (size_t) stage_caps[k] << 20;
         }
         ck(cudaSetDevice(split_devs[k]), "cudaSetDevice");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // Every stage's device needs the control vector tables before graphs are captured on it.
+        if (strata::kernels::cvec().loaded()) {
+            std::string cvec_err;
+            if (!strata::kernels::cvec_replicate(cvec_err))
+                throw std::runtime_error("card " + std::to_string(k) + ": control vector: " + cvec_err);
+        }
+#endif
         try {
             e->load(so);
         } catch (const std::runtime_error& err) {

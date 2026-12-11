@@ -46,6 +46,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <sstream>
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/cvec.hpp"
+
 #include <vector>
 
 #ifdef _WIN32
@@ -1504,7 +1508,8 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, const std::vector<int32_t>* bin_ids = nullptr) {
+               std::vector<uint64_t>& img_keys, int& req_cvec, const std::vector<int32_t>* bin_ids = nullptr) {
+    req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
@@ -1544,6 +1549,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             prefix_at = pos;
         }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
+        else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
         } else if (key == "logit_bias") {
@@ -3307,6 +3313,8 @@ int serve(Session& ss) {
         piece_t0 = Clock::now();
         return true;
     };
+    bool cvec_cached = true;   // the cvec state the conversation in the engine was computed with
+
     for (;;) {
         std::string line;
         if (!writing()) {
@@ -3648,7 +3656,8 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
+        int req_cvec = 1;
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -3681,6 +3690,27 @@ int serve(Session& ss) {
             continue;
         }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // Per-request cvec switch: a loaded vector follows cvec=0|1; drop the held conversation when it flips,
+        // so no residual computed with the other setting is reused.  cvec_set_enabled syncs all devices, so only
+        // call it on a change (between requests, never inside a graph).
+        const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec != 0) : true;
+        if (want_cvec != cvec_cached) {
+            // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
+            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
+            // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
+            ss.kept.drop_all();
+            for (auto& bslot : slots) bslot = Slot{};
+            const int bound_before = engine.bound();
+            for (int b = 0; b < engine.sequences(); ++b) { engine.bind(b); engine.reset(); }
+            engine.bind(bound_before);
+            cvec_cached = want_cvec;
+            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+        }
+#else
+        (void) req_cvec;
+        (void) cvec_cached;
+#endif
         const strata::poly::Stats before = engine.stats();
         resume = 0;
         Session::Result r;
@@ -4552,6 +4582,96 @@ void on_terminate() {
     std::abort();
 }
 
+// Load llama.cpp-compatible control vectors (--control-vector*) and upload them to the kernel tables.
+// Called after the model is opened, before any CUDA graph is captured.
+static bool poly_load_control_vectors(const Options& o, std::string& err) {
+    if (o.cvec_files.empty()) return true;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    err = "--control-vector is supported on CUDA and HIP builds only";
+    return false;
+#else
+    int64_t L = 0, N = 0, hc = 4;
+    try {
+        strata::GgufFile mg(o.model);
+        const strata::MetaValue* nb = mg.get("qwen4exp.block_count");
+        const strata::MetaValue* ne = mg.get("qwen4exp.embedding_length");
+        const strata::MetaValue* nh = mg.get("qwen4exp.hyper_connection.count");
+        if (!nb || !ne) { err = "cannot read qwen4exp.block_count / embedding_length from the model GGUF"; return false; }
+        L = (int64_t) nb->u;
+        N = (int64_t) ne->u;
+        if (nh) hc = (int64_t) nh->u;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+    if (L <= 1 || N <= 0) { err = "bad qwen4exp geometry (layers/embedding)"; return false; }
+
+    std::vector<float> data((size_t) (L * N), 0.0f);
+    std::vector<bool> have((size_t) L, false);
+    for (const auto& [path, scale] : o.cvec_files) {
+        try {
+            strata::GgufFile f(path);
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (!arch || arch->s != "controlvector") {
+                err = path + ": general.architecture is not 'controlvector'"; return false;
+            }
+            const strata::MetaValue* hint = f.get("controlvector.model_hint");
+            if (hint && hint->s != "qwen4exp")
+                std::fprintf(stderr, "strata-poly: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
+            int found = 0;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored
+                if (t.type != 0 || t.elements() != (uint64_t) N) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32"; return false;
+                }
+                const uint64_t need = (uint64_t) N * sizeof(float);
+                const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
+                if (t.offset > payload || need > payload - t.offset) {
+                    err = path + ": " + t.name + " is truncated"; return false;
+                }
+                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                have[(size_t) l] = true;
+                ++found;
+            }
+            if (!found) { err = path + ": no direction.<layer> tensors"; return false; }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    }
+    const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
+    const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
+    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
+    if (single >= 0 && (single >= L || !have[(size_t) single])) {
+        err = "--cvec-dir single:" + std::to_string(single) + ": no direction for that layer"; return false;
+    }
+    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
+    int steered = 0;
+    for (int64_t l = first; l <= last; ++l) {
+        const int64_t src = single >= 0 ? single : l;
+        if (!have[(size_t) src]) continue;
+        const float* d = data.data() + (size_t) (src * N);
+        if (o.cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) l] = (float) nrm;
+            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
+        } else {
+            s[(size_t) l] = 1.0f;
+            std::copy(d, d + N, dir.begin() + (size_t) (l * N));
+        }
+        ++steered;
+    }
+    if (!steered) { err = "no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
+    if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, hc, err)) return false;
+    if (!strata::kernels::cvec_replicate(err)) return false;
+    std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer",
+                 first, last, steered);
+    return true;
+#endif
+}
+
+
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
@@ -4674,6 +4794,39 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") o.model = val();
         else if (a == "--shard") o.shards.push_back(val());
+        else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
+        else if (a == "--control-vector-scaled") {
+            std::stringstream list(val());
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f
+                                 : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 ||
+                    end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "strata-poly: --control-vector-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.cvec_files.push_back({item.substr(0, colon), sc});
+            }
+        }
+        else if (a == "--control-vector-layer-range") {
+            o.cvec_first = std::atoi(val());
+            o.cvec_last = std::atoi(val());
+        }
+        else if (a == "--cvec-mode") {
+            const std::string m = val();
+            if (m == "project") o.cvec_mode = 0;
+            else if (m == "add") o.cvec_mode = 1;
+            else { std::fprintf(stderr, "strata-poly: --cvec-mode: add or project\n"); return 2; }
+        }
+        else if (a == "--cvec-dir") {
+            const std::string d = val();
+            if (d == "per-layer") o.cvec_single = -1;
+            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else { std::fprintf(stderr, "strata-poly: --cvec-dir: per-layer or single:L\n"); return 2; }
+        }
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -5239,6 +5392,13 @@ int main(int argc, char** argv) {
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
+        // Upload control vectors before Engine::open() captures any CUDA graph.
+        std::string cvec_err;
+        if (!poly_load_control_vectors(o, cvec_err)) {
+            std::fprintf(stderr, "strata-poly: control vector: %s\n", cvec_err.c_str());
+            return 2;
+        }
+
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
