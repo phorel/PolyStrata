@@ -580,6 +580,66 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
 }
 #endif
 
+// A span of the mapped model read from its file in large requests on two threads, just before the span is copied to
+// the card: the copy then finds its pages in the file cache.  Copied straight out of the mapping, the pages fault in a
+// few at a time, and on Windows that reads the disk at a tenth of its speed: Qwen4 35B-A3B UD-Q3_K_XL (28.8 GiB) took
+// 48 s to load on a 7900 XTX from an empty file cache, the disk at 350 MB/s, against 11 s from a full one, while the
+// same NVMe reads the file through the cache at 3.3 GB/s.  fill_expert_cache() reads each layer's experts so, the
+// next layer's while a layer goes to the card.  A span at a time and not the whole model ahead: a model larger than
+// the free memory would push its first pages out of the cache before the copies came to them (the file read whole
+// first, with 24 GiB of RAM free, left that load at 37 s).  Spans under 1 MiB and spans outside the model's files are
+// left to the faults; elsewhere the kernel's read-ahead already serves a mapping's faults in large reads.
+#if !defined(STRATA_GPU_METAL)
+// On Windows; STRATA_READ_AHEAD=0 leaves the expert cache's uploads to the faults, as before.
+bool read_ahead_on() {
+#ifdef _WIN32
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_READ_AHEAD");
+        return !(v && !std::strcmp(v, "0"));
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+void read_ahead(const uint8_t* p, size_t n, const Shards& model) {
+#ifdef _WIN32
+    constexpr size_t kPiece = size_t(8) << 20;
+    if (!p || n < (size_t(1) << 20)) return;
+    const auto [file, off] = model.place(p);
+    if (file < 0) return;
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        // Not FILE_FLAG_SEQUENTIAL_SCAN: its pages go to the low-priority standby list, and with little free memory
+        // they were taken back before the copy came to them (an RTX 4070 box with 4 GiB free: 11.9 s, no faster
+        // than the faults; without the flag 6.7 s).
+        HANDLE h = CreateFileA(model.paths()[(size_t) file].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        std::vector<uint8_t> buf(std::min(kPiece, n));
+        for (size_t at; (at = next.fetch_add(kPiece, std::memory_order_relaxed)) < n;) {
+            const uint64_t pos = off + at;
+            OVERLAPPED o{};
+            o.Offset = (DWORD) pos;
+            o.OffsetHigh = (DWORD) (pos >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h, buf.data(), (DWORD) std::min(kPiece, n - at), &got, &o)) break;
+        }
+        CloseHandle(h);
+    };
+    // two requests in flight: in 8 MiB reads through the cache the 990 EVO gave 2.7 GB/s from one thread, 3.35 from
+    // two, no more from four and 2.7 from eight
+    const int threads = (int) std::min<size_t>(2, (n + kPiece - 1) / kPiece);
+    std::vector<std::jthread> more;
+    for (int i = 1; i < threads; ++i) more.emplace_back(work);
+    work();
+#else
+    (void) p, (void) n, (void) model;
+#endif
+}
+#endif
+
 // A byte of every page of a span of the mapped files, read: its pages come into this process.
 void touch_pages(const uint8_t* p, size_t n) {
     volatile uint8_t seen = 0;
@@ -5275,6 +5335,31 @@ void Engine::fill_expert_cache() {
         const Layer& L = layers_[(size_t) il];
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
+    // The experts of a layer that the card takes, read from the file (read_ahead()) while the layer before goes to
+    // the card.  Only those, with the gaps of 1 MiB or less between them: the rest are the CPU's, which map_pages()
+    // brings in after the load, and reading them here too pushed the card's out of a small file cache (an RTX 4070
+    // that takes half of Qwen4's experts, with 16 GiB of RAM free).
+    const auto read_layer = [this, &taken](int il) {
+        std::vector<char> pick((size_t) n_expert_, 0);
+        for (auto it = std::lower_bound(taken.begin(), taken.end(), il,
+                                        [](const Cand& x, int v) { return x.il < v; });
+             it != taken.end() && it->il == il; ++it)
+            pick[(size_t) it->e] = 1;
+        std::vector<std::pair<const uint8_t*, size_t>> runs, spans;
+        expert_runs(layers_[(size_t) il], n_expert_, [&](int e) { return pick[(size_t) e] != 0; },
+                    [&](const uint8_t* p, size_t n) { runs.emplace_back(p, n); });
+        std::sort(runs.begin(), runs.end());   // a run's gate, up and down are in three tensors
+        constexpr size_t kGap = size_t(1) << 20;
+        for (const auto& [p, n] : runs) {
+            const uint8_t* end = spans.empty() ? nullptr : spans.back().first + spans.back().second;
+            if (end && p >= end && (size_t) (p - end) <= kGap)
+                spans.back().second = (size_t) (p + n - spans.back().first);
+            else spans.emplace_back(p, n);
+        }
+        for (const auto& [p, n] : spans) read_ahead(p, n, *gg_);
+    };
+    std::jthread ahead;
+    int ahead_il = -1;
 #endif
     std::vector<uint8_t> mx_tmp;
     for (const Cand& c : taken) {
@@ -5283,6 +5368,17 @@ void Engine::fill_expert_cache() {
         if (c.il != at_il) {
             uploaded(at_il);
             at_il = c.il;
+            if (read_ahead_on()) {
+                if (ahead_il == c.il) ahead.join();
+                else read_layer(c.il);
+                ahead_il = -1;
+                const auto next = std::upper_bound(taken.begin(), taken.end(), c.il,
+                                                   [](int il, const Cand& x) { return il < x.il; });
+                if (next != taken.end()) {
+                    ahead_il = next->il;
+                    ahead = std::jthread(read_layer, next->il);
+                }
+            }
         }
 #endif
         uint8_t* s = exp_ + exp_at_;
