@@ -37119,9 +37119,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Override thread count for the dedicated Qwen4 PLE gather pool (default: min(4, workers) threads).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41285,7 +41285,7 @@
    ],
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41315,7 +41315,7 @@
    ],
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },
