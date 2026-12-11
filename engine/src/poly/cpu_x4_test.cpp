@@ -1,8 +1,8 @@
 // src/poly/cpu_x4_test.cpp - the four-row dot products cpu_experts() takes (cpu_dot_x4), and the several-activation-rows
-// ones (dot_rows_kernel()), give, bit for bit, the one-row products they stand in for: random weight rows with real
+// ones (cpu_dot_rows()), give, bit for bit, the one-row products they stand in for: random weight rows with real
 // scales against activation rows quantized by the layer's own quantizer, several row lengths.  Exit 0 = pass (a type this
-// CPU has no such kernel for is skipped), 1 = a value differs or a four-row kernel has a type this test does not know
-// how to fill.
+// CPU has no such kernel for is skipped), 1 = a value differs, a four-row kernel has a type this test does not know
+// how to fill, or the IQ2_XS several-rows dispatch is missing on an AVX2 CPU.
 #include "cpu_experts.hpp"
 
 #include "strata/quant/act.hpp"
@@ -92,8 +92,13 @@ int main() {
     int rows_checked = 0, rows_failed = 0;
     for (const Q::Type t : types) {
         const Q::TypeInfo* ti = Q::type_info((int) t);
-        const Q::DotRowsFn rows = Q::dot_rows_kernel(t, Q::default_arith());
+        const Q::DotRowsFn rows = strata::poly::cpu_dot_rows(t, Q::default_arith());
         const Q::DotKernel* one = Q::dot_kernel(t, Q::default_arith());
+        if (t == Q::Type::IQ2_XS && Q::isa_ok(Q::Isa::Avx2) && (rows == nullptr || one == nullptr)) {
+            std::fprintf(stderr, "cpu_x4_test: iq2_xs AVX2 dot kernel missing: %s\n",
+                         rows == nullptr ? "several activation rows" : "one activation row");
+            return 1;
+        }
         if (rows == nullptr || one == nullptr) continue;
         const Q::ActKernel* act = Q::act_kernel(ti->act, Q::default_arith());
         std::mt19937 rng(0x7005u + (uint32_t) t);

@@ -24,6 +24,20 @@
 #include <utility>
 
 namespace strata::poly {
+#ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
+namespace detail {
+void cpu_iq2xs_avx2_dot_rows(int n, int rows, float* s, const void* w, const void* const* a);
+}  // namespace detail
+#endif
+
+quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
+    if (type == quant::Type::IQ2_XS && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
+        return detail::cpu_iq2xs_avx2_dot_rows;
+#endif
+    return quant::dot_rows_kernel(type, arith);
+}
+
 namespace {
 
 // Rows of gate and up, and of down, a task.  With fewer tasks than several a thread, the last round left threads
@@ -99,7 +113,7 @@ Rows rows_of(int type) {
     const Q::ActKernel* act = Q::act_kernel(t->act, arith);
     if (dot == nullptr || act == nullptr) return r;
     r.dot = dot->fn;
-    r.dots = Q::dot_rows_kernel(t->type, arith);
+    r.dots = cpu_dot_rows(t->type, arith);
     // the layer's four-row kernel of dot's own level only: one of another level (AVX-512 beside the AVX2 Q4_K the
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);

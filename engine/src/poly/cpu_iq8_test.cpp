@@ -1,6 +1,7 @@
 // src/poly/cpu_iq8_test.cpp - Parity and microbenchmark for 8-row AVX2/AVX-VNNI IQ CPU kernels (STRATA_POLY_CPU_IQ8=1).
 //
-// Verifies tight FP32 parity against existing strata_quant dot_rows_kernel / dot_kernel across m in {5, 6, 7, 8, 16}
+// Verifies tight FP32 parity against the CPU experts' several-rows dot and the quant layer's single-row dot across
+// m in {5, 6, 7, 8, 16}
 // for IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), IQ3_XXS (18), IQ3_S (21), IQ4_XS (23), bitwise parity between AVX2 and
 // AVX-VNNI when available, plus end-to-end cpu_experts() parity for m = 8.
 //
@@ -68,7 +69,7 @@ int main(int argc, char** argv) {
         const int tid = static_cast<int>(t);
         const Q::TypeInfo* ti = Q::type_info(tid);
         const Q::DotKernel* dot1 = Q::dot_kernel(t, arith);
-        const Q::DotRowsFn dot_rows = Q::dot_rows_kernel(t, arith);
+        const Q::DotRowsFn dot_rows = P::cpu_dot_rows(t, arith);
         const Q::ActKernel* act = Q::act_kernel(ti->act, arith);
         if (!dot1 || !act) {
             std::fprintf(stderr, "FAIL missing dot/act kernel for %s\n", ti->name);
@@ -197,7 +198,7 @@ int main(int argc, char** argv) {
             const int tid = static_cast<int>(t);
             const Q::TypeInfo* ti = Q::type_info(tid);
             const Q::DotKernel* dot1 = Q::dot_kernel(t, arith);
-            const Q::DotRowsFn dot_rows = Q::dot_rows_kernel(t, arith);
+            const Q::DotRowsFn dot_rows = P::cpu_dot_rows(t, arith);
             const Q::ActKernel* act = Q::act_kernel(ti->act, arith);
             std::mt19937 rng(1234u + static_cast<uint32_t>(tid));
             std::normal_distribution<float> nd(0.0f, 1.0f);
