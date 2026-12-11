@@ -5937,7 +5937,7 @@ void Engine::resize_card_cache(int mib) {
     const bool allow_lazy_pool = true;
 #endif
     if (allow_lazy_pool && !all_cached() && opt_.ram_experts_mib >= 0 && !pool_ && !bounded_pinned_) {
-        if (init_unbounded_cold_pool(true)) {
+        if (soft_mmap_ || init_unbounded_cold_pool(true)) {
             std::vector<uint8_t> keep = ram_keep();
             std::lock_guard<std::mutex> l(swap_m_);
             kept_.swap(keep);
@@ -6826,8 +6826,7 @@ void Engine::copy_loan_batches() {
                 err = cudaEventSynchronize((cudaEvent_t) loan_pin_ev_[pin_b]);
                 if (err == cudaSuccess) {
                     uint8_t* h = loan_pin_[pin_b];
-                    const bool mapped = (!pool_ && opt_.ram_experts_mib < 0) ||
-                                        (!kept_.empty() && kept_[(size_t) le.il * (size_t) n_expert_ + e]);
+                    const bool mapped = mapped_expert(le.il, e);
                     const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
                         if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
                     };
@@ -7437,7 +7436,7 @@ void Engine::follow(int written) {
         s.wait_freed = false;
         from_pool(s);
         s.mirror = mirror(s.il, s.e);
-        s.mapped = mapped_expert(s.il, (size_t) s.e) && (!pool_ || !has_cold_lut(s.il, s.e));
+        s.mapped = soft_mmap_ || (mapped_expert(s.il, (size_t) s.e) && !has_cold_lut(s.il, s.e));
         s.takes = -1;
         s.at.store(Swap::kAsked);
         asked = true;
@@ -7511,7 +7510,7 @@ void Engine::follow(int written) {
         // the cache gave up was read from the files by the call that met it: the first answer after the load missed
         // 194 experts with every other one in RAM.
         const size_t xi = (size_t) in_il * ne + (size_t) in_e, xo = (size_t) out_il * ne + (size_t) out_e;
-        s->mapped = mapped_expert(in_il, (size_t) in_e) && (!pool_ || !has_cold_lut(in_il, in_e));
+        s->mapped = soft_mmap_ || (mapped_expert(in_il, (size_t) in_e) && !has_cold_lut(in_il, in_e));
         s->takes = -1;
         s->gets = -1;
         // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
@@ -9833,7 +9832,7 @@ void Engine::trim() {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
     for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
-    if (!kept_.empty()) trim_mapped_experts(false, 0);
+    if ((pool_ || soft_mmap_) && !kept_.empty()) trim_mapped_experts(false, 0);
     free_h_res();
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
@@ -13203,7 +13202,7 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                 uint8_t late[kMetalBellMaxJobs]{};
                 bool any_late = false;
                 if (pool_) {
-                    for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+                    pool_queue_reads(L);
                     for (int i = 0; i < n_ok; ++i) {
                         const size_t v = pool_slot_of(il, host[i].gate);
                         late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
@@ -13601,7 +13600,7 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
 }
 
 bool Engine::mapped_expert(int il, size_t e) const {
-    return (!pool_ && (!pool_uncached_ || opt_.ram_experts_mib < 0)) ||
+    return soft_mmap_ || (!pool_ && (!pool_uncached_ || opt_.ram_experts_mib < 0)) ||
            (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
 }
 
@@ -13842,8 +13841,7 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
     };
     const auto copy_piece = [&](size_t j, size_t e, int phase) {
         const uint8_t* in = pool_has(il, (int) e);
-        const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                            (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+        const bool mapped = mapped_expert(il, e);
         const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
             if (in) put(to, in + off, n);
             else if (mapped || !read_file(to, src, n)) put(to, src, n);
