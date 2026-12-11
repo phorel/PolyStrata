@@ -169,6 +169,14 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
+    int kv_block_cache = 0;       ///< Qwen4, CUDA or HIP, --kv q8_0: slots of a VRAM cache of 4-cell blocks of the pinned K/V that QSA
+                                  ///< selects (--kv-block-cache [N], a multiple of 32, default 4096); 0 = none (default).  kv_resident
+                                  ///< (the ring, which main.cpp sets to 4096 for it) then counts the cache's and the bypass's rows
+                                  ///< too (main.cpp adds them); Qwen4::kv_ring() takes them off.
+    int kv_block_bypass = 512;    ///< slots refilled every call for blocks whose set is full (an engine option; no command-line flag)
+    int kv_stage_above = 0;       ///< --kv-block-stage-above N (with --kv-block-cache): a prompt is read with the whole attention cache in VRAM
+                                  ///< and, when it ends at N tokens or more, its rows are copied to pinned RAM and the cache is cut to the
+                                  ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
     int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
     int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
@@ -739,6 +747,12 @@ public:
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
     size_t trim_kv(int64_t end);
+    /// --kv-block-stage-above: the attention cache is whole in VRAM while a prompt is read; demote_kv() cuts it to the ring and the
+    /// block cache once the prompt has ended at kv_stage_above tokens or more, promote_kv() maps it whole again.
+    bool kv_staged() const { return kv_staged_; }
+    bool kv_demoted() const { return kv_demoted_; }
+    void demote_kv(bool force = false);   // force: whatever the prompt's length (the cache does not fit any more)
+    bool promote_kv();   // false: the card cannot map the whole cache, the cut layout stays
     /// Releases KV VRAM/buffers of a reset sequence (pos() == 0, win_ == 0) across all cards, returning bytes freed.
     size_t release_kv();
     void save_profile() const;
@@ -864,6 +878,12 @@ protected:
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
+    /// kv_demoted_ changed: the rows of the VRAM arrays take the other layout, refilled from the pinned rows
+    virtual void kv_layout_changed() {}
+    /// demote_kv(), before the layout changes: the pinned rows get every cell of the attention arrays (the cache is whole in VRAM)
+    virtual void kv_to_host(int64_t pos) { (void) pos; }
+    /// Every recording dropped: the launches of the next calls are recorded again (the layers' plan changed)
+    void drop_all_recordings();
     virtual void on_before_step(const int* seqs, int n) { (void) seqs; (void) n; }
     virtual void on_drop_recordings() {}
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
@@ -1506,6 +1526,10 @@ protected:
     /// An attention cache for alloc_caches(): `bytes` for every `per` rows, with addresses for the whole context
     /// and VRAM for the rows the sequence has reached (cover()).
     void* kv_alloc(size_t bytes, int per);
+    /// As kv_alloc(), for a buffer that must reach the whole sequence even where the other attention arrays are cut to a ring
+    /// (Qwen4's QSA indexer pool, --kv-block-stage-above): it grows with cover(), whatever kv_resident says, and trim_kv() leaves it.
+    void* kv_alloc_lazy(size_t bytes, int per);
+    void cover_lazy(int64_t end);
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
     void* seq_alloc(size_t bytes, const char* what);
     bool alloc_for_draft_ = false;
@@ -1517,6 +1541,7 @@ protected:
     };
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
+    void cover_rows(int64_t end);   // cover() without --kv-block-stage-above's fall-back
     /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
     void cover_pages(int64_t end);
 
@@ -1586,6 +1611,9 @@ protected:
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true);
+    /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
+    /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
+    int grow_from_pool();
     size_t trim_card_kv(int64_t end);
     size_t release_card_kv();
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
@@ -1953,6 +1981,7 @@ protected:
     DxgiReclaimTracker dxgi_reclaim_;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
+    std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
     int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
     // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
@@ -2530,6 +2559,9 @@ protected:
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
 
     int64_t pos_ = 0;
+    bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
+    bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
+    int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
     std::vector<Image> images_;          ///< the sequence's pictures, by row

@@ -1569,6 +1569,7 @@ Engine::~Engine() {
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* p : dev_allocs_) cudaFree(p);
     for (Kv& k : kv_) vmm_free(k);
+    for (Kv& k : kv_lazy_) vmm_free(k);
     for (Seq& q : seqs_) {
         for (Kv& k : q.kv) vmm_free(k);
         // The fp16 twins of the int8 caches (Gemma 4's --kv int8) are the sequences'.
@@ -1945,6 +1946,7 @@ size_t Engine::kv_step_bytes() const {
 size_t Engine::total_kv_mapped_bytes() const {
     size_t b = 0;
     for (const Kv& k : kv_) b += k.mapped;
+    for (const Kv& k : kv_lazy_) b += k.mapped;
     for (const Seq& q : seqs_) {
         for (const Kv& k : q.kv) b += k.mapped;
     }
@@ -2201,6 +2203,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
     if (allow_reclaim && (exp_ || carry_lent_ || stage_lent_)) {
         size_t held = arena_.mapped + other_rows();
         for (const Kv& k : kv_) held += k.mapped;
+        for (const Kv& k : kv_lazy_) held += k.mapped;
         const bool over_budget = held + more > budget_;
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
@@ -3307,6 +3310,63 @@ void* Engine::kv_alloc(size_t bytes, int per) {
     return p;
 }
 
+void* Engine::kv_alloc_lazy(size_t bytes, int per) {
+    if (again_ != SIZE_MAX) return bufs_.at(again_++).p;
+    const size_t all = (size_t) ((opt_.max_context + per - 1) / per) * bytes;
+    void* p = nullptr;
+    if (!vmm_ || !opt_.kv_grow) {
+        p = dmalloc(all, "the indexer pool");
+    } else {
+        Kv k;
+        k.bytes = bytes;
+        k.per = per;
+#ifdef STRATA_VMM_EQUAL_PIECES
+        if (!pool_on_ && vmm_equal_pieces()) {   // (as kv_alloc())
+            const size_t unit = vmm_unit(grain_), piece = (size_t) ((kv_grow() + per - 1) / per) * bytes;
+            vmm_reserve(k, up_to(all, up_to(std::min(piece, up_to(all, unit)), unit)));
+        } else {
+            vmm_reserve(k, all);
+        }
+#else
+        vmm_reserve(k, all);
+#endif
+        kv_lazy_.push_back(std::move(k));
+        p = (void*) kv_lazy_.back().base;
+    }
+    bufs_.push_back({p, bytes, per});
+    return p;
+}
+
+// kv_alloc_lazy()'s buffers hold rows for `end` (and a step ahead), like cover()'s without a ring.
+void Engine::cover_lazy(int64_t end) {
+    if (kv_lazy_.empty()) return;
+    const int64_t rows = std::min<int64_t>(opt_.max_context, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
+    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
+    size_t more = 0;
+    for (const Kv& k : kv_lazy_) {
+#ifdef STRATA_VMM_EQUAL_PIECES
+        const size_t piece = pool_on_ ? pg_
+                             : !vmm_equal_pieces()
+                                 ? grain_
+                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
+                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+#else
+        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+        if (want > k.mapped) more += want - k.mapped;
+    }
+    if (more == 0) return;
+    if (!ensure_vram_for_kv(more, /*allow_reclaim=*/true))
+        throw KvFull("not enough VRAM to grow the indexer pool; existing rows are preserved");
+    try {
+        for (Kv& k : kv_lazy_)
+            vmm_map(k, size(k), (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, "the indexer pool");
+    } catch (const std::exception& e) {
+        throw KvFull(e.what());
+    }
+}
+
 void* Engine::seq_alloc(size_t bytes, const char* what) {
     if (again_ != SIZE_MAX) return bufs_.at(again_++).p;
     void* p = dmalloc(bytes, what);
@@ -3493,7 +3553,22 @@ void Engine::cover_pages(int64_t end) {
     cover(end);
 }
 
+// --kv-block-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
+// cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
+// slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
 void Engine::cover(int64_t end) {
+    try {
+        cover_rows(end);
+    } catch (const KvFull& e) {
+        if (!kv_staged_ || kv_demoted_ || kv_promoting_ || pos_ <= 0) throw;
+        std::fprintf(stderr, "strata-poly: %s; cutting the attention cache at %lld tokens and reading on through the ring\n",
+                     e.what(), (long long) pos_);
+        demote_kv(/*force=*/true);
+        cover_rows(end);
+    }
+}
+
+void Engine::cover_rows(int64_t end) {
     if (opt_.basinkv_pool_mib != 0 && !in_step_ && !map_only_ && end > pos_ && bound_ >= 0) {
         // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
         const int seq = bound_;
@@ -3507,6 +3582,7 @@ void Engine::cover(int64_t end) {
     }
 #endif
     kv_reach_ = std::max(kv_reach_, end);
+    cover_lazy(end);
     if (kv_.empty() || end <= kv_rows_) return;
     if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
     const int64_t rows = kv_rows_for(end);
@@ -3527,7 +3603,12 @@ void Engine::cover(int64_t end) {
         if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
     }
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
-        throw KvFull("not enough VRAM to grow the attention cache; existing rows are preserved");
+        char why[256];
+        std::snprintf(why, sizeof why,
+                      "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
+                      "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
+                      (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
+        throw KvFull(why);
     }
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
@@ -3565,6 +3646,8 @@ void Engine::cover(int64_t end) {
 int64_t Engine::kv_rows_for(int64_t end) const {
     int64_t cap = opt_.max_context;
     if (opt_.kv_resident > 0) cap = std::min<int64_t>(cap, opt_.kv_resident);
+    // --kv-block-cache: the cache's rows follow the ring's and any slot may be written at any time, so map them all at once
+    if (opt_.kv_resident > 0 && opt_.kv_block_cache > 0) return cap;
     return std::min<int64_t>(cap, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
 }
 
@@ -3586,6 +3669,98 @@ int64_t Engine::kv_ahead() const {
 #else
     return opt_.batch > 0 ? kKvAheadBatch : kKvAhead;
 #endif
+}
+
+void Engine::drop_all_recordings() {
+#if !defined(STRATA_GPU_METAL)
+    ck(cudaDeviceSynchronize(), "dropping the recordings");
+    for (void* g : graphs_) ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
+    graphs_.clear();
+    clear_arch_graphs();
+    for (Layer& l : layers_) {
+        l.heads.clear(); l.shared.clear(); l.tail.clear(); l.card_moe.clear(); l.rows_heads.clear();
+        l.rows_tails.clear();
+        l.card = -1;
+    }
+    passes_.clear();
+    pass_used_.clear();
+    full_eval_passes_.clear();
+    step_passes_.clear();
+    step_used_.clear();   // (destroyed with graphs_ above)
+    rec_made_.clear();
+    tail_ = tail_picks_ = nullptr;
+    for (Seq& q : seqs_) {
+        q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear(); q.tail = q.tail_picks = nullptr;
+    }
+    recorded_ = false;
+    full_graph_synced_ = false;
+#endif
+}
+
+void Engine::demote_kv(bool force) {
+    if (!kv_staged_ || kv_demoted_ || (!force && pos_ < opt_.kv_stage_above)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    ck(cudaDeviceSynchronize(), "demoting the attention cache");
+    kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
+    const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
+    opt_.kv_resident = kv_stage_resident_;
+    opt_.kv_block_cache = kv_stage_cache_;
+    kv_demoted_ = true;
+    try {
+        cover(kv_stage_resident_);   // the block cache's rows follow the ring's and are all used at once: map them before the refill
+    } catch (...) {
+        opt_.kv_resident = was_resident;   // nothing else has changed yet: the cache stays whole
+        opt_.kv_block_cache = was_cache;
+        kv_demoted_ = false;
+        throw;
+    }
+    kv_layout_changed();
+    const size_t freed = trim_kv(pos_);
+    const int had = cached_experts();
+    // mind_card_vram() leaves its first call of a run alone (nothing is recorded before the first request): this is a
+    // request's, and the VRAM the cut gave back is for the expert cache
+    if (minds_ == 0) minds_ = 1;
+    // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
+    // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
+    // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
+    if (freed)
+        for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
+    if (freed) mind_vram();
+    if (freed && cached_experts() == had)
+        for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
+    std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
+                         "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
+                 opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) pos_,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                 double(freed) / double(1ull << 30), had, cached_experts());
+}
+
+bool Engine::promote_kv() {
+    if (!kv_staged_ || !kv_demoted_) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    ck(cudaDeviceSynchronize(), "promoting the attention cache");
+    const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
+    opt_.kv_resident = opt_.kv_block_cache = 0;
+    kv_demoted_ = false;
+    kv_promoting_ = true;
+    try {
+        kv_layout_changed();   // maps the rows (cover() first), then copies them from the pinned rows
+    } catch (const KvFull& e) {
+        // the card cannot hold the whole cache now (the expert cache took the VRAM): back to the cut layout, whose rows have not
+        // been touched (restore_whole_from_host() maps before it copies)
+        kv_promoting_ = false;
+        opt_.kv_resident = was_resident;
+        opt_.kv_block_cache = was_cache;
+        kv_demoted_ = true;
+        kv_layout_changed();
+        std::fprintf(stderr, "strata-poly: %s; the attention cache stays cut\n", e.what());
+        return false;
+    }
+    kv_promoting_ = false;
+    if (pos_ > 0)
+        std::fprintf(stderr, "strata-poly: the attention cache is whole again for %lld tokens (%.0f ms)\n",
+                     (long long) pos_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return true;
 }
 
 size_t Engine::trim_kv(int64_t end) {
@@ -4374,6 +4549,15 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
                                  name + "' model");
+    if (o.kv_block_cache > 0) {
+        if (!qwen4)
+            throw std::runtime_error("--kv-block-cache is supported for qwen4exp models in v1; this is a '" + name + "' model");
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only in v1");
+#endif
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
+            throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+    }
 #if defined(STRATA_GPU_METAL)
     // --kv-resident host-PCIe cache streaming is for discrete GPUs (UMA shares host/GPU memory)
     if (o.kv_resident > 0)
@@ -5175,6 +5359,7 @@ void Engine::fill_expert_cache() {
         // staging buffer and the rounding: a card that holds more than that keeps the rest for its other programs.
         size_t kv_total = 0;
         for (const Kv& k : kv_) kv_total += k.reserved;
+        for (const Kv& k : kv_lazy_) kv_total += k.reserved;
         for (const Seq& q : seqs_)
             for (const Kv& k : q.kv) kv_total += k.reserved;
         const size_t prompt_cap = prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0;
@@ -5331,6 +5516,7 @@ void Engine::fill_expert_cache() {
         exp_ = (uint8_t*) arena_.base;
         budget_ = free_b - reserve + other_rows();   // when it holds every expert, the rest goes to the rows first
         for (const Kv& k : kv_) budget_ += k.mapped;
+        for (const Kv& k : kv_lazy_) budget_ += k.mapped;
     } else {
         exp_ = (uint8_t*) dmalloc(arena + 256, "the expert cache");
     }
@@ -6076,6 +6262,21 @@ void Engine::resize_card_cache(int mib) {
 // read as the release did; with half of it kept, 7% to 14% slower).  It gives back what another program took, its
 // least used experts, and takes VRAM that came free again for the most used experts it lacks.  Filled again
 // whole it went down with every program that held VRAM a moment, and never came back up.
+// The VRAM a cut gave back is in the pool, which HIP's runtime does not return to the card (ensure_vram_for_kv()): where the
+// pressure check answered with a shrink the experts got none of it.  The pool is allocated and counted already, so mapping
+// it into the expert cache needs no new VRAM; the same growth mind_card_vram() makes when it decides to grow.
+int Engine::grow_from_pool() {
+#if defined(STRATA_USE_HIP)
+    if (!exp_ || !pool_on_ || !pool_claimed_ || freeze_experts_) return 0;
+    OnCard here(device_, split_);
+    const size_t have = vpool_bytes(), slack = 2 * kv_step_bytes();
+    if (have < slack + (16u << 20)) return 0;
+    return grow_cache(have - slack);
+#else
+    return 0;
+#endif
+}
+
 bool Engine::mind_vram() {
     bool changed = false;
     for (Engine* e = this; e; e = e->next_.get()) changed = e->mind_card_vram() || changed;
@@ -6599,6 +6800,7 @@ void Engine::trim_stage() {
     // free once the recorded launches have taken theirs
     size_t kv_left = size_t(std::max(reserve_mib_, 0)) << 20;
     for (const Kv& k : kv_) kv_left += k.reserved - k.mapped;
+    for (const Kv& k : kv_lazy_) kv_left += k.reserved - k.mapped;
     for (const Seq& q : seqs_)
         for (const Kv& k : q.kv) kv_left += k.reserved - k.mapped;
     size_t slots = 0;   // a slot of each MoE layer
@@ -6649,6 +6851,7 @@ void Engine::trim_stage() {
 void Engine::held_is_budget() {
     budget_ = arena_.mapped + other_rows();
     for (const Kv& k : kv_) budget_ += k.mapped;
+    for (const Kv& k : kv_lazy_) budget_ += k.mapped;
 }
 
 float* Engine::seq_state(int s, const float* p) const {
@@ -7798,7 +8001,25 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
-    if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = 0;
+    if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = opt_.kv_block_cache = 0;
+    kv_staged_ = kv_demoted_ = false;
+    if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
+        // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
+        // restore from), so the cache is off and the plain whole cache is used
+        std::fprintf(stderr, "strata-poly: --kv-block-cache keeps %d rows in VRAM, not fewer than --max-context %d: the attention cache "
+                             "stays whole and --kv-block-cache is off (raise --max-context or lower the cache size)\n",
+                     opt_.kv_resident, opt_.max_context);
+        opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
+    }
+    if (opt_.kv_stage_above > 0 && opt_.kv_resident > 0 && opt_.kv_block_cache > 0) {
+        // the cache is whole (the ring spans the context) until demote_kv(): remember the layout asked for
+        kv_stage_resident_ = opt_.kv_resident;
+        kv_stage_cache_ = opt_.kv_block_cache;
+        opt_.kv_resident = opt_.kv_block_cache = 0;
+        kv_staged_ = true;
+    } else {
+        opt_.kv_stage_above = 0;
+    }
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
     if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
@@ -8579,6 +8800,7 @@ void Engine::load(const Options& o) {
     if (!kv_.empty() && all_cached()) {
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
+        for (const Kv& k : kv_lazy_) more += k.reserved - k.mapped;
         for (const Seq& q : seqs_)
             for (const Kv& k : q.kv) more += k.reserved - k.mapped;
         const bool stage_fits =
@@ -9549,6 +9771,7 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
+    if (kv_demoted_) promote_kv();   // a new conversation reads its prompt with the cache whole again
     on_reset();
     if (next_) next_->reset();
 }

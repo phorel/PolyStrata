@@ -288,7 +288,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
-  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_gr_fused.cu
+  add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
                                          src/poly/qwen4_lm_head_sm120.cu src/poly/dense_tc.cu src/poly/inkling2.cu
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                          src/poly/wide_mmvq.cu)
@@ -619,7 +619,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_inkling2_test COMMAND poly_inkling2_test)
   set_tests_properties(poly_inkling2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # Qwen4's kernels (qwen4.cu) and GDN sigmoid variant against FP64 host references; needs a card (77 without one)
-  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu src/poly/qwen4_hostkv.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
   target_link_libraries(poly_qwen4_test PRIVATE strata_kernels ${_strata_gpu_blas_target}

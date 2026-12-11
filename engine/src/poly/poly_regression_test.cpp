@@ -583,13 +583,13 @@ void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path) {
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16) {
     constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
     constexpr uint32_t kSDim = 64, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
     constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
-    constexpr uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = 16;
+    const uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
 
     GgufBuilder m;
     m.add_str("general.architecture", "qwen4exp");
@@ -1800,6 +1800,8 @@ int main() {
     {
         const fs::path qwen4_path = tmp.path / "qwen4.gguf";
         write_synthetic_qwen4_nvfp4(qwen4_path);
+        const fs::path qwen4_wide_path = tmp.path / "qwen4_wide.gguf";
+        write_synthetic_qwen4_nvfp4(qwen4_wide_path, 512);   // every block of the context is read a step: a rewound conversation's cached blocks are read again
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
         {
@@ -2134,6 +2136,229 @@ int main() {
                     std::fprintf(stderr, "  Qwen4 default FP16 check failed: %s\n", e.what());
                 }
                 expect(fp16_ok, "NVFP4 KV: default-off (--kv fp16) path stays bit-exact deterministic");
+            }
+
+            // 8c. Synthetic Qwen4 with the attention cache in RAM (--kv-resident --kv-block-cache [--kv-block-stage-above]) against the
+            //     resident q8_0 cache.  Staged: the logits are the resident cache's bit for bit before and after the cut, across a
+            //     promote and across a reset.  Not staged (the prompt is read through the cut cache): the usual tolerance.
+            {
+                constexpr int kRing = 128, kCache = 32, kBypass = 16;
+                struct HkFmt { KvFmt fmt; const char* name; };
+                auto make_hk_opts = [&](bool cache, int stage_above, KvFmt fmt) {
+                    Options o;
+                    o.model = qwen4_path.string();
+                    o.max_context = 512;
+                    o.prompt_batch = 64;
+                    o.graphs = true;
+                    o.kv_grow = true;
+                    o.kv_format = fmt;
+                    if (cache) {
+                        o.kv_resident = kRing + 4 * (kCache + kBypass);
+                        o.kv_block_cache = kCache;
+                        o.kv_block_bypass = kBypass;
+                        o.kv_stage_above = stage_above;
+                    }
+                    return o;
+                };
+                // (a call takes at most prompt_batch tokens: a prompt goes in in pieces, the last one asking for the logits)
+                const auto feed = [](Engine& e, const int32_t* ids, int n) {
+                    for (int off = 0; off < n; off += 64) e.eval(ids + off, std::min(64, n - off), off + 64 >= n);
+                };
+                std::vector<int32_t> long_prompt(300);
+                for (int i = 0; i < 300; ++i) long_prompt[(size_t) i] = (i * 7 + 3) % 64;
+                std::vector<int32_t> dec(12);
+                for (int i = 0; i < 12; ++i) dec[(size_t) i] = (i * 13 + 5) % 64;
+                const auto maxdiff = [](const float* a, const std::vector<float>& b) {
+                    double md = 0.0;
+                    for (size_t v = 0; v < b.size(); ++v) md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                    return md;
+                };
+                // Bit for bit is checked with the default-on fused attention kernel (STRATA_QSA_V3) off, the way the other parity
+                // checks roll the default-on switches back: the plain path's fused gate and quantize epilogue rounds differently
+                // from the cut path's (separate) gate, which is a property of that switch, not of the cache (qwen4_test's
+                // hk_translate_bits checks the cache's kernels against the same kernels with the switch on).
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                q4_qsa_v3_override(0);
+#endif
+                for (const HkFmt& F : {HkFmt{KvFmt::kQ8_0, "q8_0"}, HkFmt{KvFmt::kFp16, "fp16"}, HkFmt{KvFmt::kNvfp4, "nvfp4"}, HkFmt{KvFmt::kQ4_0, "q4_0"}}) {
+                const std::string P = std::string("Host-KV cache (") + F.name + "): ";
+                std::vector<float> ref_prompt, ref_5, ref_12;
+                bool ref_ok = false;
+                try {
+                    auto eng = Engine::open(make_hk_opts(false, 0, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    ref_prompt.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    for (int i = 0; i < 12; ++i) {
+                        eng->eval(&dec[(size_t) i], 1, true);
+                        if (i == 4) ref_5.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    }
+                    ref_12.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    ref_ok = !ref_12.empty() && std::isfinite(ref_12[0]) && std::isfinite(ref_prompt[0]);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 resident reference failed: %s\n", e.what());
+                }
+                expect(ref_ok, (P + "Qwen4 resident reference runs (300-token prompt past 19 tokens of QSA, 12 decodes)").c_str());
+
+                bool whole_ok = false, cut_ok = false, ring_ok = false, promote_ok = false, reset_ok = false, recut_ok = false;
+                double d_whole = -1, d_ring = -1, d_promote = -1, d_reset = -1, d_recut = -1;
+                try {
+                    auto eng = Engine::open(make_hk_opts(true, 100, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    d_whole = maxdiff(eng->logits(), ref_prompt);
+                    whole_ok = d_whole <= 1e-6 && !eng->kv_demoted();   // below the cut the plain path: the same logits
+                    eng->demote_kv();
+                    cut_ok = eng->kv_demoted();                          // 300 tokens >= 100: cut (the ring is 128: cold cells exist)
+                    for (int i = 0; i < 5; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_ring = maxdiff(eng->logits(), ref_5);
+                    ring_ok = d_ring <= 1e-6;                            // decoding through the ring and the block cache, in graphs
+                    eng->promote_kv();
+                    promote_ok = !eng->kv_demoted();
+                    for (int i = 5; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_promote = maxdiff(eng->logits(), ref_12);
+                    promote_ok = promote_ok && d_promote <= 1e-6;        // the cache whole again from the pinned rows
+                    eng->reset();                                        // a new conversation
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    d_reset = maxdiff(eng->logits(), ref_prompt);
+                    reset_ok = d_reset <= 1e-6 && !eng->kv_demoted();
+                    eng->demote_kv();
+                    for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_recut = maxdiff(eng->logits(), ref_12);
+                    recut_ok = eng->kv_demoted() && d_recut <= 1e-6;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above failed: %s\n", e.what());
+                }
+                expect(whole_ok, (P + "--kv-block-stage-above reads a prompt with the cache whole: the resident cache's logits").c_str());
+                expect(cut_ok, (P + "--kv-block-stage-above cuts the cache once the prompt has ended at N tokens or more").c_str());
+                expect(ring_ok, (P + "decoding on the ring and the block cache (graphs) gives the resident cache's logits bit for bit").c_str());
+                expect(promote_ok, (P + "promote_kv() maps the cache whole again from the pinned rows: the same logits").c_str());
+                expect(reset_ok, (P + "a new conversation reads its prompt with the cache whole again").c_str());
+                expect(recut_ok, (P + "cut again after a reset: the same logits as the resident cache").c_str());
+                if (!(whole_ok && ring_ok && promote_ok && reset_ok && recut_ok))
+                    std::fprintf(stderr, "  max |dlogit|: prompt %g, ring %g, promote %g, reset %g, recut %g\n", d_whole, d_ring, d_promote, d_reset, d_recut);
+
+                // Not staged: the prompt is read through the cut cache (the gather path), so the arithmetic of its attention differs a
+                // little; the decodes that follow run on the block cache.
+                bool cold_ok = false;
+                double d_cold = -1;
+                try {
+                    auto eng = Engine::open(make_hk_opts(true, 0, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_cold = maxdiff(eng->logits(), ref_12);
+                    cold_ok = std::isfinite(d_cold) && d_cold < 1e-3;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-cache (not staged) failed: %s\n", e.what());
+                }
+                expect(cold_ok, (P + "--kv-block-cache without staging matches the resident cache's logits within 1e-3").c_str());
+                if (!cold_ok) std::fprintf(stderr, "  max |dlogit| %g\n", d_cold);
+
+                if (F.fmt == KvFmt::kQ8_0) {
+                // Refused combinations
+                bool fmt_refused = false, nocache_stage_ok = false;
+                try {
+                    Engine::open(make_hk_opts(true, 100, KvFmt::kInt8));
+                } catch (const std::exception&) { fmt_refused = true; }
+                try {   // --kv-block-stage-above without a block cache is a plain run
+                    Options o = make_hk_opts(false, 0, F.fmt);
+                    o.kv_stage_above = 100;
+                    auto eng = Engine::open(o);
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    eng->demote_kv();
+                    nocache_stage_ok = !eng->kv_demoted() && maxdiff(eng->logits(), ref_prompt) <= 1e-6;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above without a cache failed: %s\n", e.what());
+                }
+                expect(fmt_refused, (P + "--kv-block-cache with --kv int8 is refused").c_str());
+                expect(nocache_stage_ok, (P + "--kv-block-stage-above without --kv-block-cache changes nothing").c_str());
+
+                }
+
+                // A ring rebuilt at the cut in several chunks: 3,000 tokens in a 2,048-row ring leave the position off the ring's
+                // start, so the rows of the pinned cache come back in two pieces (1,096 and 952 rows) through the one Q4_0 stage
+                // buffer of a Q4_0 cache.  (Found with real weights: a 6K prompt in a 4,096-row ring gave other tokens than the
+                // resident cache because the second copy overwrote the stage before the first piece was converted.)
+                {
+                    bool chunks_ok = false;
+                    double d_chunks = -1;
+                    try {
+                        constexpr int kBigRing = 2048, kBigPrompt = 3000;
+                        std::vector<int32_t> big(kBigPrompt);
+                        for (int i = 0; i < kBigPrompt; ++i) big[(size_t) i] = (i * 7 + 3) % 64;
+                        const auto big_opts = [&](bool cache) {
+                            Options o = make_hk_opts(cache, 100, F.fmt);
+                            o.max_context = 4096;
+                            if (cache) o.kv_resident = kBigRing + 4 * (kCache + kBypass);
+                            return o;
+                        };
+                        std::vector<float> want;
+                        {
+                            auto ref = Engine::open(big_opts(false));
+                            feed(*ref, big.data(), kBigPrompt);
+                            for (int i = 0; i < 12; ++i) ref->eval(&dec[(size_t) i], 1, true);
+                            want.assign(ref->logits(), ref->logits() + ref->n_vocab());
+                        }
+                        auto eng = Engine::open(big_opts(true));
+                        feed(*eng, big.data(), kBigPrompt);
+                        eng->demote_kv();
+                        for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                        d_chunks = maxdiff(eng->logits(), want);
+                        chunks_ok = eng->kv_demoted() && d_chunks <= 1e-6;
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  Qwen4 host-KV multi-chunk ring rebuild failed: %s\n", e.what());
+                    }
+                    expect(chunks_ok, (P + "a ring rebuilt at the cut in several chunks (3,000 tokens, 2,048-row ring) gives the resident cache's logits").c_str());
+                    if (!chunks_ok) std::fprintf(stderr, "  multi-chunk ring: max |dlogit| %g\n", d_chunks);
+                }
+
+                // A conversation rewound with load_state() (no rows loaded: the new tokens overwrite the cells) must not read a block that
+                // was cached before the rewind.  Both engines do the same: read 24 tokens, decode 280 (cells 24..239 go cold and blocks of
+                // them are cached), rewind to 24, decode 280 other tokens (every cell after 24 changes), decode 60 more (the rewritten
+                // cells are cold again and are read through the cache).
+                const auto rewind_run = [&](bool cache) {
+                    Options ro = make_hk_opts(cache, 10, F.fmt);
+                    ro.model = qwen4_wide_path.string();
+                    ro.max_context = 1024;
+                    if (cache) {   // room for the blocks of a whole step (up to ~90 cold ones) in the cache and its bypass
+                        ro.kv_block_cache = 128;
+                        ro.kv_block_bypass = 32;
+                        ro.kv_resident = kRing + 4 * (128 + 32);
+                    }
+                    auto eng = Engine::open(ro);
+                    feed(*eng, long_prompt.data(), 24);
+                    if (cache) eng->demote_kv();
+                    std::vector<uint8_t> snap(eng->state_bytes());
+                    eng->save_state(snap.data());
+                    for (int i = 0; i < 280; ++i) {
+                        const int32_t t = (i * 13 + 5) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    eng->load_state(snap.data(), 24);
+                    for (int i = 0; i < 280; ++i) {
+                        const int32_t t = (i * 17 + 9 + i / 7) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    for (int i = 0; i < 60; ++i) {
+                        const int32_t t = (i * 11 + 2) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+                };
+                bool rewind_ok = false;
+                double d_rewind = -1;
+                try {
+                    const std::vector<float> a = rewind_run(false);
+                    const std::vector<float> b = rewind_run(true);
+                    d_rewind = maxdiff(b.data(), a);
+                    rewind_ok = !a.empty() && std::isfinite(a[0]) && d_rewind <= 1e-4;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 host-KV rewind failed: %s\n", e.what());
+                }
+                expect(rewind_ok, (P + "a conversation rewound with load_state() gives the resident cache's logits").c_str());
+                if (!rewind_ok) std::fprintf(stderr, "  rewind: max |dlogit| %g\n", d_rewind);
+                }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                q4_qsa_v3_override(-1);
+#endif
             }
         }
     }

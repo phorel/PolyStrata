@@ -80,6 +80,9 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void kv_layout_changed() override;
+    void kv_to_host(int64_t pos) override;
+    void restore_whole_from_host(int64_t pos);
     void on_before_step(const int* seqs, int n) override;
     void on_drop_recordings() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
@@ -287,10 +290,33 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         uint8_t*    h_k_nvfp4 = nullptr;
         uint8_t*    h_v_nvfp4 = nullptr;
+        uint64_t* hk_ent = nullptr;   ///< --kv-block-cache: this layer's cache entries (seq_alloc)
         int next_attn_slot = -1;
         int basin_layer = -1;
         int seg_idx = -1;
     };
+
+    /// The planes of a layer's K/V rows for the active KV format: VRAM array, pinned mirror and row bytes
+    void hk_planes(const CacheSlot& S, Q4HkLayer& L) const;
+    bool hk_rows_ok() const {   // every plane's row is a multiple of 16 bytes
+        const size_t kv_stride = (size_t) n_kv_ * head_dim_;
+        if (opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0) return kv_stride % 16 == 0 && (kv_stride / 32 * 2) % 16 == 0;
+        if (nvfp4_kv()) return nvfp4_row_bytes() % 16 == 0;
+        return (kv_stride * 2) % 16 == 0;
+    }
+    /// QSA attention through the block cache for `m` rows of a call of n tokens from `pos` (`at`: the device's position while recorded)
+    void hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at);
+    /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
+    void store_hk(CacheSlot& S, int n);
+    void hk_init_state();
+    /// the rows a translate call can take: each may miss every block it selects
+    int hk_rows_per_call() const {
+        return std::max(1, std::min(kHkRows, (hk_cache() / 2 + opt_.kv_block_bypass) / (qsa_sel_cap_ / 4 + 2)));
+    }
+    bool hk_layer(const Block& B) const { return hostkv_on() && B.idx_block > 0; }   // the block cache serves this layer
+    bool hk_recordable(const Block& B, int n) const {   // ... and a step of n rows can be part of a recorded graph
+        return hk_layer(B) && n <= kHkRows && hk_ids_ != nullptr;
+    }
 
     /// Opt-in Looped Qwen4 sidecar weights resident in VRAM (~22.8 MB for Qwen4-35B-A3B).
     struct LoopDev {
@@ -334,8 +360,35 @@ private:
                blocks_[(size_t) il].idx_block > 0;
     }
     bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
+    /// The KV formats the block cache serves: Q8_0, Q4_0 (a Q8_0 ring over Q4_0 rows in RAM), FP16 and NVFP4
+    bool hk_format() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0 || opt_.kv_format == KvFmt::kFp16 || nvfp4_kv(); }
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
-    int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
+    /// Rows of the VRAM arrays that --kv-block-cache gives the block cache and its bypass (counted in opt_.kv_resident).
+    int kv_cache_rows() const { return opt_.kv_block_cache > 0 ? 4 * (opt_.kv_block_cache + opt_.kv_block_bypass) : 0; }
+    /// --kv-block-cache's size also while --kv-block-stage-above keeps the cache whole (opt_.kv_block_cache is 0 then)
+    int hk_cache() const { return kv_staged_ ? kv_stage_cache_ : opt_.kv_block_cache; }
+    int kv_ring() const {
+        const int r = opt_.kv_resident - kv_cache_rows();
+        return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context && r > 0 ? r : 0;
+    }
+    /// The ring the attention arrays are laid out for: --kv-block-stage-above allocates them as a ring's (per layer, and the pinned
+    /// rows) though kv_ring() is 0, the plain whole-cache path, until demote_kv()
+    int kv_ring_alloc() const { return kv_staged_ ? opt_.max_context : kv_ring(); }
+    /// --kv-block-cache: QSA decode reads cold cells through a VRAM block cache (qwen4_hostkv.cu), not a host gather.
+    bool hostkv_planned() const {   // the block cache's arrays exist (also while --kv-block-stage-above keeps the cache whole)
+#if defined(STRATA_GPU_METAL)
+        return false;
+#else
+        return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format();
+#endif
+    }
+    bool hostkv_on() const {
+#if defined(STRATA_GPU_METAL)
+        return false;   // CUDA and HIP (qwen4_hostkv.cu)
+#else
+        return hk_cache() > 0 && kv_ring() > 0 && hk_format();
+#endif
+    }
     int kv_stage_rows() const {
         const int r = kv_ring();
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
@@ -582,20 +635,32 @@ private:
     block_q4_0* q4_stage_v_ = nullptr;
     int q4_stage_srows_ = 0;
     int32_t* h_sel_ids_ = nullptr;
+    // --kv-block-cache (hostkv_on()): shared scratch of q4_hk_translate(), the translated ids, and the last call's counters
+    Q4HkScratch hk_scratch_;
+    long long* hk_at_off_ = nullptr;     ///< device positions of the later pieces of a recorded call that the cache takes in pieces
+    int32_t* hk_ids_ = nullptr;          ///< [kHkRows * qsa_sel_cap_]
+    bool hk_ready_ = false;              ///< the cache entries have been emptied since they were allocated
+    static constexpr int kHkRows = 32;
+    // A window of guessed tokens writes its rows into the ring before it is checked; the ones that are turned down leave
+    // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
+    static constexpr int kHkSlack = 64;                         ///< cells at the ring's old end that are read from the pinned rows (the engine's windows are at most 8)
+    void hk_clear_all();                                       ///< empties every layer's cache
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;
     void* h_qsa_v_ = nullptr;
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
-    // --kv-resident (CUDA): a prompt read's QSA layers past the VRAM ring gather the cells their tokens select, each
-    // once per layer and call, into staging arrays a row a cell, from the ring where it still holds them and from
-    // pinned RAM through its device mapping, all on the card, and attend a chunk of tokens at once.  The arrays are
-    // VRAM the expert cache lends the read (lend_map()).  A row is up to four planes (qsa_plane_bytes(): K, K scales,
-    // V, V scales; FP16 and NVFP4 have no scale planes), as the ring holds it: Q4_0 rows from RAM become Q8_0.
+    // --kv-resident / --kv-block-cache (CUDA, and HIP on a 32-lane card for --kv-block-cache): a prompt read's QSA
+    // layers past the VRAM ring gather the cells their tokens select, each once per layer and call, into staging arrays
+    // a row a cell, from the ring where it still holds them and from pinned RAM through its device mapping, all on the
+    // card, and attend a chunk of tokens at once.  The arrays are VRAM the expert cache lends the read (lend_map()).
+    // A row is up to four planes (qsa_plane_bytes(): K, K scales, V, V scales; FP16 and NVFP4 have no scale planes),
+    // as the ring holds it: Q4_0 rows from RAM become Q8_0.
     Mapped qsa_gm_[4];
     uint32_t* qsa_stamp_ = nullptr;
     uint32_t qsa_epoch_ = 0;
     bool qsa_gather_on() const;
+    mutable int qsa_warp_ = 0;   ///< HIP: the card's warp size (0 = not asked yet, -1 = unknown)
     size_t qsa_plane_bytes(int plane) const;
     size_t qsa_row_bytes() const { return qsa_plane_bytes(0) + qsa_plane_bytes(1) + qsa_plane_bytes(2) + qsa_plane_bytes(3); }
     bool qsa_host_rows(const CacheSlot& S) const { return S.h_k_codes || S.h_k_q4 || S.h_keys || S.h_k_nvfp4; }

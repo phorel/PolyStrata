@@ -147,6 +147,12 @@ void test_rate_limiter() {
     CHECK(lim.should_poll(220, 64 * MiB, false));    // elapsed == 120 ms
     CHECK(lim.should_poll(150, 96 * MiB, false));    // kv_step grew (new batch sequence joined)
     CHECK(lim.should_poll(150, 64 * MiB, true));     // forced poll
+    // a cut of the attention cache shrinks the step and can come within the interval of the poll that found the card full: the
+    // engine resets the limiter then (Engine::demote_kv()), and the next poll must go through
+    lim.record_poll(1000, 96 * MiB, s);
+    CHECK(!lim.should_poll(1050, 64 * MiB, false));  // the step shrank: no new poll within the interval
+    lim.reset();
+    CHECK(lim.should_poll(1050, 64 * MiB, false));   // after a reset, always
 }
 
 void test_kv_step_and_overflow_safety() {

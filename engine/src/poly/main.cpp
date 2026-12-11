@@ -214,6 +214,9 @@ constexpr double kProfileSaveMs = 10000.0;
 // from the one before.  A repeat of the conversation may fill a longer window (Options::window), and so may a
 // model whose guesses come together (Engine::guesses_at_once()).
 constexpr int kBlockWindow = 4;
+constexpr int kDefaultBlockCache = 4096;   // --kv-block-cache without a size: blocks a layer
+constexpr int kDefaultStageAbove = 1024;   // --kv-block-cache: cut the cache when a prompt ends at this many tokens or more
+constexpr int kBlockRing = 4096;           // the block cache's own ring, rows
 
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
 // A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
@@ -968,6 +971,8 @@ struct Session {
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
         r.resume = kept.resume(ids);
+        // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
+        if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
         if (trace_events && r.resume > 0) {
             std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
@@ -1078,7 +1083,9 @@ struct Session {
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
+        // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
+        engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -4279,6 +4286,13 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
+                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
+                 "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
+                 "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
+                 "                         (with the default-on fused kernels rolled back; see docs). Not with --kv-resident or --basinkv\n"
+                 "  --kv-block-stage-above N  with --kv-block-cache: cut the cache only when a prompt ends at N tokens or more\n"
+                 "                         (default 1024; 0 = never stage: the block cache is used from the start)\n"
                  "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
                  "                         inkling2, CUDA/HIP/Metal; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
                  "                         offloads full history to pinned RAM with GPU block summary index\n"
@@ -4648,6 +4662,7 @@ int main(int argc, char** argv) {
         }
         o.draft_cache_boost = x;
     }
+    int kv_block_stage_arg = -1;   // --kv-block-stage-above N; -1 = not given (then the cache is cut when a prompt ends)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -4703,6 +4718,20 @@ int main(int argc, char** argv) {
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
+        else if (a == "--kv-block-cache") {   // a switch; the size is optional: --kv-block-cache or --kv-block-cache 8192
+            o.kv_block_cache = kDefaultBlockCache;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') o.kv_block_cache = std::atoi(argv[++i]);
+        }
+        else if (a == "--kv-block-stage-above") {
+            const char* v = val();
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (end == v || *end != 0 || n < 0 || n > 0x7fffffff) {
+                std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs N >= 0 (tokens), got '%s'\n", v);
+                return 2;
+            }
+            kv_block_stage_arg = (int) n;
+        }
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
@@ -5124,6 +5153,42 @@ int main(int argc, char** argv) {
         o.kv_grow = false;
         o.freeze_experts = true;
         o.cpu_share = 0;
+    }
+    if (o.kv_block_cache > 0 || kv_block_stage_arg >= 0) {
+        // The block cache has its own ring, like --basinkv has its own hot slab: --kv-resident keeps its meaning, so the two
+        // are not combined.
+        if (o.kv_resident > 0) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache and --kv-block-stage-above cannot be combined with --kv-resident "
+                                 "(the block cache has its own ring)\n");
+            return 2;
+        }
+        if (o.basinkv) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache and --kv-block-stage-above cannot be combined with --basinkv "
+                                 "(both manage the attention cache)\n");
+            return 2;
+        }
+        if (o.kv_block_cache <= 0) {
+            std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
+            return 2;
+        }
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 (the other KV formats are not supported)\n");
+            return 2;
+        }
+        if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32, at least 1,024 and at most 1,048,576 (default %d)\n",
+                         kDefaultBlockCache);
+            return 2;
+        }
+        o.kv_stage_above = kv_block_stage_arg >= 0 ? kv_block_stage_arg : kDefaultStageAbove;
+        if (!o.kv_grow || o.batch > 0) {
+            std::fprintf(stderr, "strata-poly: %s takes precedence over --kv-block-cache (caches fully resident in VRAM); "
+                                 "--kv-block-cache and --kv-block-stage-above are off\n", !o.kv_grow ? "--kv-whole" : "--batch");
+            o.kv_block_cache = o.kv_stage_above = 0;
+        } else {
+            // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
+            o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+        }
     }
     if (!o.kv_grow && o.kv_resident > 0) {
         std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
