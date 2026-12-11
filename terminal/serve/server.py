@@ -5684,6 +5684,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        conv_dir = cfg.get("conversation_cache_dir")
+        if isinstance(conv_dir, str) and conv_dir.strip():
+            conv_dir_abs = os.path.abspath(conv_dir.strip())
+            args = _strip_arg_flag(args, "--conversation-cache-dir")
+            args += ["--conversation-cache-dir", conv_dir_abs]
+            conv_disk_mib = cfg.get("conversation_cache_disk_mib")
+            if isinstance(conv_disk_mib, int) and not isinstance(conv_disk_mib, bool) and conv_disk_mib > 0:
+                args = _strip_arg_flag(args, "--conversation-cache-disk-mib")
+                args += ["--conversation-cache-disk-mib", str(conv_disk_mib)]
         ram_exp = cfg.get("ram_experts_mib")
         if isinstance(ram_exp, int) and not isinstance(ram_exp, bool) and ram_exp >= -1 and "--ram-experts-mib" not in args:
             args += ["--ram-experts-mib", str(ram_exp)]
@@ -13637,6 +13646,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
+    ap.add_argument("--conversation-cache-dir", default=None, metavar="DIR",
+                    help="opt-in directory for cross-restart disk-persisted parked conversations (also "
+                         "\"conversation_cache_dir\" in the config; empty = off)")
     ap.add_argument("--conversation-cache-disk-dir", default=None, metavar="DIR",
                     help="opt-in directory for non-blocking async conversation disk-tier parking (also "
                          "\"conversation_cache_disk_dir\" in the config; empty = off)")
@@ -13792,6 +13804,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.conversation_cache_dir is not None:
+        if not a.conversation_cache_dir.strip():
+            ap.error("--conversation-cache-dir must be a non-empty directory path")
+        cfg_overrides["conversation_cache_dir"] = a.conversation_cache_dir
     if a.conversation_cache_disk_dir is not None:
         cfg_overrides["conversation_cache_disk_dir"] = a.conversation_cache_disk_dir
     for flag_name, attr_name in (

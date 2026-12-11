@@ -5376,8 +5376,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
         return 2;
     }
-    if (cache.conv_cache_dir.empty() && cache.conv_cache_disk_mib > 0) {
-        std::fprintf(stderr, "strata-poly: --conversation-cache-disk-mib requires --conversation-cache-dir\n");
+    if (cache.conv_cache_dir.empty() && cache.o.disk_dir.empty() && cache.conv_cache_disk_mib > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: --conversation-cache-disk-mib requires --conversation-cache-dir or "
+                     "--conversation-cache-disk-dir\n");
         return 2;
     }
     if (cache.conv_cache_disk_mib < -1 || cache.conv_cache_disk_mib > most ||

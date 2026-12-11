@@ -253,6 +253,7 @@ class DiskCacheEnvAndConfigTests(unittest.TestCase):
             capture_output=True, text=True, timeout=15, check=True,
         )
         for flag in (
+            "--conversation-cache-dir",
             "--conversation-cache-disk-dir",
             "--conversation-cache-disk-mib",
             "--conversation-cache-disk-queue-mib",
@@ -262,6 +263,21 @@ class DiskCacheEnvAndConfigTests(unittest.TestCase):
             "--thinking-max-codeblocks",
         ):
             self.assertIn(flag, r.stdout, f"missing CLI flag {flag}")
+
+    def test_conversation_cache_dir_forwarded_to_poly_engine_args(self):
+        from serve.server import engine_args
+        import os
+        cfg = {
+            "exe": "strata-poly",
+            "args": ["--model", "m.gguf", "--conversation-cache-mib", "1024"],
+            "conversation_cache_dir": "conv_spill_dir",
+            "conversation_cache_disk_mib": 4096,
+        }
+        out = engine_args(cfg)
+        self.assertIn("--conversation-cache-dir", out)
+        self.assertEqual(out[out.index("--conversation-cache-dir") + 1], os.path.abspath("conv_spill_dir"))
+        self.assertIn("--conversation-cache-disk-mib", out)
+        self.assertEqual(out[out.index("--conversation-cache-disk-mib") + 1], "4096")
 
 
 class ScriptFilterTests(unittest.TestCase):
