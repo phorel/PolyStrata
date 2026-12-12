@@ -105,6 +105,15 @@ struct Q4GdnRoLayer {
     float* beta;      ///< [max_rows, v_heads] share stashed during RO verify
 };
 
+/// Read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `hist`; stashes `conv_in` into `ro_in`.
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Commits `n_keep` accepted PLE rows (linear 0..n_keep-1 or `path->idx[0..n_keep-1]`) into `hist`.
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream);
+
 /// Per-layer KV pointers for single-launch tree KV compaction in keep().
 struct Q4KvCompactLayer {
     void* k_primary;  ///< keys (FP16) / k_codes (Q8_0/Q4_0) / k_nvfp4 (NVFP4)
@@ -115,19 +124,10 @@ struct Q4KvCompactLayer {
     void* v_q4;       ///< v_q4 (Q4_0 only)
 };
 
-/// Read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `hist`; stashes `conv_in` into `ro_in`.
-void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
-                        const float* hist, float* ro_in, float* hidden,
-                        int channels, int conv_k, int dil, int rows, void* stream);
-
 /// Tree-aware read-only PLE dilated causal conv1d + SiLU + residual add (reads ancestor topology from `d_tree`).
 void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const float* w_conv,
                              const float* hist, float* ro_in, float* hidden,
                              const PolyTreeSpec* d_tree, int channels, int conv_k, int dil, int rows, void* stream);
-
-/// Commits `n_keep` accepted PLE rows (linear 0..n_keep-1 or `path->idx[0..n_keep-1]`) into `hist`.
-void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
-                        int n_keep, const Q4CommitPath* path, void* stream);
 
 /// Builds dense ancestor sel_ids / sel_count for B<=8 tree verify (short/medium context pos + rows <= sel_cap).
 void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -268,18 +268,18 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
                             float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                             float eps, void* stream);
 
+/// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
+/// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream);
+
 /// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
 void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                  const float* dt, const float* a, const float* state, const float* o_norm,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
                                  int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
-
-/// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
-/// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
-void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
-                              int s_dim, int v_heads, int k_heads, int n_keep,
-                              const Q4CommitPath* path, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -747,6 +747,25 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const float* dt, const float* a, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                               float eps, void* stream);
+#else
+struct Q4MetalKvSeqs {
+    static constexpr int kMax = 16;
+    int n_rows = 0;
+    int is_q8 = 0;
+    void* k_data[kMax] = {};
+    void* k_scales[kMax] = {};
+    void* v_data[kMax] = {};
+    void* v_scales[kMax] = {};
+};
+
+/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 16 rows).
+void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
+                            int kv_elems, void* stream);
+
+/// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
+bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
+                              float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
+                              void* stream);
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----

@@ -13377,7 +13377,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #if defined(STRATA_GPU_METAL)
     static const int max_grp = [] {
         const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        return (v && std::string_view(v) == "1") ? 256 : 64;
+        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
+        gpu::DeviceProp p{};
+        return (gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10")
+                   ? 256
+                   : 64;
     }();
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;

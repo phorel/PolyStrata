@@ -936,9 +936,12 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment
+    // 0) Verify env helper matches process environment (Apple10 defaults ON when unset)
     const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    const bool expect_en = (env != nullptr && std::strcmp(env, "1") == 0);
+    g::DeviceProp prop{};
+    const bool is_apple10 =
+        (g::get_device_properties(&prop, 0) == g::kSuccess && std::string_view(prop.gcnArchName) == "apple10");
+    const bool expect_en = (env != nullptr && *env) ? (std::strcmp(env, "1") == 0) : is_apple10;
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));

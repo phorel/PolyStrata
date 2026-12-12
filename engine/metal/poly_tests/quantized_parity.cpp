@@ -1008,8 +1008,10 @@ int main(){
             std::printf("FAIL: STRATA_METAL_IQ3S_K1 opt-in gate mismatch (want=%d)\n", want_iq3s);
             ++bad;
         }
+        g::DeviceProp dp{};
+        const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
-        const bool want_q568 = q568_env && *q568_env && std::string(q568_env) != "0";
+        const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(14) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(8) != want_q568) {

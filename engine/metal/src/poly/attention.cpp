@@ -148,13 +148,16 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
             splits=int(std::min<size_t>(size_t(splits),kSplitFloats/(size_t(rows)*heads*(dim+2))));
         }
     }
-    const int per=heads/kv,g_max=(dim<=128)?4:1;
-    const char* kname=(dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention");
+    const int per=heads/kv;
+    const bool use_256_q8_g4 = (dim==256 && kq.codes!=nullptr && vq.codes!=nullptr && per>=4 && gpu::metal::optimize());
+    const int g_max=(dim<=128 || use_256_q8_g4)?4:1;
+    const char* kname=use_256_q8_g4 ? "poly_attention_256_q8_g4" :
+                      ((dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention"));
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     int groups=1;
     if(splits>1) groups=4;
     else while(rows<32 && groups<16 && keys>=int64_t(groups)*256 && size_t(groups)*size_t(nh_tile)*2*(dim+2)*4<=16640) groups*=2;
-    const size_t shared=(size_t(groups)*size_t(nh_tile)*(dim+2)*4+15)/16*16;
+    const size_t shared=(size_t(groups)*size_t(nh_tile)*(dim+2)*4+31)/16*16;
     if(splits>1) { a.stride=splits;a.p[9]=scratch; }
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t kv_bytes=kq.codes?(uint64_t(keys)*kv*(dim+dim/16)*2ULL):(4ULL*uint64_t(keys)*kv*dim);

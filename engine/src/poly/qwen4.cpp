@@ -746,7 +746,12 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_SYCL)
     {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+#if defined(STRATA_GPU_METAL)
+        // Default OFF on Metal (opt-in =1) because M5 Ultra's fast in-place GDN + snapshot is faster on short chains.
+        ro_verify_en_ = (rv && rv[0] == '1');
+#else
         ro_verify_en_ = !(rv && rv[0] == '0');
+#endif
 #if !defined(STRATA_USE_HIP)
         const char* tv = std::getenv("STRATA_POLY_TREE");
         tree_force_ = (tv && tv[0] == '1');
@@ -3532,6 +3537,8 @@ void Qwen4::ple(Block& B, int n) {
                                     d_tree_, hc_dim_, ple_conv_k_, ple_dil_, n, st_);
             return;
         }
+#endif
+#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && ple_ro_in_) {
             q4_ple_conv_res_ro(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, ple_ro_in_, r_,
                                hc_dim_, ple_conv_k_, ple_dil_, n, st_);
@@ -3889,7 +3896,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
     if (B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16
 #if defined(STRATA_GPU_METAL)
-        && !rows_of_
+        && (!rows_of_ || n <= 16)
 #else
         && (!rows_of_ || n <= SeqStates::kMax)
 #endif
@@ -3906,7 +3913,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
         }
         const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
-#if !defined(STRATA_GPU_METAL)
         if (rows_of_) {
             SeqStates conv, delta;
             conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
@@ -3930,7 +3936,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
-#endif
 #if !defined(STRATA_GPU_SYCL)
         if (tree_verify_ && d_gdn_ro_ && d_tree_ && S.gdn_ro_idx >= 0) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
@@ -3941,6 +3946,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
+#endif
+#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && d_gdn_ro_ && S.gdn_ro_idx >= 0) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
             q4_gdn_decode_fused_ro(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
@@ -5981,26 +5988,17 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             }
         }
         if (any_sparse) {
-#if !defined(STRATA_GPU_METAL)
             head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
-#else
-            for (int i = 0, m; i < n; i += m) {
-                m = i + 1 < n && rows_of_[i + 1].seq == rows_of_[i].seq ? 2 : 1;
-                head_norm_rope(idx_qraw_ + (size_t) i * iq, idx_dim_, fp(B.idx_q_norm), idx_q_ + (size_t) i * iq,
-                               idx_dim_, idx_heads_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr,
-                               sections_, at + 2 * i + 1);
-            }
-#endif
         }
     }
 
-#if !defined(STRATA_GPU_METAL)
     if (!store_only)
         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
                             st_, sections_, at + 1);
     head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
                         st_, sections_, at + 1);
+#if !defined(STRATA_GPU_METAL)
     const bool batch_kv_f16 =
         !basinkv_on() && ring == 0 && !nv4 && !q4 && !q8 && n <= Q4KvF16Seqs::kMax && q4_batch_kv_f16_enabled();
     if (batch_kv_f16) {
@@ -6019,19 +6017,44 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     }
 #else
     const bool batch_kv_f16 = false;
+    if (!basinkv_on() && !any_sparse && !nv4 && !q4 && ring == 0 && head_dim_ == 256 &&
+        n >= 1 && n <= Q4MetalKvSeqs::kMax && opt_.metal_optimize) {
+        Q4MetalKvSeqs kv_seqs{};
+        kv_seqs.n_rows = n;
+        kv_seqs.is_q8 = q8 ? 1 : 0;
+        int max_room = 1;
+        for (int r = 0; r < n; ++r) {
+            const int seq = rows_of_[r].seq;
+            if (q8) {
+                kv_seqs.k_data[r] = seq_buf(seq, S.k_codes);
+                kv_seqs.k_scales[r] = seq_buf(seq, S.k_scales);
+                kv_seqs.v_data[r] = seq_buf(seq, S.v_codes);
+                kv_seqs.v_scales[r] = seq_buf(seq, S.v_scales);
+            } else {
+                kv_seqs.k_data[r] = seq_buf(seq, S.keys);
+                kv_seqs.v_data[r] = seq_buf(seq, S.vals);
+            }
+            const int64_t keep = pos_;
+            pos_ = rows_of_[r].pos;
+            const int rm = room(1);
+            pos_ = keep;
+            if (rm > max_room) max_room = rm;
+        }
+        q4_kv_store_seqs_metal(k_, v_, kv_seqs, at, (int) kv, st_);
+        if (store_only) return;
+        const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+        if (q4_attend_seqs_256_metal(q_, kv_seqs, at, max_room, q_wo ? nullptr : att_, qg_, q_wo ? q8_ : nullptr,
+                                     n_head_, n_kv_, attn_scale_, st_)) {
+            lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
+            return;
+        }
+    }
 #endif
 
     for (int i = 0, m; i < n; i += m) {
         const Row& r = rows_of_[i];
         const long long* ai = at + 2 * i;
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
-#if defined(STRATA_GPU_METAL)
-        if (!store_only)
-            head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-        head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
-                       n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-#endif
         if (basinkv_on()) {
             BasinKvPool* pool = basinkv_of(r.seq);
             if (!pool || S.basin_layer < 0) throw std::logic_error("Qwen4 BasinKV: missing sequence pool");
@@ -7250,6 +7273,7 @@ void Qwen4::alloc_ro_verify() {
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
                  (double) old_snaps / 1048576.0);
 
+#if !defined(STRATA_GPU_METAL)
     // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
     if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
@@ -7309,6 +7333,7 @@ void Qwen4::alloc_ro_verify() {
                          tree_force_ ? ", forced" : ", all-cached");
         }
     }
+#endif
 }
 
 void Qwen4::commit_ro_verify(int n) {
@@ -7319,7 +7344,9 @@ void Qwen4::commit_ro_verify(int n) {
                            nullptr, st_);
     }
 }
+#endif
 
+#if !defined(STRATA_GPU_SYCL)
 bool Qwen4::tree_verify_supported() const {
     const bool has_drafter = (df2_ != nullptr && df2_->block_size() >= 3) ||
                              (dmtp_ != nullptr && dmtp_->block_size() >= 4);
@@ -7837,7 +7864,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
 
     static const int max_grp = [] {
         const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        return (v && std::string_view(v) == "1") ? 256 : 64;
+        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
+        return metal_is_apple10_q4() ? 256 : 64;
     }();
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred

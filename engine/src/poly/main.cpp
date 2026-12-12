@@ -12,6 +12,7 @@
 #include "runtime.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
+#include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
@@ -1130,7 +1131,7 @@ struct Session {
             repeats.reset();
             repeats.append(history.data(), history.size());
         }
-        if (omni_tree_on) sam.feed(history.data(), (int) history.size());
+        if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -1148,7 +1149,7 @@ struct Session {
             flush_decode_window(false);
             history.push_back(t);
             if (look) repeats.append(t);
-            if (omni_tree_on) sam.push(t);
+            if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
@@ -1162,7 +1163,7 @@ struct Session {
         wide.start();
         if (max_new > 0) {
             const int sam_burst_cap =
-                (omni_tree_on && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
+                (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
             const int aimd_cap =
                 (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
             int aimd_win = most;
@@ -1272,7 +1273,7 @@ struct Session {
                 int sam_match = 0;
                 int sam2_k = 0;
                 int sam2_match = 0;
-                if (omni_tree_on && room) {
+                if (omni_tree_on && most > 1 && room) {
                     const int max_sam = std::max(most - 1, aimd_cap - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
                     // Omni-Tree v2: high-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition).
@@ -1347,7 +1348,8 @@ struct Session {
                             continue;
                         }
                     }
-                    if (sam_k > 0 && (look > 0 || sam_match >= 5) &&
+                    const int sam_min_override = engine.drafts() ? 8 : 6;
+                    if (sam_k > 0 && (look > 0 || sam_match >= sam_min_override) &&
                         (sam_match > match || (sam_match == match && sam_k > offered))) {
                         const int take_k = std::min(sam_k, most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
@@ -1555,7 +1557,7 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
+                    if (omni_tree_on && most > 1 && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
                         active_tree == nullptr && sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
@@ -1755,7 +1757,7 @@ struct Session {
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
-                if (omni_tree_on && aimd_cap > most) {
+                if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
                         aimd_win = (aimd_win <= most)
