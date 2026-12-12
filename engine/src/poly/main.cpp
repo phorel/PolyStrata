@@ -11,6 +11,7 @@
 #include "runtime.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
+#include "suffix_tree.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -827,10 +828,16 @@ struct Session {
         };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
+        static const bool omni_tree_on = [] {
+            const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        strata::poly::ContextSuffixAutomaton sam;
         if (look) {
             repeats.reset();
             repeats.append(history.data(), history.size());
         }
+        if (omni_tree_on) sam.feed(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -843,6 +850,7 @@ struct Session {
             flush_decode_window(false);
             history.push_back(t);
             if (look) repeats.append(t);
+            if (omni_tree_on) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
@@ -854,14 +862,20 @@ struct Session {
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
+            const int sam_burst_cap =
+                (omni_tree_on && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : most;
             const int aimd_cap =
-                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : most;
+                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
             int aimd_win = most;
+            int sam_streak = 0;
             std::vector<int32_t> w_buf(
                 (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
+            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 32}));
             int32_t* const w = w_buf.data();
             int32_t d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
+            strata::poly::PolyTreeSpec pruned_tree{};
+            strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !use_leviathan && Guesses::dcut_enabled();
@@ -952,8 +966,87 @@ struct Session {
                     }
                 }
                 const bool room = draft_pos + most <= engine.max_context();
-                const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
-                const int match = repeats.last_match();
+                int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                int match = repeats.last_match();
+                int sam_k = 0;
+                int sam_match = 0;
+                if (omni_tree_on && room) {
+                    const int max_sam = std::max(most - 1, aimd_cap - 1);
+                    sam_k = sam.propose(max_sam, sam_buf.data(), &sam_match);
+                    // High-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition):
+                    // verify up to 16..32 tokens in 1 lossless pass when a >=6-token exact suffix streak holds.
+                    if (sam_match >= 6 && sam_streak >= 1 && aimd_win > most && engine.can_burst_window()) {
+                        const int64_t ctx_room = engine.max_context() - draft_pos;
+                        const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                        const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
+                        if (burst_want > most) {
+                            const int bt = burst_want;
+                            w[0] = t;
+                            std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);
+                            prefetched_draft = false;
+                            engine.clear_fused_draft();
+                            strata::poly::dflash2_draw_context().clear();
+                            int right = 0;
+                            bool more = true;
+                            int32_t next_t = t;
+                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                                for (int j = 0; j < m; ++j) {
+                                    const int idx = off + j;
+                                    if (idx < bt - 1) {
+                                        if (use_leviathan) {
+                                            const float* lg = engine.logits_of(j);
+                                            picked_from = lg;
+                                            int32_t tok_out = 0;
+                                            const bool acc = sampler.verify_leviathan(
+                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
+                                                tok_out);
+                                            next_t = tok_out;
+                                            if (acc) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        } else {
+                                            next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                            if (next_t == w[idx + 1]) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        }
+                                    } else {
+                                        next_t = card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                    }
+                                }
+                                return true;
+                            });
+                            t = next_t;
+                            engine.burst_keep(right + 1);
+                            kept.read(w, right + 1);
+                            r.guessed += bt - 1;
+                            r.guessed_right += right + (more ? 0 : 1);
+                            if (right == bt - 1 && more) {
+                                ++sam_streak;
+                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                            } else {
+                                sam_streak = 0;
+                                aimd_win = std::max(most, aimd_win / 2);
+                            }
+                            if (!more) break;
+                            continue;
+                        }
+                    }
+                    if (sam_k > 0 && (sam_match > match || (sam_match == match && sam_k > offered))) {
+                        const int take_k = std::min(sam_k, most - 1);
+                        std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
+                        offered = take_k;
+                        match = sam_match;
+                    }
+                }
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
@@ -1055,12 +1148,150 @@ struct Session {
                         const strata::poly::PolyTreeSpec* bt = engine.block_tree();
                         if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
                             bt->n - 1 <= engine.block_drafts() && !use.lookup) {
-                            active_tree = bt;
+                            // Pillar 1: MoE-Coherent Dynamic Tree D-Cut pruning.
+                            // Select the connected best-first subtree K in [2..bt->n] maximizing expected accepted
+                            // tokens / (estimated verify latency * (1 + 0.08 * forks)). If optimal K has 0 forks,
+                            // collapse to pure linear (unlocking MEGA_GRAPH zero-host-sync).
                             const int tn = (int) bt->n;
-                            for (int i = 0; i < tn - 1; ++i) d[i] = engine.block_token(i);
-                            use.lookup = false;
-                            use.t = tn;
-                            dcut_sent = 0;
+                            int32_t bt_tok[8] = {};
+                            float bt_prob[8] = {};
+                            bt_tok[0] = t;
+                            bt_prob[0] = 1.0f;
+                            for (int b = 1; b < tn; ++b) {
+                                bt_tok[b] = engine.block_token(b - 1);
+                                bt_prob[b] = engine.block_prob(b - 1);
+                            }
+                            bool in_sub[8] = {};
+                            in_sub[0] = true;
+                            int sel_order[8] = {};
+                            sel_order[0] = 0;
+                            int nch_sub[8] = {};
+                            int forks_at[9] = {};
+                            double exp_at[9] = {};
+                            exp_at[1] = 1.0;
+                            int cur_forks = 0;
+                            for (int sz = 2; sz <= tn; ++sz) {
+                                int best_b = -1;
+                                double best_val = -1.0;
+                                for (int b = 1; b < tn; ++b) {
+                                    if (in_sub[b]) continue;
+                                    const int par = (int) bt->parent[b];
+                                    if (par < 0 || !in_sub[par]) continue;
+                                    const double cal_p =
+                                        std::clamp((double) bt_prob[b] * guesses.depth_cal((int) bt->depth[b] - 1),
+                                                   0.0, 0.995);
+                                    const double v = (nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
+                                    if (v > best_val) {
+                                        best_val = v;
+                                        best_b = b;
+                                    }
+                                }
+                                if (best_b < 0) break;
+                                in_sub[best_b] = true;
+                                sel_order[sz - 1] = best_b;
+                                const int par = (int) bt->parent[best_b];
+                                if (nch_sub[par] > 0) ++cur_forks;
+                                ++nch_sub[par];
+                                const double cal_p =
+                                    std::clamp((double) bt_prob[best_b] * guesses.depth_cal((int) bt->depth[best_b] - 1),
+                                               0.0, 0.995);
+                                exp_at[sz] = exp_at[sz - 1] + cal_p;
+                                forks_at[sz] = cur_forks;
+                            }
+                            int best_k = 1;
+                            double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
+                            for (int sz = 2; sz <= tn; ++sz) {
+                                if (exp_at[sz] <= 0.0) break;
+                                const double cost =
+                                    guesses.estimate_window_ms(sz) * (1.0 + 0.08 * (double) forks_at[sz]);
+                                const double rate = exp_at[sz] / std::max(1e-6, cost);
+                                if (rate > best_rate) {
+                                    best_rate = rate;
+                                    best_k = sz;
+                                }
+                            }
+                            if (best_k >= 2) {
+                                int map_old_to_new[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                                int8_t r_par[8] = {};
+                                int32_t r_tok[8] = {};
+                                float r_prob[8] = {};
+                                for (int idx = 0; idx < best_k; ++idx) {
+                                    const int ob = sel_order[idx];
+                                    map_old_to_new[ob] = idx;
+                                    r_tok[idx] = bt_tok[ob];
+                                    r_prob[idx] = bt_prob[ob];
+                                    r_par[idx] = (idx == 0) ? (int8_t) -1 : (int8_t) map_old_to_new[(int) bt->parent[ob]];
+                                }
+                                strata::poly::rebuild_poly_tree_dfs(best_k, r_par, r_tok, r_prob, pruned_tree, d, dp);
+                                use.lookup = false;
+                                use.t = (int) pruned_tree.n;
+                                if (!pruned_tree.is_linear) {
+                                    active_tree = &pruned_tree;
+                                    dcut_sent = 0;
+                                } else {
+                                    active_tree = nullptr;
+                                    dcut_sent = use.t - 1;
+                                }
+                            }
+                        }
+                    }
+                    // Pillar 2: Omni-Tree Hybrid SAM + Neural Verification (100% lossless).
+                    // When ContextSuffixAutomaton has a strong match (sam_match >= 3) alongside a neural draft:
+                    // - If SAM agrees with the neural prefix and extends further, extend the linear chain for free.
+                    // - If SAM diverges from the neural chain, graft the SAM branch at the exact divergence node
+                    //   into a single B<=8 Omni-Tree so ONE lossless target pass verifies both hypotheses.
+                    if (omni_tree_on && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
+                        active_tree == nullptr && sam_match >= 3 && sam_k >= 2 && use.t >= 2) {
+                        const int n_neu = use.t - 1;
+                        int div = 0;
+                        while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
+                        if (div == n_neu && sam_k > n_neu && use.t < most) {
+                            const int ext = std::min(most - 1, sam_k);
+                            for (int i = n_neu; i < ext; ++i) d[i] = sam_buf[(size_t) i];
+                            use.t = ext + 1;
+                        } else if (div < n_neu && div < sam_k && most >= 4 && engine.can_tree_verify(std::min(8, most))) {
+                            const int cap = std::min(8, most);
+                            const int rem_slots = cap - 1 - div;
+                            if (rem_slots >= 2) {
+                                // Give SAM branch 2..4 slots (more when match length is longer), rest to neural branch
+                                const int want_sam = std::min({sam_k - div, sam_match >= 5 ? 4 : 3, rem_slots - 1});
+                                const int take_neu = std::min(n_neu - div, rem_slots - want_sam);
+                                const int take_sam = std::min(sam_k - div, rem_slots - take_neu);
+                                if (take_neu >= 1 && take_sam >= 1) {
+                                    int8_t r_par[8] = {};
+                                    int32_t r_tok[8] = {};
+                                    float r_prob[8] = {};
+                                    int cnt = 0;
+                                    r_par[cnt] = -1; r_tok[cnt] = t; r_prob[cnt] = 1.0f; ++cnt;
+                                    for (int i = 0; i < div; ++i) {
+                                        r_par[cnt] = (int8_t) (cnt - 1);
+                                        r_tok[cnt] = d[i];
+                                        r_prob[cnt] = 0.99f;
+                                        ++cnt;
+                                    }
+                                    const int fork_node = cnt - 1;
+                                    int prev_n = fork_node;
+                                    for (int i = 0; i < take_neu; ++i) {
+                                        r_par[cnt] = (int8_t) prev_n;
+                                        r_tok[cnt] = d[div + i];
+                                        r_prob[cnt] = 0.70f - 0.05f * (float) i;
+                                        prev_n = cnt++;
+                                    }
+                                    int prev_s = fork_node;
+                                    for (int i = 0; i < take_sam; ++i) {
+                                        r_par[cnt] = (int8_t) prev_s;
+                                        r_tok[cnt] = sam_buf[(size_t) (div + i)];
+                                        r_prob[cnt] = (sam_match >= 5 ? 0.85f : 0.65f) - 0.04f * (float) i;
+                                        prev_s = cnt++;
+                                    }
+                                    strata::poly::rebuild_poly_tree_dfs(cnt, r_par, r_tok, r_prob, omni_tree, d, dp);
+                                    if (!omni_tree.is_linear && engine.can_tree_verify((int) omni_tree.n)) {
+                                        active_tree = &omni_tree;
+                                        use.t = (int) omni_tree.n;
+                                        dcut_sent = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1080,7 +1311,7 @@ struct Session {
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
                 if (card_picks) {
                     engine.eval_picks();
-                    if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
+                    if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && k == 0 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
@@ -1195,6 +1426,17 @@ struct Session {
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
+                if (omni_tree_on && aimd_cap > most) {
+                    if (sam_match >= 6 && right >= most - 1 && more) {
+                        ++sam_streak;
+                        aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                    } else if (sam_match >= 6 && right < most - 1) {
+                        sam_streak = 0;
+                        aimd_win = std::max(most, aimd_win / 2);
+                    } else if (sam_match < 6) {
+                        sam_streak = 0;
+                    }
+                }
                 if (lookup_aimd && look && aimd_cap > most) {
                     if (use.lookup && use.t == most && right == use.t - 1 && more) {
                         aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);

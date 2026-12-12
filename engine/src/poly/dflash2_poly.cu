@@ -2285,6 +2285,9 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
     __shared__ int8_t raw_dep[8];
     __shared__ int8_t raw_nch[8];
     __shared__ float raw_prob[8];
+    __shared__ float raw_cond[8];
+    __shared__ float top1_p[8];
+    __shared__ int total_forks;
     __shared__ int expand_u;
     __shared__ int ch[8][8];
     __shared__ int ch_cnt[8];
@@ -2408,6 +2411,9 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
         raw_dep[0] = (int8_t) 0;
         raw_nch[0] = (int8_t) 0;
         raw_prob[0] = 1.0f;
+        raw_cond[0] = 1.0f;
+        top1_p[0] = 1.0f;
+        total_forks = 0;
         expand_u = 0;
     }
     __syncthreads();
@@ -2465,6 +2471,7 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
                     sum_e += e;
                 }
                 const float scale_p = (sum_e > 0.0f) ? ((raw_prob[u] * depth_decay) / sum_e) : 0.0f;
+                top1_p[u] = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
                 for (int j = 0; j < kTopK; ++j) {
                     cand_prob[u][j] = (sc[j] == -INFINITY) ? -1.0f : (ex[j] * scale_p);
                     cand_used[u][j] = 0;
@@ -2474,23 +2481,56 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
         }
 
         if (tid == 0) {
+            // MoE-Coherent Entropy-Gated Tree Growth:
+            // Primary path extensions (raw_nch == 0) score at full probability.
+            // Sibling forks (raw_nch >= 1) expand the MoE unique-expert union, so they are gated on genuine
+            // parent uncertainty (top1_p < 0.78), minimum conditional prob (>= 0.14), max 2 forks total, and
+            // scored with a 0.65x MoE divergence factor. Confident rounds collapse cleanly to is_linear=1.
+            constexpr float kForkParentCap = 0.78f;
+            constexpr float kForkMinCond = 0.14f;
+            constexpr float kForkPenalty = 0.65f;
+            constexpr int kMaxForks = 2;
             int best_u = 0, best_c = 0;
-            float best_p = -2.0f;
+            float best_score = -2.0f;
+            float best_p = 0.0f;
             for (int ui = 0; ui <= step; ++ui) {
                 if ((int) raw_dep[ui] >= rows || (int) raw_nch[ui] >= max_width) continue;
+                const bool is_fork = (raw_nch[ui] > 0);
+                if (is_fork && (total_forks >= kMaxForks || top1_p[ui] >= kForkParentCap)) continue;
+                const float min_p = is_fork ? (kForkMinCond * raw_prob[ui] * depth_decay) : -1.0f;
                 for (int j = 0; j < kTopK; ++j) {
                     if (cand_used[ui][j]) continue;
                     const float p = cand_prob[ui][j];
-                    if (p > best_p) {
+                    if (is_fork && p < min_p) continue;
+                    const float sc_rank = is_fork ? (p * kForkPenalty) : p;
+                    if (sc_rank > best_score) {
+                        best_score = sc_rank;
                         best_p = p;
                         best_u = ui;
                         best_c = j;
                     }
                 }
             }
+            // Fallback if entropy gate filtered every fork and no primary leaf remained
+            if (best_score < -1.5f) {
+                for (int ui = 0; ui <= step; ++ui) {
+                    if ((int) raw_dep[ui] >= rows || (int) raw_nch[ui] >= max_width) continue;
+                    for (int j = 0; j < kTopK; ++j) {
+                        if (cand_used[ui][j]) continue;
+                        const float p = cand_prob[ui][j];
+                        if (p > best_score) {
+                            best_score = p;
+                            best_p = p;
+                            best_u = ui;
+                            best_c = j;
+                        }
+                    }
+                }
+            }
             const int v = step + 1;
             const int s_par = (int) raw_dep[best_u];
             cand_used[best_u][best_c] = 1;
+            if (raw_nch[best_u] > 0) ++total_forks;
             raw_nch[best_u]++;
             int32_t tk = tok[s_par * kTopK + best_c];
             if (tk < 0 || (int64_t) tk >= vocab_size) tk = 0;
@@ -2499,6 +2539,9 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
             raw_dep[v] = (int8_t) (s_par + 1);
             raw_nch[v] = (int8_t) 0;
             raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
+            const float denom = raw_prob[best_u] * depth_decay;
+            raw_cond[v] = (best_p > 0.0f && denom > 0.0f) ? fminf(1.0f, best_p / denom) : 0.0f;
+            top1_p[v] = 1.0f;
             expand_u = ((int) raw_dep[v] < rows && step + 1 < rows) ? v : -1;
         }
         __syncthreads();
@@ -2566,6 +2609,9 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
                 out_tree->ple_anc[b][2] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
             }
             out_tree->is_linear = (int8_t) is_lin;
+            if (is_lin) {
+                for (int b = 1; b < n_nodes; ++b) out_prob[b - 1] = raw_cond[dfs_to_raw[b]];
+            }
         } else {
             for (int b = 1; b < n_nodes; ++b) {
                 const int r = dfs_to_raw[b];
