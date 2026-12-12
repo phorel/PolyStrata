@@ -747,6 +747,25 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const float* dt, const float* a, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                               float eps, void* stream);
+#else
+struct Q4MetalKvSeqs {
+    static constexpr int kMax = 16;
+    int n_rows = 0;
+    int is_q8 = 0;
+    void* k_data[kMax] = {};
+    void* k_scales[kMax] = {};
+    void* v_data[kMax] = {};
+    void* v_scales[kMax] = {};
+};
+
+/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 16 rows).
+void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
+                            int kv_elems, void* stream);
+
+/// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
+bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
+                              float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
+                              void* stream);
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----

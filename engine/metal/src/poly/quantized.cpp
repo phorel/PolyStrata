@@ -938,7 +938,7 @@ bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int n
     if(metal_m5_decode_enabled()) {
         if(!grouped && (t==12 || t==13) && (ni%256)==0) {
             k += "_fast";
-        } else if(grouped && (t==12 || t==13) && (ni%256)==0) {
+        } else if(grouped && (t==8 || t==12 || t==13 || t==14) && (ni%256)==0) {
             k += "_mma";
             threads = 128u;
         } else if(!grouped && (t==17 || t==22)) {
@@ -1057,6 +1057,7 @@ Mmq::Mmq() {
                            "poly_mul_q5_K_k1_fast","poly_mul_q6_K_k1_fast",
                            "poly_mul_q4_K_k1_gu_swiglu_q8_fast","poly_mul_q5_K_k1_gu_swiglu_q8_fast",
                            "poly_mul_q4_K_k1g_gu_swiglu_q8_mma","poly_mul_q5_K_k1g_gu_swiglu_q8_mma",
+                           "poly_mul_q8_0_k1g_gu_swiglu_q8_mma","poly_mul_q6_K_k1g_gu_swiglu_q8_mma",
                            "poly_mul_q5_K_k1g_mma","poly_mul_q6_K_k1g_mma",
                            "poly_mul_iq2_xs_k1c_gu_swiglu_q8","poly_mul_iq2_s_k1c_gu_swiglu_q8",
                            "poly_mulr2_q8_0_mma256_32","poly_mulr2_q4_K_mma256_32",
