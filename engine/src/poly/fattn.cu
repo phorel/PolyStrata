@@ -319,6 +319,14 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
                  "{%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Turing has no k16 shape: two k8 steps, the first on k 0-7 (a[0], a[1], b0), the second on k 8-15
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     __trap();
 #endif
@@ -698,12 +706,13 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
     if (dim != kD || kv_heads <= 0 || (n_head != 8 * kv_heads && n_head != 16 * kv_heads) || rows <= 0) return false;
 #if !defined(STRATA_POLY_OWN)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc) && split_keys(rows, kv_heads, scratch_floats) > 0;
-#else   // Ampere or later, which is what llama.cpp's ampere_mma_available() asks
-    int dev = 0, major = 0;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && split_keys(rows, kv_heads, scratch_floats) > 0;
+#else   // Turing or later (mma16816() is two k8 steps there), what llama.cpp's turing_mma_available() asks
+    int dev = 0, major = 0, minor = 0;
     return cudaGetDevice(&dev) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8 &&
-           split_keys(rows, kv_heads, scratch_floats) > 0;
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+           major * 10 + minor >= 75 && split_keys(rows, kv_heads, scratch_floats) > 0;
 #endif
 }
 
