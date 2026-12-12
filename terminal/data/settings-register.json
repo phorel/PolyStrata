@@ -37297,9 +37297,9 @@
    "since": null,
    "last_commit": "2e565cfb69",
    "last_date": "2026-12-09",
-   "status": "rollback",
+   "status": "opt-in",
    "owner": "poly",
-   "note": "0: roll back automatic --ple-direct activation alongside STRATA_POLY_WIN_DIRECT on Windows Qwen4 when host RAM is tight (default ON; engine/src/poly/engine.cpp)",
+   "note": "1: opt-in automatic --ple-direct activation alongside STRATA_POLY_WIN_DIRECT on Windows Qwen4 when host-resident bytes + 4 GiB exceed available RAM (off by default since #672 to avoid NVMe PLE prefill stalls; engine/src/poly/engine.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -204,6 +204,24 @@ int main() {
         reader.close();
     }
 
+    // Test 7: Issue #672 — STRATA_POLY_AUTO_PLE_DIRECT must stay opt-in (off by default) and subtract VRAM.
+    {
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        // Default (unset) stays false on both 64 GiB RAM / 16 GiB VRAM (UD-Q6_K_XL) and 16 GiB RAM / 8 GiB VRAM.
+        CHECK(!should_auto_ple_direct(true, 0, -1, nullptr, 42 * kGiB, 16 * kGiB, 44 * kGiB));
+        CHECK(!should_auto_ple_direct(true, 0, -1, "", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        CHECK(!should_auto_ple_direct(true, 0, 1, "0", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        // Opt-in (=1) subtracts VRAM: 42 GiB GGUF - 16 GiB VRAM + 4 GiB headroom = 30 GiB <= 44 GiB RAM -> false.
+        CHECK(!should_auto_ple_direct(true, 0, -1, "1", 42 * kGiB, 16 * kGiB, 44 * kGiB));
+        // Opt-in (=1) enables on tight host RAM: 23 GiB GGUF - 8 GiB VRAM + 4 GiB headroom = 19 GiB > 10 GiB -> true.
+        CHECK(should_auto_ple_direct(true, 0, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        // Disabled by STRATA_POLY_WIN_DIRECT=0, non-qwen4, or explicit --ple-direct / auto.
+        CHECK(!should_auto_ple_direct(true, 0, 0, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        CHECK(!should_auto_ple_direct(false, 0, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        CHECK(!should_auto_ple_direct(true, 1, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+        CHECK(!should_auto_ple_direct(true, -1, -1, "1", 23 * kGiB, 8 * kGiB, 10 * kGiB));
+    }
+
     std::error_code ec;
     fs::remove(unaligned_path, ec);
     fs::remove(aligned_path, ec);

@@ -8151,19 +8151,24 @@ void Engine::load(const Options& o) {
 #endif
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
-    // Under Windows cache-less direct I/O, keep large qwen4exp PLE tables on NVMe via --ple-direct when the model
-    // file plus 4 GiB exceeds available RAM so host RAM stays open for the cache-less pinned cold-expert mirror.
-    if (!opt_.ple_direct && win_direct_env_mode() != 0) {
-        const char* aple = std::getenv("STRATA_POLY_AUTO_PLE_DIRECT");
-        if (!(aple && aple[0] == '0')) {
-            const MetaValue* ga = gg_->get("general.architecture");
-            const size_t avail_pre = ram_available();
-            if (ga && ga->s == "qwen4exp" && avail_pre > 0 && gg_->bytes() + (4ULL << 30) > avail_pre) {
-                opt_.ple_direct = true;
-                std::fprintf(stderr,
-                             "strata-poly: STRATA_POLY_WIN_DIRECT: enabling --ple-direct to preserve host RAM for "
-                             "cache-less cold-expert mirror\n");
-            }
+    // Opt-in STRATA_POLY_AUTO_PLE_DIRECT=1: keep large qwen4exp PLE tables on NVMe via --ple-direct when
+    // host-resident model bytes (excluding free VRAM) plus 4 GiB exceed available RAM. Off by default (#672)
+    // so Windows Qwen4 prefill uses the documented mmap PLE default instead of synchronous random SSD reads.
+    if (opt_.ple_direct == 0 && win_direct_env_mode() != 0) {
+        const MetaValue* ga = gg_->get("general.architecture");
+        const bool is_qwen4 = ga && ga->s == "qwen4exp";
+        size_t vram_free_pre = 0, vram_total_pre = 0;
+        if (is_qwen4) {
+            if (cudaMemGetInfo(&vram_free_pre, &vram_total_pre) != cudaSuccess) vram_free_pre = 0;
+            if (vram_physical_ && vram_free_pre > 0) vram_free_pre = sizing_free_bytes(vram_free_pre);
+        }
+        if (should_auto_ple_direct(is_qwen4, opt_.ple_direct, win_direct_env_mode(),
+                                   std::getenv("STRATA_POLY_AUTO_PLE_DIRECT"), (uint64_t) gg_->bytes(),
+                                   (uint64_t) vram_free_pre, (uint64_t) ram_available())) {
+            opt_.ple_direct = 1;
+            std::fprintf(stderr,
+                         "strata-poly: STRATA_POLY_AUTO_PLE_DIRECT=1: enabling --ple-direct to preserve host RAM for "
+                         "cache-less cold-expert mirror\n");
         }
     }
 #endif

@@ -141,6 +141,16 @@ bool win_direct_enabled() noexcept {
 #endif
 }
 
+bool should_auto_ple_direct(bool is_qwen4, int ple_direct_opt, int win_direct_mode, const char* auto_ple_env,
+                            uint64_t gguf_bytes, uint64_t vram_free_bytes, uint64_t avail_ram_bytes) noexcept {
+    if (!is_qwen4 || ple_direct_opt != 0 || win_direct_mode == 0) return false;
+    if (!(auto_ple_env && auto_ple_env[0] == '1')) return false;
+    if (avail_ram_bytes == 0) return false;
+    const uint64_t host_bytes = gguf_bytes > vram_free_bytes ? (gguf_bytes - vram_free_bytes) : 0u;
+    constexpr uint64_t kHeadroom = uint64_t(4) << 30;
+    return host_bytes > UINT64_MAX - kHeadroom || (host_bytes + kHeadroom) > avail_ram_bytes;
+}
+
 #if defined(_WIN32)
 
 struct DirectIoReader::Impl {

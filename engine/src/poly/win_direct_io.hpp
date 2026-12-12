@@ -94,4 +94,10 @@ int win_direct_env_mode() noexcept;
 /// True when STRATA_POLY_WIN_DIRECT is enabled (either forced =1 or auto on Windows/Linux).
 bool win_direct_enabled() noexcept;
 
+/// Returns true when STRATA_POLY_AUTO_PLE_DIRECT=1 opts in to automatic --ple-direct alongside
+/// STRATA_POLY_WIN_DIRECT on Windows Qwen4 when host-resident model bytes plus 4 GiB exceed available RAM.
+/// Off by default (#672) so mmap PLE prefill speed is not degraded by synchronous unbuffered random SSD reads.
+bool should_auto_ple_direct(bool is_qwen4, int ple_direct_opt, int win_direct_mode, const char* auto_ple_env,
+                            uint64_t gguf_bytes, uint64_t vram_free_bytes, uint64_t avail_ram_bytes) noexcept;
+
 }  // namespace strata::poly
