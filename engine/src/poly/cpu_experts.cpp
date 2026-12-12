@@ -135,9 +135,21 @@ std::atomic<int> g_cpu_iq8_override{-1};
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
+int cpu_iq8_min_m() noexcept {
+    static const int min_m = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_MIN_M");
+        if (v && *v) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= kUses) return n;
+        }
+        return 2;
+    }();
+    return min_m;
+}
+
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
-    if (m >= 5 && (n % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(t.weight_type)) {
+    if (m >= cpu_iq8_min_m() && (n % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(t.weight_type)) {
         for (int q = 0; q < nr; ++q) {
             cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
         }
@@ -760,7 +772,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
-        return v && std::strcmp(v, "1") == 0;
+        return !(v && v[0] == '0');
     }();
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
@@ -858,7 +870,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const int q0 = r - r0;
                 const uint8_t* down = down_base + (size_t) r * d_row;
-                if (iq8_down && i1 - i0 >= 5) {
+                if (iq8_down && i1 - i0 >= cpu_iq8_min_m()) {
                     for (int i = i0; i < i1;) {
                         const int m = std::min(kUses, i1 - i);
                         const void* a[kUses];

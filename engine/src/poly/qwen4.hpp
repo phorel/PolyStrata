@@ -753,6 +753,7 @@ private:
     int df2_fused_n_ = 0;
     int df2_row_off_ = 0;
     bool df2_early_commit_ = false;
+    bool df2_l36_ev_ready_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     int df2_owner_seq_ = -1;        ///< Hybrid DFlash2: seq owning df2_'s KV ring (-1 = unowned)

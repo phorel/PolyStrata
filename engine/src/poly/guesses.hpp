@@ -276,6 +276,29 @@ public:
 
     bool has_ask_ms() const { return fresh(asked_at_) && ask_ms_ > 0.0; }
 
+    /// Estimated verify window cost (ms) for `t` tokens using live measured latencies + `ask_base` draft cost.
+    double estimate_window_ms(int t, double ask_base = -1.0) const {
+        const double ab = ask_base >= 0.0 ? ask_base : ((!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0);
+        if (t <= 1) return ab + one_;
+        if (!fixed_ && knows(t)) return ab + ms_[t];
+        const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(t);
+        if (fixed_) return ab + one_ + step * double(t - 1);
+        int lo = -1, hi = -1;
+        for (int j = t - 1; j >= 1; --j)
+            if (j == 1 || knows(j)) { lo = j; break; }
+        for (int j = t + 1; j <= spec::DraftPolicy::kMaxT; ++j)
+            if (knows(j)) { hi = j; break; }
+        if (lo >= 1 && hi > lo) {
+            const double vlo = lo == 1 ? one_ : ms_[lo];
+            return ab + vlo + (ms_[hi] - vlo) * double(t - lo) / double(hi - lo);
+        }
+        if (lo >= 1) return ab + (lo == 1 ? one_ : ms_[lo]) + step * double(t - lo);
+        return ab + one_ + step * double(t - 1);
+    }
+
+    /// Online calibrated per-position multiplier for depth `d` (0-based draft depth).
+    double depth_cal(int d) const { return cal(std::clamp(d, 0, kMaxD - 1)); }
+
     /// MTP window > 4 cumulative confidence rule (separate DraftCumTable::Mtp bins + per-request adaptive threshold).
     void reset_mtp_request() { mtp_adapt_.reset(); }
     void set_mtp_cpu_scale(float cpu_scale) {

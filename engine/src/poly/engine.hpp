@@ -654,6 +654,7 @@ public:
     virtual void clear_fused_draft() { fused_draft_ready_ = false; }
     /// True when the engine supports B<=8 lossless greedy tree verify (Lattice-DDTree).
     virtual bool tree_verify_supported() const { return false; }
+    bool can_tree_verify(int t) const { return tree_verify_active(t); }
     /// Non-null when the last guess_block() produced a B<=8 tree topology eligible for tree verify.
     virtual const PolyTreeSpec* block_tree() const { return nullptr; }
     int block_drafts() const { return block_n_; }

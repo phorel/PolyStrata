@@ -2311,6 +2311,70 @@ __device__ __forceinline__ void row_dot(const Q80B* w, int r, const QB* xn_xq,
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// High-occupancy 256-thread full-Q8_0-block GR down kernel (QUANT=false / GR_FAST):
+// 1 thread per 32-element Q8_0 block (zero loop for hc_dim=8192) -> 8 DP4A summed in int32 and 1 FP32 scale multiply
+// per Q8_0 block (4x fewer FP32 scale ops + 2x CTA occupancy vs 128-thread VDR=2 kernel).
+template <int MAX_T>
+__global__ void __launch_bounds__(256)
+q4_gr_down_q8_256_kernel(const Q80B* __restrict__ w, const QB* __restrict__ xn_xq,
+                         float* __restrict__ lo, float* __restrict__ inject,
+                         int hc_dim, int hc_lr, int hc, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = hc_dim >> 5;
+    const Q80B* wrow = w + (size_t) r * nb;
+
+    float acc[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int b = tid; b < nb; b += 256) {
+        const Q80B* wb = wrow + b;
+        int v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = load_int_b2(wb->qs, k);
+        const float dw = __half2float(wb->d);
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < rows) {
+                const QB* xb = xn_xq + (size_t) t * nb + b;
+                const int* xqs = reinterpret_cast<const int*>(xb->qs);
+                int sumi = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) sumi = STRATA_DP4A(v[k], xqs[k], sumi);
+                acc[t] += dw * __low2float(xb->ds) * float(sumi);
+            }
+        }
+    }
+
+    __shared__ float part[8][MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < rows) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) part[warp][t] = s;
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows) {
+        float tot = part[0][tid] + part[1][tid] + part[2][tid] + part[3][tid] +
+                    part[4][tid] + part[5][tid] + part[6][tid] + part[7][tid];
+        if (r >= hc_lr) {
+            if (inject != nullptr) inject[(size_t) tid * hc + (r - hc_lr)] = tot;
+        } else {
+            const float v = tot * (1.0f / float(hc));
+            lo[(size_t) tid * hc_lr + r] = v * q4_sigmoid(v);
+        }
+    }
+}
+#endif
+
 template <int MAX_T, bool QUANT>
 __global__ void __launch_bounds__(128)
 q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
@@ -4199,12 +4263,20 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
 template <int MAX_T>
 void launch_gr_down_q8(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                        int n_out, int hc_dim, int hc_lr, int hc, int rows, void* stream) {
-    if (lo_xq)
+    if (lo_xq) {
         launch_pdl(q4_gr_down_q8_kernel<MAX_T, true>, dim3(n_out), dim3(128), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) lo_xq, inject, q8_cnt, hc_dim, hc_lr, hc, rows);
-    else
+    } else {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if (hc_dim >= 4096) {
+            launch_pdl(q4_gr_down_q8_256_kernel<MAX_T>, dim3(n_out), dim3(256), 0, cs(stream),
+                       (const Q80B*) w, (const QB*) xn_xq, lo, inject, hc_dim, hc_lr, hc, rows);
+            return;
+        }
+#endif
         launch_pdl(q4_gr_down_q8_kernel<MAX_T, false>, dim3(n_out), dim3(128), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) nullptr, inject, (unsigned*) nullptr, hc_dim, hc_lr, hc, rows);
+    }
 }
 
 template <int MAX_T>
@@ -4347,7 +4419,18 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0) return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const int gr_fast_env = [] {
+        const char* v = std::getenv("STRATA_POLY_GR_FAST");
+        if (v && *v) return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    // On high-SM CUDA GPUs (SM >= 64, e.g. RTX 4090 D), rows <= 2 use GR_FUSED while rows >= 3 (speculative verify)
+    // benefit strongly from fence-free 256-thread full-block Q8_0 GR down + PDL quant (=0 rolls back).
+    const bool fast = q4_gr_fast_active() || (gr_fast_env < 0 && g_gr_fast_override.load(std::memory_order_relaxed) < 0 && rows >= 3);
+#else
     const bool fast = q4_gr_fast_active();
+#endif
     if (lo_xq != nullptr && (lo_xq == xn_xq || (!fast && q8_cnt == nullptr))) return false;
     const int n_out = has_inject ? (hc_lr + hc) : hc_lr;
     void* const inline_q8 = fast ? nullptr : lo_xq;
@@ -4419,7 +4502,18 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || n_embd <= 0 || (n_embd % 4) != 0 || hc_lr <= 0 || hc_lr > 512)
         return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const int gr_up_fast_env = [] {
+        const char* v = std::getenv("STRATA_POLY_GR_FAST");
+        if (v && *v) return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    const bool fast_base = q4_gr_fast_active() ||
+                           (gr_up_fast_env < 0 && g_gr_fast_override.load(std::memory_order_relaxed) < 0 && rows >= 3);
+    const bool fast = fast_base && ((n_embd % 32) == 0);
+#else
     const bool fast = q4_gr_fast_active() && ((n_embd % 32) == 0);
+#endif
     if (mixed_xq != nullptr && ((n_embd % 32) != 0 || (!fast && q8_cnt == nullptr))) return false;
 
     if (fast) {

@@ -738,7 +738,9 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     {
         const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
-        mega_graph_ = mv && mv[0] == '1';
+        // Auto-enable MEGA_GRAPH on CUDA for DFlash2 (DMTP keeps opt-in =1 because DMTP device-embed
+        // adds ~0.32 ms/round wall overhead vs host-embed).
+        mega_graph_ = (mv && mv[0] == '1') || (!(mv && mv[0] == '0') && !opt_.draft_model.empty());
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
@@ -1438,7 +1440,7 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
 
     opt_.window = std::min(opt_.window, d->block_size());
 #if !defined(STRATA_GPU_SYCL)
-    if (tree_en_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 4 &&
+    if (tree_force_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 4 &&
         opt_.window >= 4 && opt_.window <= 8) {
         d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
     }
@@ -1639,7 +1641,7 @@ void Qwen4::load_block_drafter() {
     const int max_d = std::max(1, std::min(d->block_size() - 1, opt_.window - 1));
     d->set_max_drafts(max_d);
 #if !defined(STRATA_GPU_SYCL)
-    if (tree_en_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 3 &&
+    if (tree_force_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 3 &&
         opt_.window >= 3 && opt_.window <= 8) {
         d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
     }
@@ -3596,7 +3598,7 @@ void Qwen4::on_loaded() {
             break;
         }
         size_t free_b = 0, total_b = 0;
-        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(256) << 20)) {
+        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(512) << 20)) {
             d_tok_embd_ = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
             h2d(d_tok_embd_, tok_embd_, emb_bytes);
             sync_st("mega tok_embd upload");
@@ -3632,9 +3634,33 @@ void Qwen4::on_loaded() {
         } else {
             (void) cudaGetLastError();
             std::fprintf(stderr,
-                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 1 GiB free for "
+                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 512 MiB free for "
                          "device token_embd, %.1f MiB free)\n",
                          (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
+        }
+    }
+    // Auto-enable 4-bit bit-plane LM head AFTER fill_expert_cache() when all experts are resident and >=512 MiB
+    // free VRAM remains (never steals expert cache slots on partial-VRAM cards; STRATA_POLY_LM_HEAD_SM120=0 disables).
+    if (!lm_head_sm120_ && all_cached() && output_.p && output_.scale == 1.0f &&
+        output_.n_in > 0 && output_.n_out > 0 && (output_.n_in & 255) == 0 && q4_lm_head_sm120_supported()) {
+        const char* lv = std::getenv("STRATA_POLY_LM_HEAD_SM120");
+        if (!(lv && lv[0] == '0')) {
+            const int t = (int) output_.type;
+            const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
+            size_t free_b = 0, total_b = 0;
+            if (est > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                if (vram_physical_) free_b = sizing_free_bytes(free_b);
+                if (free_b >= est + (size_t(512) << 20)) {
+                    lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
+                    if (lm_head_sm120_) {
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: bit-plane LM head active (type=%d, %dx%d, %.1f MiB, post-cache)\n",
+                                     t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
+                    }
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
 #endif
@@ -5136,6 +5162,12 @@ void Qwen4::on_graph_launch() {
         p->join_all_pending(st_);
         p->mark_device_state_dirty();
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ && !in_read_ && !df2_in_replay_ &&
+        !df2_ring_dirty_ && !split_ && df2_row_off_ == 0 && !rows_of_ && !in_step_) {
+        df2_l36_ev_ready_ = true;
+    }
+#endif
 }
 
 // --basinkv-qsa: score every complete index block of the history with the model's own QSA indexer and hand the
@@ -6294,6 +6326,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
                 float* dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
                 DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+                // Pillar 4A: all 5 block-input taps [20,24,28,32,36] are complete at Layer 36.
+                // Signal ev_df2_tap_ here (as an external graph event node when capturing) so Stream 2
+                // early_commit overlaps completely with Layer 36-39 + LM head (~1.6 ms window).
+                if (slot == nt - 1 && df2_early_commit_ && !df2_in_replay_ && !df2_ring_dirty_ &&
+                    !tree_verify_ && !split_ && df2_row_off_ == 0) {
+                    const unsigned ev_flags = recording_ ? cudaEventRecordExternal : cudaEventRecordDefault;
+                    ck(cudaEventRecordWithFlags((cudaEvent_t) ev_df2_tap_, cs(st_), ev_flags), "ev_df2_tap l36");
+                    df2_l36_ev_ready_ = true;
+                }
+#endif
             } else if (!recording_ && !df2_in_replay_) {
                 const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
                 const size_t spitch = (size_t) n_embd_ * sizeof(float);
@@ -6572,13 +6615,13 @@ bool Qwen4::df2_needs_seed() const {
 
 bool Qwen4::can_fuse_draft() const {
 #if defined(STRATA_GPU_METAL)
-    if (!metal_df2_fuse_next_enabled() || !df2_ || !df2_->has_device_embed()) return false;
+    if (!metal_df2_fuse_next_enabled() || !df2_ || !df2_->has_device_embed() || win_tree_verify_) return false;
     if (bell_ || in_read_ || df2_ring_dirty_ || df2_row_off_ != 0 || df2_in_replay_) return false;
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos_)) return false;
     return true;
 #elif !defined(STRATA_GPU_SYCL)
     return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
-           ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !tree_verify_active(opt_.window) &&
+           ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !win_tree_verify_ &&
            all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
            dflash2_draw_context().temperature <= 0.0f;
 #else
@@ -6762,10 +6805,16 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         dmtp_win_n_ = n;
     }
     if (!df2_ || !df2_early_commit_ || win_tree_verify_ || in_read_ || df2_in_replay_ || df2_ring_dirty_ || n < 1 ||
-        n > DFlash2Drafter::kMaxRows)
+        n > DFlash2Drafter::kMaxRows) {
+        df2_l36_ev_ready_ = false;
         return;
-    if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) return;
-    ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
+    }
+    if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) {
+        df2_l36_ev_ready_ = false;
+        return;
+    }
+    if (!std::exchange(df2_l36_ev_ready_, false))
+        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
     std::string err;
     if (df2_->commit_after(ev_df2_tap_, df2_->landing(), n, pos0, err)) {
         df2_early_pos0_ = pos0;
@@ -7454,7 +7503,7 @@ void Qwen4::guess_block(int32_t token) {
         // Step 2: Run single-graph DMTP block round conditioned on (T1, h_mtp) -> [T1, d1..d6] & [t1_prob, c1..c6]
 #if !defined(STRATA_GPU_SYCL)
         {
-            const bool want_tree = tree_verify_active(dmtp_->block_size()) && dflash2_draw_context().temperature <= 0.0f;
+            const bool want_tree = tree_force_ && tree_verify_active(dmtp_->block_size()) && dflash2_draw_context().temperature <= 0.0f;
             if (want_tree != dmtp_->tree_mode()) {
                 dmtp_->set_tree_mode(want_tree, tree_temp_, tree_decay_, tree_width_);
             }
@@ -7507,7 +7556,7 @@ void Qwen4::guess_block(int32_t token) {
     if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
 #if !defined(STRATA_GPU_SYCL)
     {
-        const bool want_tree = tree_verify_active(nd + 1) && dflash2_draw_context().temperature <= 0.0f;
+        const bool want_tree = tree_force_ && tree_verify_active(nd + 1) && dflash2_draw_context().temperature <= 0.0f;
         if (want_tree != df2_->tree_mode()) {
             df2_->set_tree_mode(want_tree, tree_temp_, tree_decay_, tree_width_);
         }
