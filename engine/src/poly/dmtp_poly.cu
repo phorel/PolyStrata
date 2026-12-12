@@ -10,6 +10,7 @@
 #include "draft_head_screen.hpp"
 #include "fattn.hpp"
 #include "poly_pdl.hpp"
+#include "wide_mmvq.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2504,6 +2505,16 @@ struct DmtpDrafter::Impl {
                     kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
                     const bool il_on = (head_type != 14u) &&
                                        kernels::native_mmvq_il_supported((int) head_type, Dn, (int) n_dvocab);
+                    static const bool head_mma_on = [] {
+                        const char* e = std::getenv("STRATA_POLY_DF2_HEAD_MMA");
+                        return !(e && e[0] == '0');
+                    }();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+                    if (head_mma_on && wide_mmvq::enabled() &&
+                        wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st)) {
+                        // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq)
+                    } else
+#endif
                     if (il_on) {
                         kernels::native_q8_1_interleave(xq_head, xil_head, N, Dn, st);
                         kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,

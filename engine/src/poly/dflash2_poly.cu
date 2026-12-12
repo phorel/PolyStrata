@@ -8,6 +8,7 @@
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
 #include "poly_pdl.hpp"
+#include "wide_mmvq.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -3876,6 +3877,16 @@ struct DFlash2Drafter::Impl {
                         }();
                         // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
                         const bool il_on = (il_env >= 0) ? (il_env != 0) : (head_type != 14u);
+                        static const bool head_mma_on = [] {
+                            const char* e = std::getenv("STRATA_POLY_DF2_HEAD_MMA");
+                            return !(e && e[0] == '0');
+                        }();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+                        if (head_mma_on && wide_mmvq::enabled() &&
+                            wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
+                            // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq at ndraft=7)
+                        } else
+#endif
                         if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
                             kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
                             kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
