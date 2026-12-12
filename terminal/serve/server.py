@@ -9779,9 +9779,6 @@ class Service:
                                       f"(ngram={repeat_coverage:.3f}, hesitation={hesitation_score:.3f}): "
                                       "wrapping up thinking cleanly (reasoning_loop_recovery: \"wrap\")", flush=True)
                                 loop_wrap = False
-                            elif wrap_reason:
-                                print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
-                                wrap_reason = ""
                             else:
                                 print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                       flush=True)
