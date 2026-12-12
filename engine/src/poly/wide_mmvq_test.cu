@@ -285,12 +285,12 @@ int main() {
     run_parity_case(8, 2048, 260, 8, st, true);
     run_parity_case(8, 160, 51, 6, st, false);   // non-8-block-aligned nb=5, non-16 n_out=51
 
-    // 2. Wide masked-MMA parity across Q8_0, Q6_K, Q5_K, Q4_K for ncols = 9, 12, 16, 24, 32
+    // 2. Fast-MMA (ncols=4,8) + Wide masked-MMA parity across Q8_0, Q6_K, Q5_K, Q4_K for ncols = 4, 8, 9, 12, 16, 24, 32
     const int types[] = {8, 14, 13, 12};
-    const int cols_list[] = {9, 12, 16, 24, 32};
+    const int cols_list[] = {4, 8, 9, 12, 16, 24, 32};
     for (int tp : types) {
         for (int nc : cols_list) {
-            const bool graph_chk = (nc == 16 || nc == 32);
+            const bool graph_chk = (nc == 8 || nc == 16 || nc == 32);
             run_parity_case(tp, 2048, 1024, nc, st, graph_chk);
         }
         // Tail shape (non-multiple-of-16 n_out)
@@ -299,11 +299,10 @@ int main() {
 
     // 3. Microbench on Qwen4 dense shapes (2048 -> 6144)
     for (int tp : types) {
-        for (int nc : {9, 12, 16, 24, 32}) {
+        for (int nc : {4, 8, 12, 16}) {
             run_microbench(tp, 2048, 6144, nc, st);
         }
     }
-    run_microbench(8, 2048, 6144, 8, st);
 
     cudaStreamDestroy(st);
     std::printf("wide_mmvq_test: %d checks, %d failed\n", g_checks, g_failed);

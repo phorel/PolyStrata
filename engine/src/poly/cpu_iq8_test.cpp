@@ -41,7 +41,15 @@ void fill_iq_blocks(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937
     for (int i = 0; i < blocks; ++i) {
         uint8_t* ptr = w.data() + static_cast<size_t>(i) * ti->bytes;
         const uint16_t h = scale_half(rng);
-        std::memcpy(ptr, &h, 2);  // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS all store fp16 d at offset 0
+        if (t == Q::Type::Q3_K) {
+            std::memcpy(ptr + 108, &h, 2);  // block_q3_K stores fp16 d at offset 108
+        } else if (t == Q::Type::Q4_K) {
+            const uint16_t hmin = scale_half(rng);
+            std::memcpy(ptr + 0, &h, 2);
+            std::memcpy(ptr + 2, &hmin, 2);
+        } else {
+            std::memcpy(ptr, &h, 2);  // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS store fp16 d at offset 0
+        }
     }
 }
 
@@ -58,6 +66,7 @@ int main(int argc, char** argv) {
     }
 
     const Q::Type kTypes[] = {
+        Q::Type::Q3_K,    Q::Type::Q4_K,
         Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S,
         Q::Type::IQ3_XXS, Q::Type::IQ3_S,  Q::Type::IQ4_XS,
     };

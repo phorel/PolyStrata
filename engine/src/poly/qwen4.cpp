@@ -7199,7 +7199,8 @@ bool Qwen4::ro_verify_active(int t) const {
 
 void Qwen4::alloc_ro_verify() {
     if (!ro_verify_supported() || d_gdn_ro_ != nullptr) return;
-    gdn_ro_max_rows_ = std::min(opt_.window, 16);
+    // Support up to 15 rows (< kStageRows=16) for zero-replay Omni-Tree RO burst verification (+13.4 MiB stash).
+    gdn_ro_max_rows_ = std::max(std::min(opt_.window, 16), 15);
     h_gdn_ro_.clear();
     h_gdn_ro_.reserve((size_t) n_gdn_slots_);
 
@@ -7930,10 +7931,34 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
 
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
 #if !defined(STRATA_GPU_METAL)
+    const bool q_down = mat_uses_q8_1(L.sh_down, n) && (n_ff_shexp_ % 32 == 0);
+#if !defined(STRATA_GPU_SYCL)
+    // Wave 2 Invention #2: Fused Gate+Up q8_planes INT8 TC + SwiGLU + clamp + Q8_1 single launch
+    // (eliminates 40x/round g_/u_ HBM round-trips and q4_swiglu_clamp_q8_1 launches).
+    static const int shexp_fused_mode = [] {
+        const char* v = std::getenv("STRATA_POLY_SHEXP_FUSED");
+        if (v && *v) return std::atoi(v);
+        return 1;  // 0=off, 1=default (ncols 4..16), 2=all ncols 1..16
+    }();
+    const bool can_shexp_fused =
+        shexp_fused_mode > 0 && q_down && xq_ && q8_ &&
+        L.sh_gate.p && L.sh_up.p &&
+        L.sh_gate.type == prefill_q8::kTypeQ8Planes && L.sh_up.type == prefill_q8::kTypeQ8Planes &&
+        L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
+        L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_out == n_ff_shexp_ &&
+        n >= (shexp_fused_mode >= 2 ? 1 : 4) && n <= 16;
+    if (can_shexp_fused &&
+        prefill_q8::mmvq_swiglu_q8_1(L.sh_gate.p, L.sh_gate.scale, L.sh_up.p, L.sh_up.scale,
+                                     xq_, q8_, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_)) {
+        lin(L.sh_down, h_, fo_, n, q8_);
+        if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+        if (!moe_sum_later(n)) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+        return;
+    }
+#endif
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
     if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
-    const bool q_down = mat_uses_q8_1(L.sh_down, n) && (n_ff_shexp_ % 32 == 0);
     if (q_down) {
         q4_swiglu_clamp_q8_1(g_, u_, q8_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n, q8_);

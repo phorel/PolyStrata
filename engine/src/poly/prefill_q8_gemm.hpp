@@ -84,6 +84,14 @@ void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in,
 void mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
           void* stream, float scale = 1.0f);
 
+/// Fused Gate+Up q8_planes INT8 Tensor Core GEMM + SwiGLU + clamp + Q8_1 quantization.
+/// Eliminates g_/u_ HBM round-trips and the separate SwiGLU+Q8_1 kernel launch on shared-expert projections.
+/// Returns true when dispatched; returns false on unsupported devices/shapes so caller falls back cleanly.
+bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
+                      const void* up_planes, float up_scale,
+                      const void* x_q8_1, void* out_q8_1,
+                      int n_in, int n_out, int ncols, float clamp_limit, void* stream);
+
 /// True when the active GPU is CUDA SM80+ and can run prefill_q8 INT8 Tensor Core GEMM.
 bool q8_tc_device_supported() noexcept;
 

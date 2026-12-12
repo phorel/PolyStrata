@@ -37989,6 +37989,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CPU_SPIN_US",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cpu_experts.cpp",
+     "line": 44,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d7300dee2c",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "d7300dee2c",
+   "last_date": "2026-12-12",
+   "status": "default",
+   "owner": "poly",
+   "note": "Hybrid spin-wait budget in microseconds before CPU expert workers sleep on WaitOnAddress/futex (Windows default 2500 us, Linux/macOS default 0; =0 disables spin-wait).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DCUT_FORCE_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/guesses.hpp",
+     "line": 218,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8868387135",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "8868387135",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Diagnostic opt-in (default 0): force DCUT speculative verify to verify the full drafted block length instead of truncating by expected marginal latency.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DCUT_MIN_SLOPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/guesses.hpp",
+     "line": 426,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8868387135",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "8868387135",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Lower clamp ratio for DCUT marginal verify slope estimate (default 0.16 * one_step_ms).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DECODE_SHARE",
    "backends": [
     "cuda-hip"
@@ -38439,6 +38538,45 @@
    "status": "research",
    "owner": "",
    "note": "DFlash2 drafter LM head interleaving tuning knob (internal research/tuning)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DF2_HEAD_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dflash2_poly.cu",
+     "line": 3881,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/dmtp_poly.cu",
+     "line": 2509,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "05e3ad1a7e",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "05e3ad1a7e",
+   "last_date": "2026-12-12",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Default ON (1) on CUDA SM80+: route native Q6_K/Q5_K/Q4_K/Q8_0 DFlash2/DMTP draft head projections through fast INT8 Tensor Core MMA (=0 rolls back to native_mmvq).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39617,6 +39755,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GR_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cu",
+     "line": 4439,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f508e3fae6",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "f508e3fae6",
+   "last_date": "2026-12-12",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Default ON (1) on CUDA SM80+: use Tensor Core m16n8k32 INT8 MMA for Q6_K Hyper-Connection GR-up at rows=3..8 (=0 rolls back to DP4A GR-up).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HC_FP8",
    "backends": [
     "cuda-hip"
@@ -40791,6 +40962,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SHEXP_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 6060,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0d6cb833e9",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "0d6cb833e9",
+   "last_date": "2026-12-12",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Default ON (1) on CUDA SM80+: fuse Q8_0 shared-expert gate+up+SwiGLU+clamp+Q8_1 quantization into one Tensor Core kernel for ncols=4..16 (=0 rolls back).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SME_FP32",
    "backends": [
     "metal"
@@ -41663,6 +41867,39 @@
    "status": "opt-in",
    "owner": "",
    "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WDDM_RESERVE_FLOOR_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4375,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d7300dee2c",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "d7300dee2c",
+   "last_date": "2026-12-12",
+   "status": "default",
+   "owner": "poly",
+   "note": "Auto VRAM reserve floor in MiB on <=10 GiB Windows WDDM CUDA GPUs (default 384 MiB, packs ~130 more routed experts on 8 GB cards without WDDM paging; override via --vram-reserve-mib).",
    "retire_after": "",
    "retired_in": ""
   },

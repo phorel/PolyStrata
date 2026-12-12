@@ -214,6 +214,11 @@ public:
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
+        static const bool force_max = [] {
+            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            return v && v[0] == '1';
+        }();
+        if (force_max) return n;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
@@ -417,7 +422,15 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            return std::clamp(slope, 0.16 * one_, 0.95 * one_);
+            static const double min_slope = [] {
+                const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
+                if (v && *v) {
+                    const double x = std::atof(v);
+                    if (x > 0.0 && x < 0.9) return x;
+                }
+                return 0.16;
+            }();
+            return std::clamp(slope, min_slope * one_, 0.95 * one_);
         }
         return 0.25 * one_;
     }

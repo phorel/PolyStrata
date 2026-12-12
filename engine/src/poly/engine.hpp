@@ -2133,6 +2133,7 @@ protected:
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
+    bool burst_ro_verify_ = false; ///< pending burst_window() used ro_verify_ (zero-replay burst_keep)
     std::vector<int32_t> burst_tok_;
     std::vector<uint8_t> burst_extra_;
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other

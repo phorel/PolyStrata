@@ -706,6 +706,11 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
                           int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using Block = std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KBlock>;
+    constexpr int kBlkBytes = int(sizeof(Block));
+    constexpr int kChunks = kBlkBytes / 16;          // 11 (Q5_K) or 9 (Q4_K)
+    constexpr int kTotalChunks = 16 * kChunks;       // 176 or 144 16-byte chunks per K-block
+    __shared__ alignas(16) uint8_t s_blk[2][16][kBlkBytes];
+    __shared__ const uint8_t* s_row[16];
     __shared__ float smem[4][16][8];
 
     pdl_trigger();
@@ -720,15 +725,54 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
     const int row0 = int(blockIdx.x) * 16;
     const int nb = n_in / kWideQK;
     const int x_stride = n_in / kWideQ8K;
-    const Block* wa = w + std::size_t(min(row0 + g, n_out - 1)) * nb;
-    const Block* wb = w + std::size_t(min(row0 + g + 8, n_out - 1)) * nb;
+    if (tid < 16) {
+        s_row[tid] = reinterpret_cast<const uint8_t*>(w + std::size_t(min(row0 + tid, n_out - 1)) * nb);
+    }
+    __syncthreads();
+
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w) & 15u) == 0u;
+    auto stage_block = [&](int kbx, int st) {
+        const std::size_t boff = std::size_t(kbx) * kBlkBytes;
+        if (aligned16) {
+#pragma unroll
+            for (int i = tid; i < kTotalChunks; i += 128) {
+                const int r = i / kChunks;
+                const int c = i - r * kChunks;
+                qm_copy16(&s_blk[st][r][c * 16], s_row[r] + boff + c * 16);
+            }
+            qm_commit();
+        } else {
+            constexpr int kU32 = kBlkBytes / 4;
+            for (int i = tid; i < 16 * kU32; i += 128) {
+                const int r = i / kU32;
+                const int c = i - r * kU32;
+                reinterpret_cast<uint32_t*>(s_blk[st][r])[c] =
+                    reinterpret_cast<const uint32_t*>(s_row[r] + boff)[c];
+            }
+        }
+    };
+
     const int c0_idx = min(2 * t, ncols - 1);
     const int c1_idx = min(2 * t + 1, ncols - 1);
 
+    if (nb > 0) stage_block(0, 0);
+
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (int kbx = 0; kbx < nb; ++kbx) {
-        const Block* ba = wa + kbx;
-        const Block* bb = wb + kbx;
+        const int cur = kbx & 1;
+        const int nxt = cur ^ 1;
+        if (aligned16) {
+            if (kbx + 1 < nb) {
+                stage_block(kbx + 1, nxt);
+                qm_wait<1>();
+            } else {
+                qm_wait<0>();
+            }
+        }
+        __syncthreads();
+
+        const Block* ba = reinterpret_cast<const Block*>(s_blk[cur][g]);
+        const Block* bb = reinterpret_cast<const Block*>(s_blk[cur][g + 8]);
         const int* qla = reinterpret_cast<const int*>(ba->qs + qs_off);
         const int* qlb = reinterpret_cast<const int*>(bb->qs + qs_off);
         const int vla0 = qla[0], vla1 = qla[4];
@@ -778,19 +822,37 @@ poly_q45k_mma_fast_kernel(const std::conditional_t<IsQ5K, WideQ5KBlock, WideQ4KB
         wide_mma_s8(d0, v00_a, v00_b, v10_a, v10_b, b0_0, b1_0);
         wide_mma_s8(d1, v01_a, v01_b, v11_a, v11_b, b0_1, b1_1);
 
+        // Exact sum of quantized Q8_1 activations (matches native_mmvq's vec_dot_q4_K/q5_K_q8_1,
+        // avoiding the ~1e-2 ds.y vs d8*sum(qs) mismatch).
+        int d2_0_my = STRATA_DP4A(0x01010101, int(b0_0), STRATA_DP4A(0x01010101, int(b1_0), 0));
+        int d2_1_my = STRATA_DP4A(0x01010101, int(b0_1), STRATA_DP4A(0x01010101, int(b1_1), 0));
+        d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 1);
+        d2_0_my += __shfl_xor_sync(0xffffffffu, d2_0_my, 2);
+        d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 1);
+        d2_1_my += __shfl_xor_sync(0xffffffffu, d2_1_my, 2);
+        const int d2_0_c0 = __shfl_sync(0xffffffffu, d2_0_my, 4 * c0_idx);
+        const int d2_0_c1 = __shfl_sync(0xffffffffu, d2_0_my, 4 * c1_idx);
+        const int d2_1_c0 = __shfl_sync(0xffffffffu, d2_1_my, 4 * c0_idx);
+        const int d2_1_c1 = __shfl_sync(0xffffffffu, d2_1_my, 4 * c1_idx);
+
         const WideQ81Block* xc0 = x + std::size_t(c0_idx) * x_stride + x_blk0;
         const WideQ81Block* xc1 = x + std::size_t(c1_idx) * x_stride + x_blk0;
-        const float2 ds0_c0 = __half22float2(xc0[0].ds), ds1_c0 = __half22float2(xc0[1].ds);
-        const float2 ds0_c1 = __half22float2(xc1[0].ds), ds1_c1 = __half22float2(xc1[1].ds);
+        const float d8_0_c0 = __low2float(xc0[0].ds), d8_1_c0 = __low2float(xc0[1].ds);
+        const float d8_0_c1 = __low2float(xc1[0].ds), d8_1_c1 = __low2float(xc1[1].ds);
 
-        acc0 += dmf_a.x * (ds0_c0.x * float(d0[0] * sc0_a) + ds1_c0.x * float(d1[0] * sc1_a))
-              - dmf_a.y * (ds0_c0.y * float(m0_a) + ds1_c0.y * float(m1_a));
-        acc1 += dmf_a.x * (ds0_c1.x * float(d0[1] * sc0_a) + ds1_c1.x * float(d1[1] * sc1_a))
-              - dmf_a.y * (ds0_c1.y * float(m0_a) + ds1_c1.y * float(m1_a));
-        acc2 += dmf_b.x * (ds0_c0.x * float(d0[2] * sc0_b) + ds1_c0.x * float(d1[2] * sc1_b))
-              - dmf_b.y * (ds0_c0.y * float(m0_b) + ds1_c0.y * float(m1_b));
-        acc3 += dmf_b.x * (ds0_c1.x * float(d0[3] * sc0_b) + ds1_c1.x * float(d1[3] * sc1_b))
-              - dmf_b.y * (ds0_c1.y * float(m0_b) + ds1_c1.y * float(m1_b));
+        acc0 += dmf_a.x * (d8_0_c0 * float(d0[0] * sc0_a) + d8_1_c0 * float(d1[0] * sc1_a))
+              - dmf_a.y * (d8_0_c0 * float(d2_0_c0 * m0_a) + d8_1_c0 * float(d2_1_c0 * m1_a));
+        acc1 += dmf_a.x * (d8_0_c1 * float(d0[1] * sc0_a) + d8_1_c1 * float(d1[1] * sc1_a))
+              - dmf_a.y * (d8_0_c1 * float(d2_0_c1 * m0_a) + d8_1_c1 * float(d2_1_c1 * m1_a));
+        acc2 += dmf_b.x * (d8_0_c0 * float(d0[2] * sc0_b) + d8_1_c0 * float(d1[2] * sc1_b))
+              - dmf_b.y * (d8_0_c0 * float(d2_0_c0 * m0_b) + d8_1_c0 * float(d2_1_c0 * m1_b));
+        acc3 += dmf_b.x * (d8_0_c1 * float(d0[3] * sc0_b) + d8_1_c1 * float(d1[3] * sc1_b))
+              - dmf_b.y * (d8_0_c1 * float(d2_0_c1 * m0_b) + d8_1_c1 * float(d2_1_c1 * m1_b));
+
+        if (kbx + 1 < nb) {
+            __syncthreads();
+            if (!aligned16) stage_block(kbx + 1, nxt);
+        }
     }
 
     smem[wp][g][2 * t] = acc0;
@@ -818,6 +880,9 @@ __global__ void __launch_bounds__(128, 4)
 poly_q6k_mma_fast_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block* __restrict__ x,
                          float* __restrict__ y, int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // 2-stage coalesced SMEM staging: 16 rows x 210 B (padded to 216 B, 8-byte aligned) x 2 = 6912 B.
+    // Eliminates 1.68x redundant uncoalesced 2-byte global loads across the 4 warps.
+    __shared__ alignas(16) uint8_t w_smem[2][16][216];
     __shared__ float smem[4][16][8];
 
     pdl_trigger();
@@ -837,23 +902,41 @@ poly_q6k_mma_fast_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block*
     const int row0 = int(blockIdx.x) * 16;
     const int nb = n_in / kWideQK;
     const int x_stride = n_in / kWideQ8K;
-    const WideQ6KBlock* wa = w + std::size_t(min(row0 + g, n_out - 1)) * nb;
-    const WideQ6KBlock* wb = w + std::size_t(min(row0 + g + 8, n_out - 1)) * nb;
     const int c0_idx = min(2 * t, ncols - 1);
     const int c1_idx = min(2 * t + 1, ncols - 1);
 
+    const int r_ld = tid >> 3;
+    const int l8 = tid & 7;
+    const WideQ6KBlock* w_ld_base = w + std::size_t(min(row0 + r_ld, n_out - 1)) * nb;
+    auto stage_block = [&](int kbx, int stage) {
+        const uint16_t* src16 = reinterpret_cast<const uint16_t*>(w_ld_base + kbx);
+        uint16_t* dst16 = reinterpret_cast<uint16_t*>(w_smem[stage][r_ld]);
+#pragma unroll
+        for (int i = 0; i < 13; ++i) {
+            dst16[i * 8 + l8] = src16[i * 8 + l8];
+        }
+        if (l8 == 0) dst16[104] = src16[104];
+    };
+
+    if (nb > 0) {
+        stage_block(0, 0);
+        __syncthreads();
+    }
+
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (int kbx = 0; kbx < nb; ++kbx) {
-        const WideQ6KBlock* ba = wa + kbx;
-        const WideQ6KBlock* bb = wb + kbx;
-        const int vl_a0 = wide_load_int_b2(ba->ql, ql_w0);
-        const int vl_a1 = wide_load_int_b2(ba->ql, ql_w1);
-        const int vh_a0 = wide_load_int_b2(ba->qh, qh_w0) >> vh_shift;
-        const int vh_a1 = wide_load_int_b2(ba->qh, qh_w1) >> vh_shift;
-        const int vl_b0 = wide_load_int_b2(bb->ql, ql_w0);
-        const int vl_b1 = wide_load_int_b2(bb->ql, ql_w1);
-        const int vh_b0 = wide_load_int_b2(bb->qh, qh_w0) >> vh_shift;
-        const int vh_b1 = wide_load_int_b2(bb->qh, qh_w1) >> vh_shift;
+        const int cur = kbx & 1;
+        const int nxt = cur ^ 1;
+        const WideQ6KBlock* ba = reinterpret_cast<const WideQ6KBlock*>(w_smem[cur][g]);
+        const WideQ6KBlock* bb = reinterpret_cast<const WideQ6KBlock*>(w_smem[cur][g + 8]);
+        const int vl_a0 = reinterpret_cast<const int*>(ba->ql)[ql_w0];
+        const int vl_a1 = reinterpret_cast<const int*>(ba->ql)[ql_w1];
+        const int vh_a0 = reinterpret_cast<const int*>(ba->qh)[qh_w0] >> vh_shift;
+        const int vh_a1 = reinterpret_cast<const int*>(ba->qh)[qh_w1] >> vh_shift;
+        const int vl_b0 = reinterpret_cast<const int*>(bb->ql)[ql_w0];
+        const int vl_b1 = reinterpret_cast<const int*>(bb->ql)[ql_w1];
+        const int vh_b0 = reinterpret_cast<const int*>(bb->qh)[qh_w0] >> vh_shift;
+        const int vh_b1 = reinterpret_cast<const int*>(bb->qh)[qh_w1] >> vh_shift;
 
         const uint32_t a0_0 = uint32_t(__vsubss4((vl_a0 & 0x0f0f0f0f) | int((uint32_t(vh_a0) << 4) & 0x30303030u), 0x20202020));
         const uint32_t a2_0 = uint32_t(__vsubss4((vl_a1 & 0x0f0f0f0f) | int((uint32_t(vh_a1) << 4) & 0x30303030u), 0x20202020));
@@ -871,6 +954,8 @@ poly_q6k_mma_fast_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block*
         const int sc1_a_lo = ba->scales[sc_base + 4], sc1_a_hi = ba->scales[sc_base + 5];
         const int sc0_b_lo = bb->scales[sc_base + 0], sc0_b_hi = bb->scales[sc_base + 1];
         const int sc1_b_lo = bb->scales[sc_base + 4], sc1_b_hi = bb->scales[sc_base + 5];
+
+        if (kbx + 1 < nb) stage_block(kbx + 1, nxt);
 
         const int x_blk0 = kbx * 8 + bq8_0;
         const WideQ81Block* xg0 = g < ncols ? x + std::size_t(g) * x_stride + x_blk0 : nullptr;
@@ -899,6 +984,8 @@ poly_q6k_mma_fast_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block*
                       d8_1_c0 * float(d1_lo[2] * sc1_b_lo + d1_hi[2] * sc1_b_hi));
         acc3 += db * (d8_0_c1 * float(d0_lo[3] * sc0_b_lo + d0_hi[3] * sc0_b_hi) +
                       d8_1_c1 * float(d1_lo[3] * sc1_b_lo + d1_hi[3] * sc1_b_hi));
+
+        if (kbx + 1 < nb) __syncthreads();
     }
 
     smem[wp][g][2 * t] = acc0;
