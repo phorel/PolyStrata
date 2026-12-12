@@ -9,6 +9,8 @@
 // so community fine-tunes, abliterated, Unbound, and GSQ-RCO GGUFs all work).
 #pragma once
 
+#include "poly_tree.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -215,6 +217,17 @@ public:
                     float* hidden_out_dev, float* delta_out_dev, std::string& err);
 
     void set_graphs_enabled(bool on);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Opt-in B<=8 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
+    void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4);
+    bool tree_mode() const;
+    const PolyTreeSpec* last_tree() const;
+#else
+    void set_tree_mode(bool, float = 1.0f, float = 0.96f, int = 4) {}
+    bool tree_mode() const { return false; }
+    const PolyTreeSpec* last_tree() const { return nullptr; }
+#endif
 
     // ---- Inspection & diagnostics ----
     bool loaded() const;

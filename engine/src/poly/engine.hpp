@@ -20,6 +20,7 @@
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
 #endif
+#include "poly_tree.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -390,7 +391,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 23;
+constexpr uint32_t kPolyEngineAbiRev = 25;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -598,7 +599,7 @@ public:
     int max_window() const { return opt_.window; }
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
-    void window(const int32_t* tokens, int t);
+    void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
@@ -612,7 +613,7 @@ public:
         if (next_) next_->eval_picks();
         else eval_picks_ = true;
     }
-    void keep(int n);
+    void keep(int n, const PolyCommitPath* path = nullptr);
 
     /// Opt-in AIMD burst lookup verification (STRATA_POLY_LOOKUP_AIMD=1): verifies up to `max_burst_window()`
     /// tokens (up to 64 when prompt buffers are resident, 15 when VMM-lent) in a single batched forward pass,
@@ -651,6 +652,10 @@ public:
     bool fused_draft_ready() const { return fused_draft_ready_; }
     virtual void finish_fused_draft() {}
     virtual void clear_fused_draft() { fused_draft_ready_ = false; }
+    /// True when the engine supports B<=8 lossless greedy tree verify (Lattice-DDTree).
+    virtual bool tree_verify_supported() const { return false; }
+    /// Non-null when the last guess_block() produced a B<=8 tree topology eligible for tree verify.
+    virtual const PolyTreeSpec* block_tree() const { return nullptr; }
     int block_drafts() const { return block_n_; }
     int32_t block_token(int i) const { return h_block_[i].token; }
     float block_prob(int i) const { return h_block_[i].prob; }
@@ -1378,6 +1383,24 @@ protected:
         (void) out_tok;
         return false;
     }
+    /// True: recurrent layers support read-only verify (zero snapshot writes during window() + single-launch commit
+    /// in keep()), so alloc() only needs 1 snapshot slot for burst_window() and keep() never replays the model.
+    virtual bool ro_verify_supported() const { return false; }
+    virtual bool ro_verify_active(int t) const {
+        (void) t;
+        return false;
+    }
+    virtual void alloc_ro_verify() {}
+    virtual void commit_ro_verify(int n) { (void) n; }
+    virtual bool tree_verify_active(int t) const {
+        (void) t;
+        return false;
+    }
+    virtual void prepare_tree_verify(const PolyTreeSpec& tree) { (void) tree; }
+    virtual void commit_ro_verify_tree(int n, const PolyCommitPath& path) {
+        (void) n;
+        (void) path;
+    }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
@@ -2092,6 +2115,11 @@ protected:
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
     uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
+    bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
+    bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
+    bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
+    bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
+    PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()
     // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered

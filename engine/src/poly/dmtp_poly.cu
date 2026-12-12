@@ -1268,6 +1268,317 @@ select_kernel(const float* hp, const float* unary, const int32_t* tok,
     }
 }
 
+// Best-first B<=8 Lattice-DDTree bilinear selector for DMTP:
+// Root 0 = anchor (depth 0), Node 1 = MTP T1 (depth 1, parent 0), Nodes 2..(rows+1) = best-first tree rooted at T1.
+template <bool Q4>
+__global__ void __launch_bounds__(256)
+select_tree_kernel(const float* hp, const float* unary, const int32_t* tok,
+                   const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
+                   int rank, int rows, int64_t vocab_size,
+                   const int32_t* anchor_tok_dev, const int32_t* start_tok_dev,
+                   int32_t* out_tok, float* out_prob,
+                   const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p,
+                   PolyTreeSpec* out_tree, float tree_temp, float depth_decay, int max_width) {
+    poly_pdl_trigger();
+    poly_pdl_wait();
+    __shared__ float vp[256];
+    __shared__ float sc[kTopK];
+    __shared__ float cand_prob[8][kTopK];
+    __shared__ uint8_t cand_used[8][kTopK];
+    __shared__ int32_t raw_tok[8];
+    __shared__ int8_t raw_par[8];
+    __shared__ int8_t raw_dep[8];
+    __shared__ int8_t raw_nch[8];
+    __shared__ float raw_prob[8];
+    __shared__ int expand_u;
+    __shared__ int ch[8][8];
+    __shared__ int ch_cnt[8];
+    __shared__ int stk[8];
+    __shared__ int dfs_to_raw[8];
+    __shared__ int raw_to_dfs[8];
+
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const float draw_temp = draw_meta ? __int_as_float(draw_meta[0]) : 0.0f;
+    const bool use_tree = (rows >= 2 && rows <= 6 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
+
+    if (!use_tree) {
+        if (tid == 0) {
+            int a = *start_tok_dev;
+            if (a < 0 || (int64_t) a >= vocab_size) a = 0;
+            raw_tok[0] = a;
+            if (out_tree) fill_linear_poly_tree(*out_tree, rows + 2);
+        }
+        __syncthreads();
+        for (int i = 0; i < rows; ++i) {
+            const int prev = raw_tok[i];
+            if constexpr (Q4) {
+                vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) *
+                          hp[(size_t) i * rank + tid];
+            } else {
+                vp[tid] = dmtp_ops::bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+            }
+            __syncthreads();
+            for (int j = w * 2; j < w * 2 + 2; ++j) {
+                const int t = tok[i * kTopK + j];
+                const bool valid = t >= 0 && (int64_t) t < vocab_size;
+                float acc = 0.0f;
+                if (valid) {
+                    if constexpr (Q4) {
+                        const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                    } else {
+                        const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                        const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
+                            acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                        }
+                    }
+                }
+                acc = dmtp_ops::wave_sum(acc);
+                if (lane == 0) sc[j] = valid ? (unary[i * kTopK + j] + acc) : -INFINITY;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < kTopK; ++j) {
+                    if (sc[j] > bv || (sc[j] == bv && tok[i * kTopK + j] < tok[i * kTopK + bj])) {
+                        bv = sc[j];
+                        bj = j;
+                    }
+                }
+                float z = 0.0f;
+                for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : expf(sc[j] - bv);
+                int pick = bj;
+                if (draw_temp > 0.0f) {
+                    const uint64_t seed =
+                        (uint64_t) (uint32_t) draw_meta[1] | ((uint64_t) (uint32_t) draw_meta[2] << 32);
+                    const uint64_t counter =
+                        (uint64_t) (uint32_t) draw_meta[3] | ((uint64_t) (uint32_t) draw_meta[4] << 32);
+                    const float inv_t = 1.0f / draw_temp;
+                    float qw[kTopK];
+                    float zt = 0.0f;
+                    for (int j = 0; j < kTopK; ++j) {
+                        const float e = (sc[j] == -INFINITY) ? 0.0f : ((sc[j] == bv) ? 1.0f : __expf((sc[j] - bv) * inv_t));
+                        qw[j] = e;
+                        zt += e;
+                    }
+                    if (zt > 0.0f) {
+                        const float inv_zt = 1.0f / zt;
+                        const float u = dmtp_philox_uniform(seed, counter + 1ull + (uint64_t) i);
+                        float cum = 0.0f;
+                        int chosen = -1;
+                        int last_pos = bj;
+                        for (int j = 0; j < kTopK; ++j) {
+                            const float pj = qw[j] * inv_zt;
+                            if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                            if (out_q_p) out_q_p[i * kTopK + j] = pj;
+                            if (pj > 0.0f) {
+                                last_pos = j;
+                                cum += pj;
+                                if (chosen < 0 && u < cum) chosen = j;
+                            }
+                        }
+                        pick = (chosen >= 0) ? chosen : last_pos;
+                    } else {
+                        for (int j = 0; j < kTopK; ++j) {
+                            if (out_q_ids) out_q_ids[i * kTopK + j] = tok[i * kTopK + j];
+                            if (out_q_p) out_q_p[i * kTopK + j] = (j == bj) ? 1.0f : 0.0f;
+                        }
+                    }
+                }
+                const int32_t tk = tok[i * kTopK + pick];
+                out_tok[i] = tk;
+                out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
+                if (i + 1 < 8) raw_tok[i + 1] = (tk >= 0 && (int64_t) tk < vocab_size) ? tk : 0;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    // Best-first DMTP tree rooted at node 1 (T1): node 0 = anchor -> node 1 = T1 -> nodes 2..(rows+1)
+    if (tid == 0) {
+        int anc = *anchor_tok_dev;
+        if (anc < 0 || (int64_t) anc >= vocab_size) anc = 0;
+        int t1 = *start_tok_dev;
+        if (t1 < 0 || (int64_t) t1 >= vocab_size) t1 = 0;
+        raw_tok[0] = anc;
+        raw_par[0] = (int8_t) -1;
+        raw_dep[0] = (int8_t) 0;
+        raw_nch[0] = (int8_t) 1;
+        raw_prob[0] = 1.0f;
+        raw_tok[1] = t1;
+        raw_par[1] = (int8_t) 0;
+        raw_dep[1] = (int8_t) 1;
+        raw_nch[1] = (int8_t) 0;
+        raw_prob[1] = 1.0f;
+        expand_u = 1;
+    }
+    __syncthreads();
+
+    const float inv_tree_t = 1.0f / tree_temp;
+    for (int step = 0; step < rows; ++step) {
+        const int u = expand_u;
+        if (u >= 1) {
+            const int s = (int) raw_dep[u] - 1;
+            const int prev = raw_tok[u];
+            if constexpr (Q4) {
+                vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) *
+                          hp[(size_t) s * rank + tid];
+            } else {
+                vp[tid] = dmtp_ops::bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) s * rank + tid];
+            }
+            __syncthreads();
+            for (int j = w * 2; j < w * 2 + 2; ++j) {
+                const int t = tok[s * kTopK + j];
+                const bool valid = t >= 0 && (int64_t) t < vocab_size;
+                float acc = 0.0f;
+                if (valid) {
+                    if constexpr (Q4) {
+                        const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+                    } else {
+                        const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                        const uint32_t uv[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            acc = fmaf(__uint_as_float(uv[e] << 16), vp[lane * 8 + e * 2], acc);
+                            acc = fmaf(__uint_as_float(uv[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                        }
+                    }
+                }
+                acc = dmtp_ops::wave_sum(acc);
+                if (lane == 0) sc[j] = valid ? (unary[s * kTopK + j] + acc) : -INFINITY;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float bv = sc[0];
+                for (int j = 1; j < kTopK; ++j) {
+                    if (sc[j] > bv) bv = sc[j];
+                }
+                float sum_e = 0.0f;
+                float ex[kTopK];
+                for (int j = 0; j < kTopK; ++j) {
+                    const float e = (sc[j] == -INFINITY) ? 0.0f : __expf((sc[j] - bv) * inv_tree_t);
+                    ex[j] = e;
+                    sum_e += e;
+                }
+                const float scale_p = (sum_e > 0.0f) ? ((raw_prob[u] * depth_decay) / sum_e) : 0.0f;
+                for (int j = 0; j < kTopK; ++j) {
+                    cand_prob[u][j] = (sc[j] == -INFINITY) ? -1.0f : (ex[j] * scale_p);
+                    cand_used[u][j] = 0;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            int best_u = 1, best_c = 0;
+            float best_p = -2.0f;
+            for (int ui = 1; ui <= step + 1; ++ui) {
+                if ((int) raw_dep[ui] - 1 >= rows || (int) raw_nch[ui] >= max_width) continue;
+                for (int j = 0; j < kTopK; ++j) {
+                    if (cand_used[ui][j]) continue;
+                    const float p = cand_prob[ui][j];
+                    if (p > best_p) {
+                        best_p = p;
+                        best_u = ui;
+                        best_c = j;
+                    }
+                }
+            }
+            const int v = step + 2;
+            const int s_par = (int) raw_dep[best_u] - 1;
+            cand_used[best_u][best_c] = 1;
+            raw_nch[best_u]++;
+            int32_t tk = tok[s_par * kTopK + best_c];
+            if (tk < 0 || (int64_t) tk >= vocab_size) tk = 0;
+            raw_tok[v] = tk;
+            raw_par[v] = (int8_t) best_u;
+            raw_dep[v] = (int8_t) (raw_dep[best_u] + 1);
+            raw_nch[v] = (int8_t) 0;
+            raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
+            expand_u = ((int) raw_dep[v] - 1 < rows && step + 1 < rows) ? v : -1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int n_nodes = rows + 2;
+        for (int i = 0; i < 8; ++i) ch_cnt[i] = 0;
+        for (int r = 1; r < n_nodes; ++r) {
+            const int p = (int) raw_par[r];
+            ch[p][ch_cnt[p]++] = r;
+        }
+        int top = 0, n_dfs = 0;
+        stk[top++] = 0;
+        while (top > 0) {
+            const int r = stk[--top];
+            raw_to_dfs[r] = n_dfs;
+            dfs_to_raw[n_dfs] = r;
+            ++n_dfs;
+            for (int i = ch_cnt[r] - 1; i >= 0; --i) stk[top++] = ch[r][i];
+        }
+        if (out_tree) {
+            out_tree->n = (int8_t) n_nodes;
+            for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
+            int next_bslot = 0;
+            int is_lin = 1;
+            for (int b = 0; b < 8; ++b) {
+                if (b >= n_nodes) {
+                    out_tree->parent[b] = (int8_t) -1;
+                    out_tree->depth[b] = (int8_t) 0;
+                    out_tree->branch_slot[b] = (int8_t) -1;
+                    out_tree->mask[b] = 0u;
+                    for (int d = 0; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = (int8_t) -1;
+                    for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = (int8_t) -1;
+                    continue;
+                }
+                const int r = dfs_to_raw[b];
+                if (b >= 2) {
+                    out_tok[b - 2] = raw_tok[r];
+                    out_prob[b - 2] = raw_prob[r];
+                }
+                const int8_t par = (b == 0) ? (int8_t) -1 : (int8_t) raw_to_dfs[(int) raw_par[r]];
+                const int8_t dep = raw_dep[r];
+                out_tree->parent[b] = par;
+                out_tree->depth[b] = dep;
+                if (b > 0 && par != b - 1) is_lin = 0;
+                out_tree->branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+                if (b == 0) {
+                    out_tree->mask[0] = 1u;
+                    out_tree->anc[0][0] = 0;
+                    for (int d = 1; d < 8; ++d) out_tree->anc[0][d] = 0;
+                } else {
+                    out_tree->mask[b] = (uint16_t) (out_tree->mask[(int) par] | (1u << b));
+                    for (int d = 0; d < dep; ++d) out_tree->anc[b][d] = out_tree->anc[(int) par][d];
+                    out_tree->anc[b][(int) dep] = (int8_t) b;
+                    for (int d = dep + 1; d < 8; ++d) out_tree->anc[b][d] = 0;
+                }
+                out_tree->gdn_anc[b][0] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
+                out_tree->gdn_anc[b][1] = (dep >= 2) ? out_tree->anc[b][dep - 2] : (int8_t) (dep - 2);
+                out_tree->gdn_anc[b][2] = (dep >= 1) ? out_tree->anc[b][dep - 1] : (int8_t) (dep - 1);
+                out_tree->ple_anc[b][0] = (dep >= 9) ? out_tree->anc[b][dep - 9] : (int8_t) (dep - 9);
+                out_tree->ple_anc[b][1] = (dep >= 6) ? out_tree->anc[b][dep - 6] : (int8_t) (dep - 6);
+                out_tree->ple_anc[b][2] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
+            }
+            out_tree->is_linear = (int8_t) is_lin;
+        } else {
+            for (int b = 2; b < n_nodes; ++b) {
+                const int r = dfs_to_raw[b];
+                out_tok[b - 2] = raw_tok[r];
+                out_prob[b - 2] = raw_prob[r];
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Minimal zero-dependency JSON & Safetensors reader (mirrors dflash2_poly.cu)
 // ============================================================================
@@ -1737,6 +2048,12 @@ struct DmtpDrafter::Impl {
     int32_t* m_out_q_ids = nullptr;
     float* h_out_q_p = nullptr;       // mapped [kMaxDrafts * kTopK] (Leviathan top-16 probs for DMTP rows 0..Dn-1)
     float* m_out_q_p = nullptr;
+    PolyTreeSpec* h_tree = nullptr;   // mapped PolyTreeSpec (160 B)
+    PolyTreeSpec* m_tree = nullptr;
+    bool tree_on = false;
+    float tree_temp = 1.0f;
+    float tree_decay = 0.96f;
+    int tree_width = 4;
 
     // Captured CUDA Graphs
     cudaGraphExec_t draft_graph = nullptr;
@@ -2175,7 +2492,19 @@ struct DmtpDrafter::Impl {
         }
 
         // 6. Candidate selector walk starting from T1 (d_tok + t1_slot)
-        if (cb_q4) {
+        if (tree_on && m_tree != nullptr) {
+            if (cb_q4) {
+                poly_launch_pdl(select_tree_kernel<true>, dim3(1), dim3(256), 0, st,
+                                hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank, Dn, cfg.vocab_size,
+                                d_tok, d_tok + cfg.t1_slot, out_tok, out_prob, d_meta + 8, m_out_q_ids, m_out_q_p,
+                                m_tree, tree_temp, tree_decay, tree_width);
+            } else {
+                poly_launch_pdl(select_tree_kernel<false>, dim3(1), dim3(256), 0, st,
+                                hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank, Dn, cfg.vocab_size,
+                                d_tok, d_tok + cfg.t1_slot, out_tok, out_prob, d_meta + 8, m_out_q_ids, m_out_q_p,
+                                m_tree, tree_temp, tree_decay, tree_width);
+            }
+        } else if (cb_q4) {
             poly_launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st,
                             hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank, Dn, cfg.vocab_size,
                             d_tok + cfg.t1_slot, out_tok, out_prob, d_meta + 8, m_out_q_ids, m_out_q_p);
@@ -2934,9 +3263,11 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         !map_buf(16 * sizeof(float), (void**) &impl->h_out_conf, (void**) &impl->m_out_conf) ||
         !map_buf((size_t) kMaxDrafts * kTopK * sizeof(int32_t), (void**) &impl->h_out_q_ids, (void**) &impl->m_out_q_ids) ||
         !map_buf((size_t) kMaxDrafts * kTopK * sizeof(float), (void**) &impl->h_out_q_p, (void**) &impl->m_out_q_p) ||
+        !map_buf(sizeof(PolyTreeSpec), (void**) &impl->h_tree, (void**) &impl->m_tree) ||
         !map_buf((size_t) 2 * (size_t) N * sizeof(float), (void**) &impl->h_emb_pair, (void**) &impl->m_emb_pair)) {
         return false;
     }
+    fill_linear_poly_tree(*impl->h_tree, B);
 
     // #2019: Warm up dynamic SMEM attributes on this device BEFORE any capture
     fdec_xor_warmup(device);
@@ -3484,6 +3815,29 @@ void DmtpDrafter::set_graphs_enabled(bool on) {
         impl_->drop_graphs();
         impl_->graphs_on = on;
     }
+}
+
+void DmtpDrafter::set_tree_mode(bool on, float temp, float depth_decay, int max_width) {
+    if (!impl_) return;
+    max_width = std::max(1, std::min(max_width, 16));
+    const bool changed = (impl_->tree_on != on) || (impl_->tree_temp != temp) ||
+                         (impl_->tree_decay != depth_decay) || (impl_->tree_width != max_width);
+    if (!changed) return;
+    if (impl_->device >= 0) {
+        OnDevice dev_guard(impl_->device);
+        if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+        impl_->drop_graphs();
+    }
+    impl_->tree_on = on;
+    impl_->tree_temp = temp;
+    impl_->tree_decay = depth_decay;
+    impl_->tree_width = max_width;
+}
+
+bool DmtpDrafter::tree_mode() const { return impl_ && impl_->tree_on && impl_->h_tree != nullptr; }
+
+const PolyTreeSpec* DmtpDrafter::last_tree() const {
+    return (impl_ && impl_->tree_on && impl_->h_tree) ? impl_->h_tree : nullptr;
 }
 
 bool DmtpDrafter::loaded() const { return impl_ && impl_->loaded; }

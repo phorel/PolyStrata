@@ -18,6 +18,7 @@
 #include "qwen4_loop.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
+#include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
 #endif
 
@@ -72,6 +73,15 @@ protected:
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
+    bool ro_verify_supported() const override;
+    bool ro_verify_active(int t) const override;
+    void alloc_ro_verify() override;
+    void commit_ro_verify(int n) override;
+    bool tree_verify_supported() const override;
+    const PolyTreeSpec* block_tree() const override;
+    bool tree_verify_active(int t) const override;
+    void prepare_tree_verify(const PolyTreeSpec& tree) override;
+    void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
@@ -294,6 +304,8 @@ private:
         int next_attn_slot = -1;
         int basin_layer = -1;
         int seg_idx = -1;
+        int gdn_ro_idx = -1;
+        int qsa_ro_idx = -1;
     };
 
     /// The planes of a layer's K/V rows for the active KV format: VRAM array, pinned mirror and row bytes
@@ -725,6 +737,7 @@ private:
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
     std::vector<int> df2_tap_slot_;
+    bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     float* d_df2_stage_ = nullptr;
@@ -810,6 +823,27 @@ private:
     bool df2_mega_inflight_ = false;
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
+#if !defined(STRATA_GPU_SYCL)
+    bool ro_verify_en_ = true;
+    int gdn_ro_count_ = 0;
+    int gdn_ro_max_rows_ = 0;
+    float* gdn_ro_buf_ = nullptr;
+    Q4GdnRoLayer* d_gdn_ro_ = nullptr;
+    std::vector<Q4GdnRoLayer> h_gdn_ro_;
+    float* ple_ro_in_ = nullptr;
+    bool tree_en_ = false;
+    bool tree_force_ = false;
+    float tree_temp_ = 1.0f;
+    float tree_decay_ = 0.96f;
+    int tree_width_ = 4;
+    int64_t tree_dense_limit_ = 0;
+    PolyTreeSpec* d_tree_ = nullptr;
+    PolyTreeSpec* h_tree_pin_ = nullptr;
+    Q4KvCompactLayer* d_kv_compact_ = nullptr;
+    int kv_compact_count_ = 0;
+    float* qsa_ro_kraw_ = nullptr;
+    int qsa_ro_count_ = 0;
+#endif
 #endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;

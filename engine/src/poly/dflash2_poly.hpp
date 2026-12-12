@@ -18,6 +18,8 @@
 // without duplicating the LM head unless an explicit draft vocabulary shortlist is supplied.
 #pragma once
 
+#include "poly_tree.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -198,6 +200,18 @@ public:
     /// Limit candidate rows evaluated by the LM head / selector (`1..block_size-1`). Drops captured graphs if changed.
     void set_max_drafts(int n);
     int max_drafts() const;
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Opt-in B<=8 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
+    void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4);
+    bool tree_mode() const;
+    /// Mapped pinned PolyTreeSpec populated by the last completed draft() / draft_finish() when tree_mode() is on.
+    const PolyTreeSpec* last_tree() const;
+#else
+    void set_tree_mode(bool, float = 1.0f, float = 0.96f, int = 4) {}
+    bool tree_mode() const { return false; }
+    const PolyTreeSpec* last_tree() const { return nullptr; }
+#endif
 
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);

@@ -9286,6 +9286,7 @@ void Engine::alloc() {
 #endif
     // window() and step() with guesses share one rollback snapshot allocation (strictly mutually exclusive via
     // win_ > 0 / !step_seqs_.empty()). Default --snap-dtype f32 with --batch-mtp off keeps exact byte-identical sizing.
+    // When ro_verify_supported() is true, window() never writes snapshots (only 1 slot is kept for burst_window()).
     snap_dtype_ = opt_.snap_dtype;
     if (snap_dtype_ != SnapDtype::kF32 && !supports_snap16()) {
         std::fprintf(stderr, "strata-poly: --snap-dtype %s is not supported by this architecture; using f32\n",
@@ -9294,7 +9295,11 @@ void Engine::alloc() {
     }
     const size_t snap_eb = snap_elem_bytes();
     snap_stride_ = snap_dtype_ == SnapDtype::kF32 ? rec_n_ : ((rec_n_ + 15u) & ~size_t(15u));
-    snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    if (ro_verify_supported()) {
+        snap_places_ = (rec_n_ > 0 && opt_.window > 1) ? 1 : 0;
+    } else {
+        snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    }
     // step() with guesses: every sequence's state after its first row
     const BatchMtpMode mtp_mode = effective_batch_mtp_mode();
     const bool use_batch_mtp = mtp_mode != BatchMtpMode::kOff && opt_.batch > 0 && draft_ && block_layer_ &&
@@ -9367,6 +9372,7 @@ void Engine::alloc() {
         park_bound();
         take_bound(0);
     }
+    alloc_ro_verify();
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
     // (batched()).  The model's layers: the draft block's experts never run a batch at a time.
@@ -9760,6 +9766,10 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     full_graph_synced_ = false;
+    ro_verify_ = false;
+    win_ro_verify_ = false;
+    tree_verify_ = false;
+    win_tree_verify_ = false;
     burst_n_ = 0;
     clear_fused_draft();
     OnCard here(device_, split_);
@@ -17479,10 +17489,18 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         return false;
     };
-    if (replay) {   // a pair a token: a window's tokens may go one by one, each from its own
-        for (int t = 0; t < n; ++t) {
-            h_at_[2 * t] = pos_ + t;
-            h_at_[2 * t + 1] = turn(pos_ + t);
+    if (replay || tree_verify_) {   // a pair a token: a window's tokens may go one by one, each from its own
+        if (tree_verify_) {
+            const long long t0_turn = turn(pos_);
+            for (int t = 0; t < n; ++t) {
+                h_at_[2 * t] = pos_ + t;
+                h_at_[2 * t + 1] = t0_turn + cur_tree_.depth[t];
+            }
+        } else {
+            for (int t = 0; t < n; ++t) {
+                h_at_[2 * t] = pos_ + t;
+                h_at_[2 * t + 1] = turn(pos_ + t);
+            }
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
@@ -17693,7 +17711,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
     if (whole) {
-        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0,
+                             tree_verify_ ? 2 : (ro_verify_ ? 1 : 0)};
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) key.push_back(bell_chunk);
@@ -20890,7 +20909,7 @@ unsigned Engine::snap_tokens(int t) const {
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
-void Engine::window(const int32_t* tokens, int t) {
+void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     full_graph_synced_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
@@ -20923,9 +20942,18 @@ void Engine::window(const int32_t* tokens, int t) {
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
+    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 &&
+                          tree_verify_active(t);
+    const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
+    if (use_tree) {
+        cur_tree_ = *tree;
+        prepare_tree_verify(*tree);
+    }
     windowed_ = true;
-    snap_bits_ = snap_tokens(t);
-    snap_at_ = snap_;
+    ro_verify_ = use_ro;
+    tree_verify_ = use_tree;
+    snap_bits_ = use_ro ? 0u : snap_tokens(t);
+    snap_at_ = use_ro ? nullptr : snap_;
     if (want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
     try {
@@ -20934,11 +20962,17 @@ void Engine::window(const int32_t* tokens, int t) {
     } catch (...) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         windowed_ = false;
+        ro_verify_ = false;
+        tree_verify_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
     }
     windowed_ = false;
+    ro_verify_ = false;
+    tree_verify_ = false;
+    win_ro_verify_ = use_ro;
+    win_tree_verify_ = use_tree;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
@@ -21043,13 +21077,32 @@ void Engine::took_way(int t, double ms) {
     if (behind && w.ms < other.ms) way_calls_[t] = way_backoff_[t] = 0;   // the other way is behind now
 }
 
-void Engine::keep(int n) {
+void Engine::keep(int n, const PolyCommitPath* path) {
     full_graph_synced_ = false;
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    if (n < win_) {
+    int32_t kept_tok[8] = {};
+    const int32_t* draft_tok_ptr = win_tok_;
+    if (win_tree_verify_) {
+        PolyCommitPath p{};
+        if (path) {
+            p = *path;
+        } else {
+            for (int i = 0; i < n; ++i) p.idx[i] = (int8_t) i;
+        }
+        for (int i = 0; i < n; ++i) kept_tok[i] = win_tok_[(int) p.idx[i]];
+        draft_tok_ptr = kept_tok;
+        win_tree_verify_ = false;
+        win_ro_verify_ = false;
+        commit_ro_verify_tree(n, p);
+        if (n < win_) on_keep_truncate(pos_ + n, n, win_);
+    } else if (win_ro_verify_) {
+        win_ro_verify_ = false;
+        commit_ro_verify(n);
+        if (n < win_) on_keep_truncate(pos_ + n, n, win_);
+    } else if (n < win_) {
         // The state after the last right token, when that token left it.  Else the one of the last token before
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.
@@ -21072,7 +21125,7 @@ void Engine::keep(int n) {
         }
     }
     check_snap_overflow_and_fallback();
-    if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
+    if (draft_) draft_rows(draft_tok_ptr, ahead_pos_ == pos_ && draft_tok_ptr[0] == ahead_tok_ ? 1 : 0, n);
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);

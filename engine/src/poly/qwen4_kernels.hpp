@@ -4,6 +4,7 @@
 // Every decode kernel reads positions from `at` on the device when given so layers stay CUDA Graph capturable.
 #pragma once
 
+#include "poly_tree.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cstddef>
@@ -89,6 +90,63 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
                      void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
                      int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+
+/// Commit row mapping for read-only verify (linear 0..n_keep-1 when path==nullptr, or tree path idx[0..n_keep-1]).
+using Q4CommitPath = PolyCommitPath;
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Per-layer read-only GDN verify descriptor (zero writes to live past/state during verify).
+struct Q4GdnRoLayer {
+    float* past;      ///< [conv_dim * 3] live conv state
+    float* state;     ///< [v_heads * s_dim * s_dim] live GDN state
+    float* raw_qkv;   ///< [max_rows, conv_dim] pre-conv raw inputs stashed during RO verify
+    float* qkv;       ///< [max_rows, conv_dim] post-conv/L2 QKV stashed during RO verify
+    float* alpha;     ///< [max_rows, v_heads] decay stashed during RO verify
+    float* beta;      ///< [max_rows, v_heads] share stashed during RO verify
+};
+
+/// Per-layer KV pointers for single-launch tree KV compaction in keep().
+struct Q4KvCompactLayer {
+    void* k_primary;  ///< keys (FP16) / k_codes (Q8_0/Q4_0) / k_nvfp4 (NVFP4)
+    void* v_primary;  ///< vals (FP16) / v_codes (Q8_0/Q4_0) / v_nvfp4 (NVFP4)
+    void* k_aux;      ///< k_scales (Q8_0/Q4_0)
+    void* v_aux;      ///< v_scales (Q8_0/Q4_0)
+    void* k_q4;       ///< k_q4 (Q4_0 only)
+    void* v_q4;       ///< v_q4 (Q4_0 only)
+};
+
+/// Read-only PLE dilated causal conv1d + SiLU + residual add: never mutates `hist`; stashes `conv_in` into `ro_in`.
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Tree-aware read-only PLE dilated causal conv1d + SiLU + residual add (reads ancestor topology from `d_tree`).
+void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const float* w_conv,
+                             const float* hist, float* ro_in, float* hidden,
+                             const PolyTreeSpec* d_tree, int channels, int conv_k, int dil, int rows, void* stream);
+
+/// Commits `n_keep` accepted PLE rows (linear 0..n_keep-1 or `path->idx[0..n_keep-1]`) into `hist`.
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream);
+
+/// Builds dense ancestor sel_ids / sel_count for B<=8 tree verify (short/medium context pos + rows <= sel_cap).
+void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                             int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Single-launch KV compaction across all attention layers for accepted tree branch `path.idx[0..n_keep-1]`.
+/// kv_mode: 0=FP16, 1=Q8_0, 2=NVFP4, 3=Q4_0.
+void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
+                              int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
+                              Q4CommitPath path, void* stream);
+
+/// In-place forward row compaction: dst[step] = src[path.idx[step]] for step = 1..n_keep-1 (safe since idx[step] >= step).
+void q4_compact_rows_f32(float* buf, size_t row_floats, int n_keep, Q4CommitPath path, void* stream);
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// Pre-capture dynamic SMEM opt-in for QSA v3 verify_attn kernels on Blackwell sm_120+.
+void q4_qsa_v3_warmup(int dev);
+#endif
+#endif
 
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
@@ -200,6 +258,29 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0,
                          int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
+/// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
+void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                            const float* dt, const float* a, const float* state, const float* o_norm,
+                            float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                            float eps, void* stream);
+
+/// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
+void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                                 const float* dt, const float* a, const float* state, const float* o_norm,
+                                 float* out, void* out_xq, const PolyTreeSpec* d_tree,
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
+
+/// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
+/// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream);
+#endif
 
 #if !defined(STRATA_GPU_METAL)
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +

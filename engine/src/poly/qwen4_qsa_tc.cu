@@ -2419,6 +2419,11 @@ bool dispatch_prompt_warp(PromptV3Args a, int rows, int dev, cudaStream_t st) {
 }
 
 template <int KV_MODE>
+std::atomic<bool> g_verify_attn_one_done[64]{};
+template <int KV_MODE>
+std::atomic<bool> g_verify_attn_wide_done[64]{};
+
+template <int KV_MODE>
 bool launch_verify_attn(DecV3Args a, int rows, int dev, cudaStream_t st) {
     const int n_spans = (a.sel_cap + VSPAN - 1) / VSPAN;
     if (n_spans <= 0) return false;
@@ -2431,16 +2436,16 @@ bool launch_verify_attn(DecV3Args a, int rows, int dev, cudaStream_t st) {
         constexpr int STG_ONE = (KV_MODE == 0) ? 2 : 4;
         constexpr int NW_ONE = 8;
         constexpr size_t bytes = sizeof(VSmem<KV_MODE, STG_ONE>);
-        static std::atomic<bool> done[64];
-        if (!opt_in_smem_once(dev, done, verify_attn_kernel<KV_MODE, 1, NW_ONE, STG_ONE>, bytes)) return false;
+        if (!opt_in_smem_once(dev, g_verify_attn_one_done<KV_MODE>, verify_attn_kernel<KV_MODE, 1, NW_ONE, STG_ONE>, bytes))
+            return false;
         launch_pdl(verify_attn_kernel<KV_MODE, 1, NW_ONE, STG_ONE>, grid, dim3(32 * NW_ONE), bytes, st, a);
     } else {
         constexpr int RP_WIDE = 2;
         constexpr int NW_WIDE = 4;
         constexpr int STG_WIDE = 1;
         constexpr size_t bytes = sizeof(VSmem<KV_MODE, STG_WIDE>);
-        static std::atomic<bool> done[64];
-        if (!opt_in_smem_once(dev, done, verify_attn_kernel<KV_MODE, RP_WIDE, NW_WIDE, STG_WIDE>, bytes)) return false;
+        if (!opt_in_smem_once(dev, g_verify_attn_wide_done<KV_MODE>, verify_attn_kernel<KV_MODE, RP_WIDE, NW_WIDE, STG_WIDE>, bytes))
+            return false;
         launch_pdl(verify_attn_kernel<KV_MODE, RP_WIDE, NW_WIDE, STG_WIDE>, grid, dim3(32 * NW_WIDE), bytes, st, a);
     }
 
@@ -2478,6 +2483,31 @@ bool launch_chunk_v2(DecV3Args a, int rows, int dev, cudaStream_t st) {
 }  // namespace
 
 bool q4_qsa_v3_enabled() { return qsa_v3_mode() > 0; }
+
+void q4_qsa_v3_warmup(int dev) {
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    if (dev < 0 || dev >= 64) return;
+    int prev = dev;
+    bool restore = false;
+    if (cudaGetDevice(&prev) == cudaSuccess && prev != dev) {
+        if (cudaSetDevice(dev) == cudaSuccess) restore = true;
+    }
+    int dchk = dev;
+    if (device_is_sm80(dchk)) {
+        (void) opt_in_smem_once(dev, g_verify_attn_one_done<0>, verify_attn_kernel<0, 1, 8, 2>, sizeof(VSmem<0, 2>));
+        (void) opt_in_smem_once(dev, g_verify_attn_one_done<1>, verify_attn_kernel<1, 1, 8, 4>, sizeof(VSmem<1, 4>));
+        (void) opt_in_smem_once(dev, g_verify_attn_one_done<2>, verify_attn_kernel<2, 1, 8, 4>, sizeof(VSmem<2, 4>));
+        (void) opt_in_smem_once(dev, g_verify_attn_wide_done<0>, verify_attn_kernel<0, 2, 4, 1>, sizeof(VSmem<0, 1>));
+        (void) opt_in_smem_once(dev, g_verify_attn_wide_done<1>, verify_attn_kernel<1, 2, 4, 1>, sizeof(VSmem<1, 1>));
+        (void) opt_in_smem_once(dev, g_verify_attn_wide_done<2>, verify_attn_kernel<2, 2, 4, 1>, sizeof(VSmem<2, 1>));
+    }
+    if (restore) (void) cudaSetDevice(prev);
+}
 
 void q4_qsa_v3_override(int mode) { g_qsa_v3_override.store(mode, std::memory_order_relaxed); }
 

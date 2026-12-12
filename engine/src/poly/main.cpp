@@ -1271,6 +1271,7 @@ struct Session {
                 prefetched_draft = false;
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                const strata::poly::PolyTreeSpec* active_tree = nullptr;
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
@@ -1353,6 +1354,18 @@ struct Session {
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
+                    if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once()) {
+                        const strata::poly::PolyTreeSpec* bt = engine.block_tree();
+                        if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
+                            bt->n - 1 <= engine.block_drafts() && !use.lookup) {
+                            active_tree = bt;
+                            const int tn = (int) bt->n;
+                            for (int i = 0; i < tn - 1; ++i) d[i] = engine.block_token(i);
+                            use.lookup = false;
+                            use.t = tn;
+                            dcut_sent = 0;
+                        }
+                    }
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
@@ -1379,7 +1392,7 @@ struct Session {
                 bool fell_back_to_eval = false;
                 while (true) {
                     try {
-                        engine.window(w, use.t);
+                        engine.window(w, use.t, active_tree);
                         break;
                     } catch (const std::exception& e) {
                         const std::string msg = e.what();
@@ -1387,6 +1400,7 @@ struct Session {
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        active_tree = nullptr;
                         --use.t;
                         most = std::min(most, use.t);
                         std::fprintf(stderr,
@@ -1440,14 +1454,46 @@ struct Session {
                         }
                     }
                     if (accepted_all) t = pick(engine.logits_of(right));
+                } else if (active_tree != nullptr) {
+                    strata::poly::PolyCommitPath cpath{};
+                    cpath.idx[0] = 0;
+                    int cur = 0;
+                    int n_acc = 1;
+                    int32_t acc_toks[8] = {};
+                    acc_toks[0] = w[0];
+                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    while (more) {
+                        int matched = -1;
+                        for (int b = cur + 1; b < use.t; ++b) {
+                            if ((int) active_tree->parent[b] == cur && w[b] == t) {
+                                matched = b;
+                                break;
+                            }
+                        }
+                        if (matched < 0) break;
+                        more = show(t);
+                        if (!more) break;
+                        cpath.idx[n_acc] = (int8_t) matched;
+                        acc_toks[n_acc] = w[matched];
+                        ++n_acc;
+                        cur = matched;
+                        t = card_picks ? engine.picked(cur) : pick(engine.logits_of(cur));
+                    }
+                    right = n_acc - 1;
+                    engine.keep(n_acc, &cpath);
+                    kept.read(acc_toks, n_acc);
                 } else {
                     t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
                         t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
+                }
+                if (use_leviathan) {
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
                 }
                 flush_tokens();
-                engine.keep(right + 1);
-                kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);

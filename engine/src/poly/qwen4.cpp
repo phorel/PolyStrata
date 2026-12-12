@@ -729,6 +729,20 @@ void Qwen4::load_geometry() {
     {
         const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
         mega_graph_ = mv && mv[0] == '1';
+        const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+        ro_verify_en_ = !(rv && rv[0] == '0');
+#if !defined(STRATA_USE_HIP)
+        const char* tv = std::getenv("STRATA_POLY_TREE");
+        tree_force_ = (tv && tv[0] == '1');
+        tree_en_ = !(tv && tv[0] == '0');
+#else
+        const char* tv = std::getenv("STRATA_POLY_TREE");
+        tree_force_ = (tv && tv[0] == '1');
+        tree_en_ = tree_force_;
+#endif
+        if (const char* e = std::getenv("STRATA_POLY_TREE_TEMP"); e && *e) tree_temp_ = std::strtof(e, nullptr);
+        if (const char* e = std::getenv("STRATA_POLY_TREE_DECAY"); e && *e) tree_decay_ = std::strtof(e, nullptr);
+        if (const char* e = std::getenv("STRATA_POLY_TREE_WIDTH"); e && *e) tree_width_ = std::atoi(e);
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -1409,6 +1423,12 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     d->set_draft_sources(&d_dmtp_t1_->token, &d_dmtp_t1_->prob, d_dmtp_h_mtp_);
 
     opt_.window = std::min(opt_.window, d->block_size());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (tree_en_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 4 &&
+        opt_.window >= 4 && opt_.window <= 8) {
+        d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
+    }
+#endif
     if (!d->prepare(err))
         throw std::runtime_error("failed to prepare DMTP graphs: " + err);
 
@@ -1512,7 +1532,11 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
     pre_alloc_dmtp_bytes_ = d->vram_bytes();
     dmtp_ = std::move(d);
 
+#if !defined(STRATA_GPU_METAL)
+    if (!ro_verify_supported() && opt_.window > kSnapPlaces + 1) {
+#else
     if (opt_.window > kSnapPlaces + 1) {
+#endif
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
@@ -1604,6 +1628,12 @@ void Qwen4::load_block_drafter() {
     opt_.window = std::min(opt_.window, d->block_size());
     const int max_d = std::max(1, std::min(d->block_size() - 1, opt_.window - 1));
     d->set_max_drafts(max_d);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (tree_en_ && ro_verify_supported() && !basinkv_on() && kv_ring() == 0 && d->block_size() >= 3 &&
+        opt_.window >= 3 && opt_.window <= 8) {
+        d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
+    }
+#endif
     if (!d->prepare(d->landing(), err))
         throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
 
@@ -1630,8 +1660,27 @@ void Qwen4::load_block_drafter() {
 
     df2_tap_slot_.assign((size_t) n_layer_, -1);
     const auto& taps = d->tap_layers();
+    bool can_block_input = !taps.empty();
     for (int s = 0; s < (int) taps.size(); ++s) {
-        const int il = taps[(size_t) s];
+        if (taps[(size_t) s] < 0 || taps[(size_t) s] + 1 >= n_layer_) {
+            can_block_input = false;
+            break;
+        }
+    }
+    // RadixArk Qwen4-35B-A3B-DFlash2 was trained on post-HC-mix block-input taps (`xn_` at `tap_layer + 1`,
+    // matching vLLM/SGLang aux_hidden_state_layers and upstream Strata `tap_plan::Style::BlockInput`).
+    // STRATA_POLY_DF2_TAP=output rolls back to legacy post-layer `mean(r_)` output taps.
+    df2_tap_block_input_ = can_block_input;
+    if (const char* env_tap = std::getenv("STRATA_POLY_DF2_TAP"); env_tap && *env_tap) {
+        if (std::strcmp(env_tap, "output") == 0 || std::strcmp(env_tap, "0") == 0) {
+            df2_tap_block_input_ = false;
+        } else if (std::strcmp(env_tap, "block-input") == 0 || std::strcmp(env_tap, "block_input") == 0 ||
+                   std::strcmp(env_tap, "block") == 0 || std::strcmp(env_tap, "1") == 0) {
+            df2_tap_block_input_ = can_block_input;
+        }
+    }
+    for (int s = 0; s < (int) taps.size(); ++s) {
+        const int il = taps[(size_t) s] + (df2_tap_block_input_ ? 1 : 0);
         if (il >= 0 && il < n_layer_) df2_tap_slot_[(size_t) il] = s;
     }
 
@@ -1668,16 +1717,17 @@ void Qwen4::load_block_drafter() {
     df2_warm_tokens_ = 0;
 
     std::fprintf(stderr,
-                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head=%s, "
+                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d/%s, head=%s, "
                  "head_vocab=%lld/%d%s, causal=%d%s%s, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
+                 df2_tap_block_input_ ? "block-input" : "output",
                  d->head_screen() ? "screen2" : (draft_head_q4_ ? "q4_0" : "native"), (long long) active_rows, n_vocab_,
                  !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
                  df2_early_commit_ ? ", early_commit=1" : "",
                  (opt_.batch > 0 && hybrid_df2_enabled()) ? ", hybrid_batch=1" : "",
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
-    if (opt_.window > kSnapPlaces + 1) {
+    if (!ro_verify_supported() && opt_.window > kSnapPlaces + 1) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
@@ -3094,6 +3144,17 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             const int64_t p = rows_of_[r].pos;
             ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
         }
+    } else if (tree_verify_) {
+        auto& rg = ple_ring_[(size_t) bound_];
+        for (int t = 0; t < n; ++t) {
+            const int dep = (int) cur_tree_.depth[t];
+            hash_token(t, tokens[t], [&](int s) -> int32_t {
+                if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
+                const int64_t pp = pos_ + dep - s;
+                if (pp < 0) return -1;
+                return rg[(size_t) (pp & (kPleRing - 1))];
+            });
+        }
     } else {
         std::vector<int32_t> cur((size_t) n);
         for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
@@ -3443,6 +3504,18 @@ void Qwen4::ple(Block& B, int n) {
             }
         }
     } else {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (tree_verify_ && ple_ro_in_ && d_tree_) {
+            q4_ple_conv_res_ro_tree(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, ple_ro_in_, r_,
+                                    d_tree_, hc_dim_, ple_conv_k_, ple_dil_, n, st_);
+            return;
+        }
+        if (ro_verify_ && ple_ro_in_) {
+            q4_ple_conv_res_ro(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, ple_ro_in_, r_,
+                               hc_dim_, ple_conv_k_, ple_dil_, n, st_);
+            return;
+        }
+#endif
         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
                         n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
                         snap_bits_, (int) snap_dtype_, d_snap_ovf_);
@@ -3455,6 +3528,9 @@ void Qwen4::on_loaded() {
     fdec_xor_warmup(device_);
 #if !defined(STRATA_GPU_METAL)
     q4_seg_attn_warmup(device_);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    q4_qsa_v3_warmup(device_);
+#endif
     if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
         const int n_seq = sequences();
         std::vector<QsaSegSlot> h_slots((size_t) n_attn_slots_ * (size_t) n_seq);
@@ -3504,7 +3580,7 @@ void Qwen4::on_loaded() {
             break;
         }
         size_t free_b = 0, total_b = 0;
-        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(1) << 30)) {
+        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(256) << 20)) {
             d_tok_embd_ = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
             h2d(d_tok_embd_, tok_embd_, emb_bytes);
             sync_st("mega tok_embd upload");
@@ -3590,6 +3666,18 @@ void Qwen4::on_loaded() {
                 }
             }
             std::fprintf(stderr, "strata-poly: DFlash2 bound zero-copy GPU token_embd (type=%u)\n", tok_type_);
+        }
+    }
+#elif !defined(STRATA_GPU_SYCL)
+    if (tree_en_ && !tree_force_ && !all_cached()) {
+        std::string err;
+        if (df2_ && df2_->tree_mode()) {
+            df2_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+            (void) df2_->prepare(df2_->landing(), err);
+        }
+        if (dmtp_ && dmtp_->tree_mode()) {
+            dmtp_->set_tree_mode(false, tree_temp_, tree_decay_, tree_width_);
+            (void) dmtp_->prepare(err);
         }
     }
 #endif
@@ -3791,6 +3879,26 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+            lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+            return;
+        }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (tree_verify_ && d_gdn_ro_ && d_tree_ && S.gdn_ro_idx >= 0) {
+            const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+            q4_gdn_decode_fused_ro_tree(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
+                                        rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                                        fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr, d_tree_,
+                                        s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+            lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+            return;
+        }
+        if (ro_verify_ && d_gdn_ro_ && S.gdn_ro_idx >= 0) {
+            const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+            q4_gdn_decode_fused_ro(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
+                                   rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
+                                   fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+                                   s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -4081,15 +4189,20 @@ void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
 void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done, bool k_rope_done) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    const long long* at = recording_ ? at_ : nullptr;
+    const long long* at = (recording_ || tree_verify_) ? at_ : nullptr;
     if (!kv_proj_done) {
         const Dev* ws[2] = {&B.wk, &B.wv};
         float* ys[2] = {kraw_, v_};
         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     }
     if (!k_rope_done) {
-        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
-                       nullptr, axes, sections_, at ? at + 1 : nullptr);
+        if (tree_verify_ && at) {
+            head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
+                                st_, sections_, at + 1);
+        } else {
+            head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n,
+                           rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        }
     }
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
@@ -4904,12 +5017,18 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
 int Qwen4::head_key(int il, int n) const {
     int base = 0;
     if (!blocks_[(size_t) il].gdn) {
-        if (basinkv_on()) {
+        if (tree_verify_) {
+            base = 32 + room_key(n);
+        } else if (basinkv_on()) {
             const BasinKvPool* pool = basinkv_cur();
             base = (pool && pos_ + n > pool->resident_tokens()) ? 30 : room_key(n);
         } else {
             base = room_key(n);
         }
+    } else if (tree_verify_) {
+        base = 2;
+    } else if (ro_verify_) {
+        base = 1;
     }
     if (!loop_on()) return base;
     return pass_of(il) * 32 + base;
@@ -4973,6 +5092,9 @@ void Qwen4::on_before_capture() {
     fdec_xor_warmup(device_);
 #if !defined(STRATA_GPU_METAL)
     q4_seg_attn_warmup(device_);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    q4_qsa_v3_warmup(device_);
+#endif
 #endif
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
 }
@@ -5244,7 +5366,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    const long long* at = recording_ ? at_ : nullptr;
+    const long long* at = (recording_ || tree_verify_) ? at_ : nullptr;
     const bool q8 = codes_read();
 
     // (the cut cache's recorded layers always take QSA: its top-k returns every cell while there are few, and the dense branch
@@ -5349,11 +5471,23 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     }
     if (B.idx_block > 0) {
         if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0) {
+            float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
+            ck(cudaMemcpyAsync(dst, idx_kraw_, (size_t) n * (size_t) idx_dim_ * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs(st_)), "qsa tree kraw stash");
+        } else
+#endif
         idx_store_pool(B, S, pos, n);
     }
     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    if (tree_verify_ && at) {
+        head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
+                            st_, sections_, at + 1);
+    } else {
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                       rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    }
     attn_store(B, S, pos, n, qkv_proj_done);
 #endif
 
@@ -5369,6 +5503,54 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (tree_verify_ && d_tree_ && !use_qsa) {
+        // Fast path: reuse fdec_xor/fdec_kernel with 8-byte device tree mask (4x less KV BW than per-token QSA
+        // attend, zero sel_ids build, and 0-ULP identical arithmetic to AR & linear decode).
+        const uint16_t* tmask = d_tree_->mask;
+        bool ok_fdec = false;
+        if (fdec_) {
+            if (nvfp4_kv()) {
+                ok_fdec = fdec_xor_enabled() &&
+                          fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                     n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
+            } else {
+                ok_fdec = q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                       attn_scale_, score_, score_floats_, st_, false, nullptr, tmask)
+                             : fdec_f16(q_, S.keys, S.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                        n_kv_, attn_scale_, score_, score_floats_, st_, false, nullptr, tmask);
+            }
+        }
+        if (!ok_fdec) {
+            const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
+            q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
+            bool ok_v3 = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (q4_qsa_v3_enabled()) {
+                void* q8_dst = q_wo ? q8_ : nullptr;
+                float* out_dst = q_wo ? nullptr : att_;
+                ok_v3 = nvfp4_kv()
+                    ? q4_qsa_attend_v3(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, S.k_nvfp4, S.v_nvfp4,
+                                       qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst)
+                    : q4_qsa_attend_v3(q_, kc, vc, kq8, vq8, nullptr, nullptr,
+                                       qsa_sel_ids_, tree_cap, qsa_sel_count_, out_dst, score_, score_floats_,
+                                       head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_, qg_, q8_dst);
+                if (ok_v3) attn_gated_done = true;
+            }
+#endif
+            if (!ok_v3) {
+                if (nvfp4_kv()) {
+                    q4_qsa_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                                        att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                } else {
+                    q4_qsa_attend(q_, kc, vc, kq8, vq8, qsa_sel_ids_, tree_cap, qsa_sel_count_,
+                                  att_, score_, score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, 0, st_);
+                }
+            }
+        }
+    } else
+#endif
     if (use_qsa) {
         if (!idx_q_rope_done) {
             head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
@@ -6048,6 +6230,33 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
     }
     dbg("attn_in", il, xn_, n_embd_);
+    if (df2_ && df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+        const bool allow_df2_tap =
+            !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
+        const int slot = allow_df2_tap ? df2_tap_slot_[(size_t) il] : -1;
+        if (slot >= 0) {
+            const int nt = df2_->n_taps();
+            if (!in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+                float* dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+            } else if (!recording_ && !df2_in_replay_) {
+                const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
+                const size_t spitch = (size_t) n_embd_ * sizeof(float);
+                const int64_t p0 = pos_;
+                int off = 0;
+                while (off < n) {
+                    const int rslot = (int) ((p0 + off) % kDf2Ring);
+                    const int m = std::min(n - off, kDf2Ring - rslot);
+                    float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                    const float* src = xn_ + (size_t) off * (size_t) n_embd_;
+                    ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
+                       "df2 tap d2h");
+                    off += m;
+                }
+                df2_ring_dirty_ = true;
+            }
+        }
+    }
     if (dmtp_ && !rows_of_ && !in_step_ && il < (int) dmtp_next_tap_slot_.size()) {
         const bool allow_dmtp_tap =
             !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
@@ -6107,7 +6316,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         int64_t tap_stride = 0;
         const bool loop_cd_here =
             loop_on() && il == loop_core_end_ - 1 && pass_ + 1 >= loop_n_pass_ && loop_cd_omega_ != 0.f;
-        if (allow_df2_tap && !loop_cd_here && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+        if (allow_df2_tap && !loop_cd_here && df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
+            il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
             if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
                 const int nt = df2_->n_taps();
@@ -6123,8 +6333,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         // gr_read_after_write (eliminating 1 kernel dispatch, 1 memory barrier, and 1 full r_ round-trip per layer).
         const bool can_defer = !loop_on() && whole_rec_ && !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ &&
                                !blocks_[(size_t) (il + 1)].has_ple &&
-                               !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
-                                 df2_tap_slot_[(size_t) il] >= 0);
+                               !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
+                                 il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0);
         if (can_defer) {
             if (opt_.defer_rank >= 0 && n <= kStageRows && gr_inj_def_ && can_defer_step(il)) {
                 copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
@@ -6142,7 +6352,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     // so r_ has the same bits and a whole r_ round trip a layer is saved.  STRATA_SYCL_Q4_DEFER_GR=0: write it here.
     if (!moe_left_ && n >= kStageRows && q4_sycl_defer_gr() && !loop_on() && !opt_.dump && il + 1 < hi_ &&
         !blocks_[(size_t) (il + 1)].has_ple &&
-        !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)) {
+        !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+          df2_tap_slot_[(size_t) il] >= 0)) {
         gr_deferred_write_ = true;
         return;
     }
@@ -6152,7 +6363,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         int64_t tap_stride = 0;
         const bool loop_cd_here =
             loop_on() && il == loop_core_end_ - 1 && pass_ + 1 >= loop_n_pass_ && loop_cd_omega_ != 0.f;
-        if (allow_df2_tap && !loop_cd_here && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+        if (allow_df2_tap && !loop_cd_here && df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
+            il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
             if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
                 const int nt = df2_->n_taps();
@@ -6201,7 +6413,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
 #endif
         }
     }
-    if (!tap_done && allow_df2_tap && df2_ && !rows_of_ && !in_step_ && !in_co_read_ && il < (int) df2_tap_slot_.size()) {
+    if (!tap_done && allow_df2_tap && df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && !in_co_read_ &&
+        il < (int) df2_tap_slot_.size()) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
             const int nt = df2_->n_taps();
@@ -6310,8 +6523,9 @@ bool Qwen4::can_fuse_draft() const {
     return true;
 #elif !defined(STRATA_GPU_SYCL)
     return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
-           ev_mega_verify_ != nullptr && full_snaps_ && all_cached() && !in_read_ && !split_ && opt_.batch == 0 &&
-           !basinkv_on() && !loop_on() && dflash2_draw_context().temperature <= 0.0f;
+           ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !tree_verify_active(opt_.window) &&
+           all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
+           dflash2_draw_context().temperature <= 0.0f;
 #else
     return false;
 #endif
@@ -6492,7 +6706,7 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         dmtp_win_pos0_ = pos0;
         dmtp_win_n_ = n;
     }
-    if (!df2_ || !df2_early_commit_ || in_read_ || df2_in_replay_ || df2_ring_dirty_ || n < 1 ||
+    if (!df2_ || !df2_early_commit_ || win_tree_verify_ || in_read_ || df2_in_replay_ || df2_ring_dirty_ || n < 1 ||
         n > DFlash2Drafter::kMaxRows)
         return;
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) return;
@@ -6860,6 +7074,223 @@ void Qwen4::on_burst_rollback() {
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool Qwen4::ro_verify_supported() const {
+    if (!ro_verify_en_ || s_dim_ != 128 || n_gdn_slots_ <= 0 || opt_.window <= 1 || opt_.window > 16) return false;
+    if (split_ || next_ || pass_ || opt_.batch != 0 || loop_on()) return false;
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il)) continue;
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.gdn && (!B.wqkv_gate.p || !B.beta_alpha.p)) return false;
+    }
+    return true;
+}
+
+bool Qwen4::ro_verify_active(int t) const {
+    return d_gdn_ro_ != nullptr && t >= 2 && t <= gdn_ro_max_rows_ && !rows_of_ && !in_read_ && !in_keep_replay_;
+}
+
+void Qwen4::alloc_ro_verify() {
+    if (!ro_verify_supported() || d_gdn_ro_ != nullptr) return;
+    gdn_ro_max_rows_ = std::min(opt_.window, 16);
+    h_gdn_ro_.clear();
+    h_gdn_ro_.reserve((size_t) n_gdn_slots_);
+
+    auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+    const size_t raw_f = up64((size_t) gdn_ro_max_rows_ * (size_t) conv_dim_);
+    const size_t qkv_f = up64((size_t) gdn_ro_max_rows_ * (size_t) conv_dim_);
+    const size_t ab_f = up64((size_t) gdn_ro_max_rows_ * (size_t) v_heads_);
+    const size_t per_layer_f = raw_f + qkv_f + 2 * ab_f;
+
+    int count = 0;
+    for (CacheSlot& S : slots_) {
+        if (runs(S.il) && blocks_[(size_t) S.il].gdn) ++count;
+    }
+    if (count <= 0) return;
+
+    gdn_ro_count_ = count;
+    const size_t total_bytes = (size_t) count * per_layer_f * sizeof(float);
+    gdn_ro_buf_ = (float*) dmalloc(total_bytes, "GDN read-only verify stash");
+
+    float* cur = gdn_ro_buf_;
+    for (CacheSlot& S : slots_) {
+        if (!runs(S.il) || !blocks_[(size_t) S.il].gdn) continue;
+        S.gdn_ro_idx = (int) h_gdn_ro_.size();
+        Q4GdnRoLayer rl{};
+        rl.past = S.past;
+        rl.state = S.s;
+        rl.raw_qkv = cur;
+        rl.qkv = cur + raw_f;
+        rl.alpha = cur + raw_f + qkv_f;
+        rl.beta = cur + raw_f + qkv_f + ab_f;
+        cur += per_layer_f;
+        h_gdn_ro_.push_back(rl);
+    }
+    d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(h_gdn_ro_.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
+    h2d(d_gdn_ro_, h_gdn_ro_.data(), h_gdn_ro_.size() * sizeof(Q4GdnRoLayer));
+
+    size_t ple_bytes = 0;
+    if (has_ple_ && runs(ple_layer_)) {
+        ple_bytes = (size_t) gdn_ro_max_rows_ * (size_t) hc_dim_ * sizeof(float);
+        ple_ro_in_ = (float*) dmalloc(ple_bytes, "PLE read-only verify stash");
+    }
+
+    const size_t old_snaps = (size_t) std::max(0, opt_.window - 2) * rec_n_ * sizeof(float);
+    std::fprintf(stderr,
+                 "strata-poly: qwen4: GDN read-only verify active (%d layers, max_rows=%d, %.1f MiB stash; "
+                 "up to %.0f MiB snapshots eliminated)\n",
+                 gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
+                 (double) old_snaps / 1048576.0);
+
+    // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
+    if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
+        d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
+        h_tree_pin_ = (PolyTreeSpec*) hmalloc(sizeof(PolyTreeSpec), "tree verify host PolyTreeSpec");
+        fill_linear_poly_tree(*h_tree_pin_, opt_.window);
+        h2d(d_tree_, h_tree_pin_, sizeof(PolyTreeSpec));
+
+        std::vector<Q4KvCompactLayer> kv_layers;
+        tree_dense_limit_ = INT64_MAX;
+        int qsa_idx = 0;
+        for (CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.gdn) continue;
+            Q4KvCompactLayer kl{};
+            if (nvfp4_kv()) {
+                kl.k_primary = S.k_nvfp4;
+                kl.v_primary = S.v_nvfp4;
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+                kl.k_primary = S.k_codes;
+                kl.v_primary = S.v_codes;
+                kl.k_aux = S.k_scales;
+                kl.v_aux = S.v_scales;
+                kl.k_q4 = S.k_q4;
+                kl.v_q4 = S.v_q4;
+            } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                kl.k_primary = S.k_codes;
+                kl.v_primary = S.v_codes;
+                kl.k_aux = S.k_scales;
+                kl.v_aux = S.v_scales;
+            } else {
+                kl.k_primary = S.keys;
+                kl.v_primary = S.vals;
+            }
+            kv_layers.push_back(kl);
+            if (B.idx_block > 0) {
+                S.qsa_ro_idx = qsa_idx++;
+                tree_dense_limit_ = std::min<int64_t>(tree_dense_limit_, qsa_dense_limit(B.idx_block));
+            }
+        }
+        kv_compact_count_ = (int) kv_layers.size();
+        if (kv_compact_count_ > 0) {
+            d_kv_compact_ = (Q4KvCompactLayer*) dmalloc(kv_layers.size() * sizeof(Q4KvCompactLayer), "KV compact table");
+            h2d(d_kv_compact_, kv_layers.data(), kv_layers.size() * sizeof(Q4KvCompactLayer));
+        }
+        qsa_ro_count_ = qsa_idx;
+        if (qsa_ro_count_ > 0 && idx_dim_ > 0) {
+            qsa_ro_kraw_ = (float*) dmalloc((size_t) qsa_ro_count_ * 8u * (size_t) idx_dim_ * sizeof(float),
+                                            "QSA tree idx_kraw stash");
+        }
+        if ((df2_ && df2_->tree_mode()) || (dmtp_ && dmtp_->tree_mode())) {
+            int64_t show_lim = std::min<int64_t>(tree_dense_limit_, qsa_sel_cap_);
+            if (idx_top_k_ > 0) show_lim = std::min<int64_t>(show_lim, idx_top_k_);
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: Lattice-DDTree B<=%d ready (temp=%.2f, decay=%.2f, width=%d, dense<=%lld%s)\n",
+                         opt_.window, tree_temp_, tree_decay_, tree_width_, (long long) show_lim,
+                         tree_force_ ? ", forced" : ", all-cached");
+        }
+    }
+}
+
+void Qwen4::commit_ro_verify(int n) {
+    if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
+    q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_);
+    if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
+        q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,
+                           nullptr, st_);
+    }
+}
+
+bool Qwen4::tree_verify_supported() const {
+    const bool has_drafter = (df2_ != nullptr && df2_->block_size() >= 3) ||
+                             (dmtp_ != nullptr && dmtp_->block_size() >= 4);
+    return tree_en_ && ro_verify_supported() && d_gdn_ro_ != nullptr && d_tree_ != nullptr && !basinkv_on() &&
+           kv_ring() == 0 && has_drafter;
+}
+
+bool Qwen4::tree_verify_active(int t) const {
+    if (!tree_verify_supported() || t < 2 || t > 8 || rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
+        return false;
+    if (!tree_force_ && !all_cached()) return false;
+    if (qsa_sel_cap_ <= 0) return false;
+    int64_t lim = std::min<int64_t>(tree_dense_limit_, qsa_sel_cap_);
+    if (idx_top_k_ > 0) lim = std::min<int64_t>(lim, idx_top_k_);
+    return pos_ + t <= lim;
+}
+
+const PolyTreeSpec* Qwen4::block_tree() const {
+    if (dflash2_draw_context().temperature > 0.0f) return nullptr;
+    const PolyTreeSpec* ts = nullptr;
+    if (dmtp_ && dmtp_->tree_mode()) ts = dmtp_->last_tree();
+    else if (df2_ && df2_->tree_mode()) ts = df2_->last_tree();
+    if (!ts || ts->is_linear || !tree_verify_active((int) ts->n)) return nullptr;
+    return ts;
+}
+
+void Qwen4::prepare_tree_verify(const PolyTreeSpec& tree) {
+    if (!d_tree_ || !h_tree_pin_) return;
+    *h_tree_pin_ = tree;
+    ck(cudaMemcpyAsync(d_tree_, h_tree_pin_, sizeof(PolyTreeSpec), cudaMemcpyHostToDevice, cs(st_)), "tree spec h2d");
+}
+
+void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
+    if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
+    q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_);
+    if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
+        q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,
+                           &path, st_);
+        auto& rg = ple_ring_[(size_t) bound_];
+        for (int step = 0; step < n; ++step) {
+            rg[(size_t) ((pos_ + step) & (kPleRing - 1))] = win_tok_[(int) path.idx[step]];
+        }
+    }
+    bool need_compact = false;
+    for (int i = 0; i < n; ++i) {
+        if ((int) path.idx[i] != i) {
+            need_compact = true;
+            break;
+        }
+    }
+    if (need_compact) {
+        if (d_kv_compact_ && kv_compact_count_ > 0) {
+            const int kv_mode = nvfp4_kv() ? 2 : (opt_.kv_format == KvFmt::kQ4_0 ? 3 : (opt_.kv_format == KvFmt::kQ8_0 ? 1 : 0));
+            q4_kv_compact_all_layers(d_kv_compact_, kv_compact_count_, kv_mode, n_kv_, head_dim_, kv_rs_, pos_, n,
+                                     path, st_);
+        }
+        if (df2_) {
+            q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
+        }
+        if (dmtp_) {
+            q4_compact_rows_f32(dmtp_->landing(), (size_t) dmtp_->n_taps() * (size_t) n_embd_, n, path, st_);
+        }
+        if (draft_ && draft_h_from_residual() && hn_) {
+            const size_t dh = (size_t) draft_h_floats();
+            q4_compact_rows_f32(hn_ + dh, dh, n, path, st_);
+        }
+    }
+    if (qsa_ro_kraw_ && qsa_ro_count_ > 0) {
+        const int64_t turn0 = turn(pos_);
+        for (CacheSlot& S : slots_) {
+            if (S.qsa_ro_idx < 0 || !runs(S.il) || S.il >= n_layer_) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (B.idx_block <= 0) continue;
+            float* kraw_src = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
+            if (need_compact) q4_compact_rows_f32(kraw_src, (size_t) idx_dim_, n, path, st_);
+            q4_idx_store_pool(kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool, idx_dim_, B.idx_block, n_rot_,
+                              theta_scale_, sections_, pos_, turn0, n, rms_eps_, st_, nullptr, nullptr);
+        }
+    }
+}
 void Qwen4::finish_fused_draft() {
     if (!df2_mega_inflight_ || !df2_) return;
     df2_mega_inflight_ = false;
@@ -6964,6 +7395,14 @@ void Qwen4::guess_block(int32_t token) {
         }
 
         // Step 2: Run single-graph DMTP block round conditioned on (T1, h_mtp) -> [T1, d1..d6] & [t1_prob, c1..c6]
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        {
+            const bool want_tree = tree_verify_active(dmtp_->block_size()) && dflash2_draw_context().temperature <= 0.0f;
+            if (want_tree != dmtp_->tree_mode()) {
+                dmtp_->set_tree_mode(want_tree, tree_temp_, tree_decay_, tree_width_);
+            }
+        }
+#endif
         int32_t toks[DmtpDrafter::kMaxDrafts] = {};
         float probs[DmtpDrafter::kMaxDrafts] = {};
         int got = 0;
@@ -6986,7 +7425,8 @@ void Qwen4::guess_block(int32_t token) {
 
         const int avail = std::min({room, got, DmtpDrafter::kMaxDrafts});
         int keep = avail;
-        if (dmtp_conf_cut_mode_ != 0 && dflash2_draw_context().temperature <= 0.0f)
+        const bool is_dmtp_tree = (dmtp_->tree_mode() && block_tree() != nullptr);
+        if (!is_dmtp_tree && dmtp_conf_cut_mode_ != 0 && dflash2_draw_context().temperature <= 0.0f)
             keep = dmtp_conf_adapt_.keep_count(probs, avail, avail);
         for (int i = 0; i < keep; ++i) {
             h_block_[i].token = toks[i];
@@ -7008,6 +7448,14 @@ void Qwen4::guess_block(int32_t token) {
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return;
     if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        const bool want_tree = tree_verify_active(nd + 1) && dflash2_draw_context().temperature <= 0.0f;
+        if (want_tree != df2_->tree_mode()) {
+            df2_->set_tree_mode(want_tree, tree_temp_, tree_decay_, tree_width_);
+        }
+    }
+#endif
 
     int n_new = 0;
     int64_t pos0 = pos_;
@@ -7046,7 +7494,7 @@ void Qwen4::output_rows(int first, int rows, float* h) {
             const int nt = dmtp_->n_taps();
             float* dst = dmtp_->landing() + (size_t) dmtp_l39_slot_ * (size_t) n_embd_;
             DmtpDrafter::tap_copy_rows(h, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, rows, st_);
-            if (dmtp_early_commit_) {
+            if (dmtp_early_commit_ && !win_tree_verify_) {
                 ck(cudaEventRecord((cudaEvent_t) ev_dmtp_tap_, cs(st_)), "ev_dmtp_tap");
                 std::string err;
                 if (dmtp_->commit_after(ev_dmtp_tap_, dmtp_->landing(), rows, dmtp_win_pos0_, err)) {
