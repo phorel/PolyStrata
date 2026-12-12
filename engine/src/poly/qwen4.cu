@@ -4635,7 +4635,8 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                 const char* v = std::getenv("STRATA_POLY_GR_MMA");
                 return !(v && v[0] == '0');
             }();
-            if (gr_mma_on && rows >= 3 && rows <= 8 && (n_embd % 16) == 0 && q4_device_sm80()) {
+            const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
+            if (((gr_mma_on && ov < 0) || ov == 3) && rows >= 3 && rows <= 8 && (n_embd % 16) == 0 && q4_device_sm80()) {
                 launch_pdl(q4_gr_up_q6k_mma_kernel, dim3(n_embd >> 4), dim3(128), 0, cs(stream),
                            (const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed, n_embd, hc, hc_lr, rows);
                 launched("q4_gr_up_q6k_mma");

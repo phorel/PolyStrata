@@ -2067,8 +2067,9 @@ void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
                         std::exit(1);
                     }
                 }
-                for (int fmode : {1, 2}) {
+                for (int fmode : {1, 2, 3}) {
                     if (fmode == 2 && (wt == 12 || wt == 13)) continue;
+                    if (fmode == 3 && (wt != 14 || rows < 3)) continue;
                     q4_gr_fast_override(fmode);
                     if (!q4_gr_up_gate_mean_quant(wt, dw, d_loq_fast, d_lo_fast, d_xn, d_mix_fast, d_mixq_fast, nullptr,
                                                   n_embd, hc, hc_lr, rows, st)) {
@@ -2088,7 +2089,7 @@ void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
                                      fmode, wt, hc_lr, rows, max_diff(mr, mf));
                         std::exit(1);
                     }
-                    if (has_old) {
+                    if (has_old && fmode != 3) {
                         std::vector<float> mo((size_t) rows * n_embd);
                         std::vector<uint8_t> qo(mxq_b);
                         ck(cudaMemcpy(mo.data(), d_mix_old, mo.size() * 4, cudaMemcpyDeviceToHost), "c");
