@@ -39488,7 +39488,7 @@
    "last_date": "2026-12-12",
    "status": "default",
    "owner": "poly",
-   "note": "Auto VRAM reserve floor in MiB on <=10 GiB Windows WDDM CUDA GPUs (default 320 MiB, packs ~250 more routed experts on 8 GB cards while staying <=7.10 GiB peak; override via --vram-reserve-mib).",
+   "note": "Auto VRAM reserve floor in MiB on <=10 GiB Windows WDDM CUDA GPUs (default 384 MiB, packs ~130 more routed experts on 8 GB cards without WDDM paging; override via --vram-reserve-mib).",
    "retire_after": "",
    "retired_in": ""
   },
