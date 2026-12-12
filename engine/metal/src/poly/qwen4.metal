@@ -3647,3 +3647,525 @@ Q4_GR_FUSED_UP_INST(q6_K, 14)
 Q4_GR_FUSED_UP_INST(bf16, 30)
 Q4_GR_FUSED_UP_INST(f16,  1)
 #undef Q4_GR_FUSED_UP_INST
+
+// ============================================================================
+// Track 2 RO-GDN Verify & Lattice-DDTree (B <= 8) Native Metal Kernels
+// ============================================================================
+
+struct MetalPolyTreeSpec {
+    char   n;
+    char   is_linear;
+    char   _pad[6];
+    char   parent[8];
+    char   depth[8];
+    char   branch_slot[8];
+    ushort mask[8];
+    char   anc[8][8];
+    char   gdn_anc[8][3];
+    char   ple_anc[8][3];
+};
+
+struct MetalGdnRoLayer {
+    device float* past;
+    device float* state;
+    device float* raw_qkv;
+    device float* qkv;
+    device float* alpha;
+    device float* beta;
+};
+
+struct MetalKvCompactLayer {
+    device void* k_primary;
+    device void* v_primary;
+    device void* k_aux;
+    device void* v_aux;
+    device void* k_q4;
+    device void* v_q4;
+};
+
+static inline int q4_path_at(ulong lo, ulong hi, int step) {
+    const ulong w = (step < 8) ? lo : hi;
+    const uint sh = uint((step & 7) * 8);
+    return int(char((w >> sh) & 0xFFul));
+}
+
+kernel void q4_ple_conv_res_ro_kernel(constant Q4Args& a [[buffer(0)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    const int channels = a.n[0], conv_k = a.n[1], dil = a.n[2], rows = a.n[3];
+    const int c = int(gid);
+    if (c >= channels) return;
+    device const float* conv_in = static_cast<device const float*>(a.p[0]);
+    device const float* gated   = static_cast<device const float*>(a.p[1]);
+    device const float* w_conv  = static_cast<device const float*>(a.p[2]);
+    device const float* hist    = static_cast<device const float*>(a.p[3]);
+    device float* ro_in         = static_cast<device float*>(a.p[4]);
+    device float* hidden        = static_cast<device float*>(a.p[5]);
+
+    const int hlen = (conv_k - 1) * dil;
+    float h[16];
+    device const float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    device const float* wc = w_conv + ulong(c) * ulong(conv_k);
+
+    for (int t = 0; t < rows; ++t) {
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float x_cur = conv_in[idx];
+        ro_in[idx] = x_cur;
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) sum = fma(h[k * dil], wc[k], sum);
+        sum = fma(x_cur, wc[conv_k - 1], sum);
+        const float act = sum * q4_sig(sum);
+        hidden[idx] += gated[idx] + act;
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = x_cur;
+    }
+}
+
+kernel void q4_ple_conv_res_ro_tree_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint gid [[thread_position_in_grid]]) {
+    const int channels = a.n[0], conv_k = a.n[1], dil = a.n[2], rows = a.n[3];
+    const int c = int(gid);
+    if (c >= channels) return;
+    device const float* conv_in = static_cast<device const float*>(a.p[0]);
+    device const float* gated   = static_cast<device const float*>(a.p[1]);
+    device const float* w_conv  = static_cast<device const float*>(a.p[2]);
+    device const float* hist    = static_cast<device const float*>(a.p[3]);
+    device float* ro_in         = static_cast<device float*>(a.p[4]);
+    device float* hidden        = static_cast<device float*>(a.p[5]);
+    device const MetalPolyTreeSpec* d_tree = static_cast<device const MetalPolyTreeSpec*>(a.p[6]);
+
+    const int hlen = (conv_k - 1) * dil;
+    float h[16];
+    float xv[8];
+    device const float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int t = 0; t < rows; ++t) {
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float x_cur = conv_in[idx];
+        xv[t] = x_cur;
+        ro_in[idx] = x_cur;
+    }
+    device const float* wc = w_conv + ulong(c) * ulong(conv_k);
+    for (int t = 0; t < rows; ++t) {
+        const int dep = int(d_tree->depth[t]);
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) {
+            const int lag = (conv_k - 1 - k) * dil;
+            const float tap = (dep >= lag) ? xv[int(d_tree->anc[t][dep - lag])] : h[hlen + dep - lag];
+            sum = fma(tap, wc[k], sum);
+        }
+        sum = fma(xv[t], wc[conv_k - 1], sum);
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float act = sum * q4_sig(sum);
+        hidden[idx] += gated[idx] + act;
+    }
+}
+
+kernel void q4_ple_hist_commit_kernel(constant Q4Args& a [[buffer(0)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    const int channels = a.n[0], hlen = a.n[1], n_keep = a.n[2], use_path = a.n[3];
+    const int c = int(gid);
+    if (c >= channels) return;
+    device const float* ro_in = static_cast<device const float*>(a.p[0]);
+    device float* hist        = static_cast<device float*>(a.p[1]);
+    float h[16];
+    device float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = ro_in[ulong(row) * ulong(channels) + ulong(c)];
+    }
+    for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+}
+
+kernel void q4_tree_build_dense_sel_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint b [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    device const MetalPolyTreeSpec* d_tree = static_cast<device const MetalPolyTreeSpec*>(a.p[0]);
+    device int* sel_ids                    = static_cast<device int*>(a.p[1]);
+    device int* sel_count                  = static_cast<device int*>(a.p[2]);
+    device const long* at                  = static_cast<device const long*>(a.p[3]);
+    const int sel_cap = a.n[0];
+    const int p0 = int(at ? at[0] : a.pos);
+    device int* dst = sel_ids + ulong(b) * ulong(sel_cap);
+    for (int k = int(tid); k < p0; k += 256) dst[k] = k;
+    const int dep = int(d_tree->depth[b]);
+    if (int(tid) <= dep) dst[p0 + int(tid)] = p0 + int(d_tree->anc[b][tid]);
+    if (tid == 0u) sel_count[b] = p0 + dep + 1;
+}
+
+kernel void q4_kv_compact_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
+                                            uint2 gid [[thread_position_in_grid]]) {
+    device const MetalKvCompactLayer* layers = static_cast<device const MetalKvCompactLayer*>(a.p[0]);
+    const MetalKvCompactLayer L = layers[gid.y];
+    const int kv_mode = a.n[0], n_kv = a.n[1], head_dim = a.n[2], n_keep = a.n[3];
+    const ulong tid = ulong(gid.x);
+    const ulong stride = ulong(n_kv) * ulong(head_dim);
+    const long pos0 = a.pos;
+
+    if (kv_mode == 0) {
+        if (tid >= stride) return;
+        device ushort* kp = static_cast<device ushort*>(L.k_primary);
+        device ushort* vp = static_cast<device ushort*>(L.v_primary);
+        for (int step = 1; step < n_keep; ++step) {
+            const int src = q4_path_at(a.stride, a.kv_rs, step);
+            if (src == step) continue;
+            kp[ulong(pos0 + step) * stride + tid] = kp[ulong(pos0 + src) * stride + tid];
+            vp[ulong(pos0 + step) * stride + tid] = vp[ulong(pos0 + src) * stride + tid];
+        }
+    } else if (kv_mode == 1 || kv_mode == 3) {
+        const ulong cs = a.v_rs ? a.v_rs : stride;
+        const ulong ss = cs >> 5u;
+        const ulong nb = stride >> 5u;
+        if (tid < stride) {
+            device char* kc = static_cast<device char*>(L.k_primary);
+            device char* vc = static_cast<device char*>(L.v_primary);
+            for (int step = 1; step < n_keep; ++step) {
+                const int src = q4_path_at(a.stride, a.kv_rs, step);
+                if (src == step) continue;
+                kc[ulong(pos0 + step) * cs + tid] = kc[ulong(pos0 + src) * cs + tid];
+                vc[ulong(pos0 + step) * cs + tid] = vc[ulong(pos0 + src) * cs + tid];
+            }
+        }
+        if (tid < nb) {
+            device ushort* ks = static_cast<device ushort*>(L.k_aux);
+            device ushort* vs = static_cast<device ushort*>(L.v_aux);
+            for (int step = 1; step < n_keep; ++step) {
+                const int src = q4_path_at(a.stride, a.kv_rs, step);
+                if (src == step) continue;
+                ks[ulong(pos0 + step) * ss + tid] = ks[ulong(pos0 + src) * ss + tid];
+                vs[ulong(pos0 + step) * ss + tid] = vs[ulong(pos0 + src) * ss + tid];
+            }
+            if (kv_mode == 3 && L.k_q4 && L.v_q4) {
+                device uchar* kq = static_cast<device uchar*>(L.k_q4);
+                device uchar* vq = static_cast<device uchar*>(L.v_q4);
+                for (int step = 1; step < n_keep; ++step) {
+                    const int src = q4_path_at(a.stride, a.kv_rs, step);
+                    if (src == step) continue;
+                    const ulong dst_off = (ulong(pos0 + step) * nb + tid) * 18ul;
+                    const ulong src_off = (ulong(pos0 + src) * nb + tid) * 18ul;
+                    for (ulong b = 0; b < 18ul; ++b) {
+                        kq[dst_off + b] = kq[src_off + b];
+                        vq[dst_off + b] = vq[src_off + b];
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void q4_compact_rows_f32_kernel(constant Q4Args& a [[buffer(0)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    const ulong row_floats = a.v_rs;
+    const ulong i = ulong(gid);
+    if (i >= row_floats) return;
+    const int n_keep = a.n[0];
+    device float* buf = static_cast<device float*>(a.p[0]);
+    for (int step = 1; step < n_keep; ++step) {
+        const int src = q4_path_at(a.stride, a.kv_rs, step);
+        if (src == step) continue;
+        buf[ulong(step) * row_floats + i] = buf[ulong(src) * row_floats + i];
+    }
+}
+
+kernel void q4_gdn_conv_l2_gates_ro_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint b [[threadgroup_position_in_grid]],
+                                           uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.n[0], k_heads = a.n[1], v_heads = a.n[2], rows = a.n[3];
+    const float eps = a.f[0];
+    const int conv_heads = 2 * k_heads + v_heads;
+    device const float* qkv_gate   = static_cast<device const float*>(a.p[0]);
+    device const float* beta_alpha = static_cast<device const float*>(a.p[1]);
+    device const float* conv_w     = static_cast<device const float*>(a.p[2]);
+    device const float* past       = static_cast<device const float*>(a.p[3]);
+    device float* ro_raw_qkv       = static_cast<device float*>(a.p[4]);
+    device float* qkv_out          = static_cast<device float*>(a.p[5]);
+    device float* alpha_out        = static_cast<device float*>(a.p[6]);
+    device float* beta_out         = static_cast<device float*>(a.p[7]);
+    device const float* dt         = static_cast<device const float*>(a.p[8]);
+    device const float* av         = static_cast<device const float*>(a.p[9]);
+
+    if (int(b) == conv_heads) {
+        const int total = rows * v_heads;
+        for (int at = int(d); at < total; at += 128) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * av[h]);
+            beta_out[at] = q4_sig(raw_b);
+        }
+        return;
+    }
+
+    threadgroup float part[4];
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = int(b) * s_dim + int(d);
+    const bool is_q = (int(b) < k_heads);
+    const bool is_qk = (int(b) < 2 * k_heads);
+    const float q_scale = 1.0f / sqrt(float(s_dim));
+
+    device const float* wc = conv_w + ulong(c) * 4ul;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    device const float* st = past + ulong(c) * 3ul;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < rows; ++t) {
+        const float v = qkv_gate[ulong(t) * qg_stride + ulong(c)];
+        ro_raw_qkv[ulong(t) * ulong(conv_dim) + ulong(c)] = v;
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1; s1 = s2; s2 = v;
+        float y = sum * q4_sig(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part, d);
+            y = y / sqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[ulong(t) * ulong(conv_dim) + ulong(c)] = y;
+    }
+}
+
+kernel void q4_gdn_state_reg_ro_128_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint bx [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    const int dim = a.n[0], n_head = a.n[1], k_heads = a.n[2], rows = a.n[3];
+    device const float* qkv   = static_cast<device const float*>(a.p[0]);
+    device const float* decay = static_cast<device const float*>(a.p[1]);
+    device const float* share = static_cast<device const float*>(a.p[2]);
+    device const float* s     = static_cast<device const float*>(a.p[3]);
+    device float* out         = static_cast<device float*>(a.p[4]);
+
+    const int per_head = dim / 4;
+    const int h = int(bx) / per_head, hk = h % k_heads;
+    const int j = (int(bx) % per_head) * 4 + int(tid >> 5u);
+    const int lane = int(tid & 31u);
+    if (j >= dim) return;
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    device const float* col = s + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+
+    for (int row = 0; row < rows; ++row) {
+        device const float* x = qkv + ulong(row) * row_n;
+        float qa[4], ka[4];
+        for (int k = 0; k < 4; ++k) {
+            qa[k] = x[ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+            ka[k] = x[keys + ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+        }
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = share[ulong(row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float nv = fma(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fma(nv, qa[k], o);
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
+    }
+}
+
+kernel void q4_gdn_commit_all_layers_128_kernel(constant Q4Args& a [[buffer(0)]],
+                                                uint2 tg [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    device const MetalGdnRoLayer* layers = static_cast<device const MetalGdnRoLayer*>(a.p[0]);
+    const MetalGdnRoLayer info = layers[tg.y];
+    const int dim = a.n[0], n_head = a.n[1], k_heads = a.n[2], n_keep = a.n[3];
+    const int state_blocks = a.n[4], use_path = a.n[5];
+    const int bx = int(tg.x);
+
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * dim;
+        const int cb = bx - state_blocks;
+        if (cb >= conv_heads) return;
+        const int c = cb * dim + int(tid);
+        device float* st = info.past + ulong(c) * 3ul;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
+            const float v = info.raw_qkv[ulong(row) * ulong(conv_dim) + ulong(c)];
+            s0 = s1; s1 = s2; s2 = v;
+        }
+        st[0] = s0; st[1] = s1; st[2] = s2;
+        return;
+    }
+
+    const int per_head = dim / 4;
+    const int h = bx / per_head, hk = h % k_heads;
+    const int j = (bx % per_head) * 4 + int(tid >> 5u);
+    const int lane = int(tid & 31u);
+    if (j >= dim) return;
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    device float* col = info.state + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
+        device const float* x = info.qkv + ulong(row) * row_n;
+        float ka[4];
+        for (int k = 0; k < 4; ++k) ka[k] = x[keys + ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = info.alpha[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = info.beta[ulong(row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+        for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
+    }
+    for (int k = 0; k < 4; ++k) col[lane + k * 32] = c[k];
+}
+
+kernel void q4_gdn_conv_l2_gates_ro_tree_kernel(constant Q4Args& a [[buffer(0)]],
+                                                uint b [[threadgroup_position_in_grid]],
+                                                uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.n[0], k_heads = a.n[1], v_heads = a.n[2], rows = a.n[3];
+    const float eps = a.f[0];
+    const int conv_heads = 2 * k_heads + v_heads;
+    device const float* qkv_gate   = static_cast<device const float*>(a.p[0]);
+    device const float* beta_alpha = static_cast<device const float*>(a.p[1]);
+    device const float* conv_w     = static_cast<device const float*>(a.p[2]);
+    device const float* past       = static_cast<device const float*>(a.p[3]);
+    device float* ro_raw_qkv       = static_cast<device float*>(a.p[4]);
+    device float* qkv_out          = static_cast<device float*>(a.p[5]);
+    device float* alpha_out        = static_cast<device float*>(a.p[6]);
+    device float* beta_out         = static_cast<device float*>(a.p[7]);
+    device const float* dt         = static_cast<device const float*>(a.p[8]);
+    device const float* av         = static_cast<device const float*>(a.p[9]);
+    device const MetalPolyTreeSpec* d_tree = static_cast<device const MetalPolyTreeSpec*>(a.p[10]);
+
+    if (int(b) == conv_heads) {
+        const int total = rows * v_heads;
+        for (int at = int(d); at < total; at += 128) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * av[h]);
+            beta_out[at] = q4_sig(raw_b);
+        }
+        return;
+    }
+
+    threadgroup float part[4];
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = int(b) * s_dim + int(d);
+    const bool is_q = (int(b) < k_heads);
+    const bool is_qk = (int(b) < 2 * k_heads);
+    const float q_scale = 1.0f / sqrt(float(s_dim));
+
+    device const float* wc = conv_w + ulong(c) * 4ul;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    device const float* st = past + ulong(c) * 3ul;
+    const float st0 = st[0], st1 = st[1], st2 = st[2];
+
+    float vr[8];
+    for (int t = 0; t < rows; ++t) {
+        const float v = qkv_gate[ulong(t) * qg_stride + ulong(c)];
+        vr[t] = v;
+        ro_raw_qkv[ulong(t) * ulong(conv_dim) + ulong(c)] = v;
+    }
+
+    for (int t = 0; t < rows; ++t) {
+        const int a0 = int(d_tree->gdn_anc[t][0]);
+        const int a1 = int(d_tree->gdn_anc[t][1]);
+        const int a2 = int(d_tree->gdn_anc[t][2]);
+        const float x0 = (a0 >= 0) ? vr[a0] : (a0 == -3 ? st0 : (a0 == -2 ? st1 : st2));
+        const float x1 = (a1 >= 0) ? vr[a1] : (a1 == -2 ? st1 : st2);
+        const float x2 = (a2 >= 0) ? vr[a2] : st2;
+        const float sum = x0 * w0 + x1 * w1 + x2 * w2 + vr[t] * w3;
+        float y = sum * q4_sig(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part, d);
+            y = y / sqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[ulong(t) * ulong(conv_dim) + ulong(c)] = y;
+    }
+}
+
+kernel void q4_gdn_state_reg_ro_tree_128_kernel(constant Q4Args& a [[buffer(0)]],
+                                                uint bx [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_branch_c[3][4][128];
+    const int dim = a.n[0], n_head = a.n[1], k_heads = a.n[2], rows = a.n[3];
+    device const float* qkv   = static_cast<device const float*>(a.p[0]);
+    device const float* decay = static_cast<device const float*>(a.p[1]);
+    device const float* share = static_cast<device const float*>(a.p[2]);
+    device const float* s     = static_cast<device const float*>(a.p[3]);
+    device float* out         = static_cast<device float*>(a.p[4]);
+    device const MetalPolyTreeSpec* d_tree = static_cast<device const MetalPolyTreeSpec*>(a.p[5]);
+
+    const int per_head = dim / 4;
+    const int h = int(bx) / per_head, hk = h % k_heads;
+    const int j = (int(bx) % per_head) * 4 + int(tid >> 5u);
+    const int lane = int(tid & 31u);
+    if (j >= dim) return;
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    device const float* col = s + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+
+    const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
+    for (int row = 0; row < rows; ++row) {
+        if (is_tree && row > 0) {
+            const int par = int(d_tree->parent[row]);
+            if (par != row - 1) {
+                const int slot = int(d_tree->branch_slot[par]);
+                for (int k = 0; k < 4; ++k) c[k] = s_branch_c[slot][k][tid];
+            }
+        }
+        device const float* x = qkv + ulong(row) * row_n;
+        float qa[4], ka[4];
+        for (int k = 0; k < 4; ++k) {
+            qa[k] = x[ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+            ka[k] = x[keys + ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+        }
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = share[ulong(row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float nv = fma(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fma(nv, qa[k], o);
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
+        if (is_tree) {
+            const int bslot = int(d_tree->branch_slot[row]);
+            if (bslot >= 0) {
+                for (int k = 0; k < 4; ++k) s_branch_c[bslot][k][tid] = c[k];
+            }
+        }
+    }
+}

@@ -19875,17 +19875,22 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
 #endif
 }
 
-bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse) {
+bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
+                                   const PolyTreeSpec* tree) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
     (void) picks;
     (void) want_fuse;
+    (void) tree;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
     if (!full_graph_enabled() || next_ || pass_ || block_pass_ || !opt_.graphs || !can_record(t) || opt_.dump ||
         prompt_scratch_ || !all_cached() || bell_on(t) || !window_full_graph_ready()) {
+        return false;
+    }
+    if (tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
         return false;
     }
     for (int i = 0; i < t; ++i) {
@@ -19920,17 +19925,21 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (L.card != 1) return false;
     }
 
+    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
     struct WinFlags {
         bool& win;
+        bool& ro;
         unsigned& bits;
         ~WinFlags() {
             win = false;
+            ro = false;
             bits = 0;
         }
-    } win_flags{windowed_, snap_bits_};
+    } win_flags{windowed_, ro_verify_, snap_bits_};
     windowed_ = true;
-    snap_bits_ = snap_tokens(t);
-    snap_at_ = snap_;
+    ro_verify_ = use_ro;
+    snap_bits_ = use_ro ? 0u : snap_tokens(t);
+    snap_at_ = use_ro ? nullptr : snap_;
 
     const void* h_extra = nullptr;
     void* d_extra = nullptr;
@@ -20037,6 +20046,9 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full window graph");
     }
     std::copy(tokens, tokens + t, win_tok_);
+    win_ro_verify_ = use_ro;
+    win_tree_verify_ = false;
+    if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
     picks_ = picks;
     if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
@@ -20935,7 +20947,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     }
     OnCard here(device_, split_);
     end_read();
-    if (try_window_full_graph(tokens, t, picks, want_fuse)) return;
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree)) return;
     full_graph_synced_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
     const bool timed = t > 1 && !card_routes() && !bell_on(t);

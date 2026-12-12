@@ -1441,7 +1441,7 @@ protected:
     void plan_ahead(Layer& L, int il);
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks);
-    bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse);
+    bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);

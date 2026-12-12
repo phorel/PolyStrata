@@ -80,7 +80,7 @@ kernel void poly_rope(constant Args& a [[buffer(0)]],uint head [[threadgroup_pos
     for(int i=lane;i<a.dim;i+=32) { float v=x[i];sum+=v*v; }
     float inv=rsqrt(simd_sum(sum)/a.dim+a.eps);
     int token=head/a.heads,half_rot=a.rot/2;
-    long own=(a.p[5]?*static_cast<device long*>(a.p[5]):a.pos)+token;
+    long own=(a.p[5]?(a.kind?static_cast<device long*>(a.p[5])[2*token]:(*static_cast<device long*>(a.p[5])+token)):(a.pos+token));
     for(int i=lane;i<a.dim;i+=32) {
         float value=x[i]*inv*(w?w[i]:1.0f);
         if(i<a.rot) {

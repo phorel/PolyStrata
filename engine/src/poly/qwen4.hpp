@@ -73,6 +73,8 @@ protected:
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
+#endif
+#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
@@ -823,6 +825,7 @@ private:
     bool df2_mega_inflight_ = false;
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
+#endif
 #if !defined(STRATA_GPU_SYCL)
     bool ro_verify_en_ = true;
     int gdn_ro_count_ = 0;
@@ -843,7 +846,6 @@ private:
     int kv_compact_count_ = 0;
     float* qsa_ro_kraw_ = nullptr;
     int qsa_ro_count_ = 0;
-#endif
 #endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;

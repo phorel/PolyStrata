@@ -510,6 +510,12 @@ struct DmtpDrafter::Impl {
     int32_t* m_out_q_ids = nullptr;
     float* h_out_q_p = nullptr;
     float* m_out_q_p = nullptr;
+    bool tree_on = false;
+    float tree_temp = 1.0f;
+    float tree_decay = 0.96f;
+    int tree_max_width = 4;
+    PolyTreeSpec* h_tree = nullptr;
+    PolyTreeSpec* d_tree = nullptr;
 
     // Captured Metal ICB graph
     cudaGraphExec_t draft_graph = nullptr;
@@ -1255,18 +1261,40 @@ struct DmtpDrafter::Impl {
             a.n[1] = Dn;
             const size_t cb_bytes = cb_q4 ? (size_t(cfg.vocab_size) * size_t(cfg.selector_rank >> 5) * 18u)
                                           : (size_t(cfg.vocab_size) * size_t(cfg.selector_rank) * 2u);
-            const gpu::metal::Access acc[11] = {
-                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R,
-                gpu::metal::Access::W, gpu::metal::Access::W};
-            const size_t sz[11] = {
-                size_t(Dn) * size_t(cfg.selector_rank) * 4u, size_t(Dn) * size_t(kTopK) * 4u,
-                size_t(Dn) * size_t(kTopK) * 4u, cb_bytes, cb_bytes, 4u,
-                size_t(Dn) * 4u, size_t(Dn) * 4u, 20u,
-                size_t(kMaxDrafts) * size_t(kTopK) * 4u, size_t(kMaxDrafts) * size_t(kTopK) * 4u};
-            run_dmtp(cb_q4 ? "dmtp_select_q4" : "dmtp_select_bf16", a, st, {1, 1, 1}, 256,
-                     {a.p, 11, true, nullptr, acc, sz});
+            if (tree_on && d_tree) {
+                a.p[11] = d_tree;
+                a.p[12] = d_tok;
+                a.n[2] = tree_max_width;
+                a.f[0] = tree_temp;
+                a.f[1] = tree_decay;
+                const gpu::metal::Access acc[13] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R,
+                    gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+                    gpu::metal::Access::R};
+                const size_t sz[13] = {
+                    size_t(Dn) * size_t(cfg.selector_rank) * 4u, size_t(Dn) * size_t(kTopK) * 4u,
+                    size_t(Dn) * size_t(kTopK) * 4u, cb_bytes, cb_bytes, 4u,
+                    size_t(Dn) * 4u, size_t(Dn) * 4u, 20u,
+                    size_t(kMaxDrafts) * size_t(kTopK) * 4u, size_t(kMaxDrafts) * size_t(kTopK) * 4u,
+                    sizeof(PolyTreeSpec), 4u};
+                run_dmtp(cb_q4 ? "dmtp_select_tree_q4" : "dmtp_select_tree_bf16", a, st, {1, 1, 1}, 256,
+                         {a.p, 13, true, nullptr, acc, sz});
+            } else {
+                const gpu::metal::Access acc[11] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R,
+                    gpu::metal::Access::W, gpu::metal::Access::W};
+                const size_t sz[11] = {
+                    size_t(Dn) * size_t(cfg.selector_rank) * 4u, size_t(Dn) * size_t(kTopK) * 4u,
+                    size_t(Dn) * size_t(kTopK) * 4u, cb_bytes, cb_bytes, 4u,
+                    size_t(Dn) * 4u, size_t(Dn) * 4u, 20u,
+                    size_t(kMaxDrafts) * size_t(kTopK) * 4u, size_t(kMaxDrafts) * size_t(kTopK) * 4u};
+                run_dmtp(cb_q4 ? "dmtp_select_q4" : "dmtp_select_bf16", a, st, {1, 1, 1}, 256,
+                         {a.p, 11, true, nullptr, acc, sz});
+            }
         }
     }
 
@@ -1945,9 +1973,11 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         !map_buf(16 * sizeof(float), (void**) &impl->h_out_conf, (void**) &impl->m_out_conf) ||
         !map_buf(size_t(kMaxDrafts) * kTopK * sizeof(int32_t), (void**) &impl->h_out_q_ids, (void**) &impl->m_out_q_ids) ||
         !map_buf(size_t(kMaxDrafts) * kTopK * sizeof(float), (void**) &impl->h_out_q_p, (void**) &impl->m_out_q_p) ||
-        !map_buf(size_t(2) * size_t(N) * sizeof(float), (void**) &impl->h_emb_pair, (void**) &impl->m_emb_pair)) {
+        !map_buf(size_t(2) * size_t(N) * sizeof(float), (void**) &impl->h_emb_pair, (void**) &impl->m_emb_pair) ||
+        !map_buf(sizeof(PolyTreeSpec), (void**) &impl->h_tree, (void**) &impl->d_tree)) {
         return false;
     }
+    fill_linear_poly_tree(*impl->h_tree, C.block_size);
 
     impl->loaded = true;
     impl_ = impl.release();
@@ -2294,6 +2324,28 @@ void DmtpDrafter::set_graphs_enabled(bool on) {
         impl_->drop_graphs();
         impl_->graphs_on = on;
     }
+}
+
+void DmtpDrafter::set_tree_mode(bool on, float temp, float depth_decay, int max_width) {
+    if (!impl_) return;
+    temp = std::clamp(temp, 0.05f, 4.0f);
+    depth_decay = std::clamp(depth_decay, 0.50f, 1.0f);
+    max_width = std::clamp(max_width, 1, 6);
+    if (impl_->tree_on == on && impl_->tree_temp == temp && impl_->tree_decay == depth_decay &&
+        impl_->tree_max_width == max_width)
+        return;
+    if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+    impl_->drop_graphs();
+    impl_->tree_on = on;
+    impl_->tree_temp = temp;
+    impl_->tree_decay = depth_decay;
+    impl_->tree_max_width = max_width;
+}
+
+bool DmtpDrafter::tree_mode() const { return impl_ && impl_->tree_on; }
+
+const PolyTreeSpec* DmtpDrafter::last_tree() const {
+    return (impl_ && impl_->tree_on && impl_->h_tree) ? impl_->h_tree : nullptr;
 }
 
 bool DmtpDrafter::loaded() const { return impl_ && impl_->loaded; }

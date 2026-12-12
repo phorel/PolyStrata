@@ -94,7 +94,7 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
 /// Commit row mapping for read-only verify (linear 0..n_keep-1 when path==nullptr, or tree path idx[0..n_keep-1]).
 using Q4CommitPath = PolyCommitPath;
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
 /// Per-layer read-only GDN verify descriptor (zero writes to live past/state during verify).
 struct Q4GdnRoLayer {
     float* past;      ///< [conv_dim * 3] live conv state
@@ -142,7 +142,7 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
 /// In-place forward row compaction: dst[step] = src[path.idx[step]] for step = 1..n_keep-1 (safe since idx[step] >= step).
 void q4_compact_rows_f32(float* buf, size_t row_floats, int n_keep, Q4CommitPath path, void* stream);
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// Pre-capture dynamic SMEM opt-in for QSA v3 verify_attn kernels on Blackwell sm_120+.
 void q4_qsa_v3_warmup(int dev);
 #endif
@@ -259,7 +259,7 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          size_t stride = 0, unsigned snaps = 0,
                          int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
 /// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
 /// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
 void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
