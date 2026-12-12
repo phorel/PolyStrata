@@ -4366,10 +4366,21 @@ void Engine::fill_expert_cache() {
 #endif
                    default_reserve_mib(total_b, ram_tight_);
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    // On <= 10 GiB Windows WDDM GPUs (e.g. 8 GB RTX 5060 Laptop), enforce >= 512 MiB auto reserve floor (Basalt #1461)
-    // so peak WDDM VRAM stays safely below the 7.1 GiB spillover cliff even with graphs + DFlash2 + pinned mirror.
-    if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30))
-        reserve_mib_ = std::max(reserve_mib_, 512);
+    // On <= 10 GiB Windows WDDM GPUs (e.g. 8 GB RTX 5060 Laptop), enforce an auto reserve floor below DXGI budget.
+    // With GDN read-only verify (eliminating 379 MiB of snapshots) and post_cache_vram_breakdown() adding graphs+draft
+    // explicitly (+80 MiB), a 320 MiB base floor leaves ~330-350 MiB free VRAM at runtime (peak <= 7.0 GiB WDDM) while
+    // unlocking +170..+200 additional GPU-resident experts over the legacy 512 MiB floor.
+    if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30)) {
+        static const int wddm_floor = [] {
+            const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
+            if (v && *v) {
+                const int n = std::atoi(v);
+                if (n >= 128 && n <= 1024) return n;
+            }
+            return 320;
+        }();
+        reserve_mib_ = std::max(reserve_mib_, wddm_floor);
+    }
 #endif
     size_t reserve = size_t(reserve_mib_) << 20;
     const PostCacheVramBreakdown pc_bd = expert_cap_ < 0 ? post_cache_vram_breakdown() : PostCacheVramBreakdown{};
