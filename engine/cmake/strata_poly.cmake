@@ -346,6 +346,28 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
   endmacro()
 
+  # Pin the host libstdc++ (#671).  When nvcc's host compiler differs from CMAKE_CXX_COMPILER, CMake's CUDA module
+  # can put that compiler's lib dir on the link path, so -lstdc++ binds to a libstdc++ lacking the CXXABI symbols the
+  # CMAKE_CXX_COMPILER objects reference; linking the CXX compiler's own libstdc++ by full path pins the right one.
+  set(_strata_host_libstdcxx "")
+  if(NOT WIN32 AND NOT APPLE AND
+     (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang") AND
+     NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    execute_process(
+      COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so
+      OUTPUT_VARIABLE _strata_libstdcxx_so
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _strata_libstdcxx_rc)
+    if(_strata_libstdcxx_rc EQUAL 0 AND EXISTS "${_strata_libstdcxx_so}")
+      set(_strata_host_libstdcxx "${_strata_libstdcxx_so}")
+    else()
+      message(WARNING "Could not locate libstdc++ using ${CMAKE_CXX_COMPILER}; linking with the default resolution")
+    endif()
+  endif()
+  if(_strata_host_libstdcxx)
+    target_link_libraries(strata_poly_mmq PUBLIC "${_strata_host_libstdcxx}")
+  endif()
+
   if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
