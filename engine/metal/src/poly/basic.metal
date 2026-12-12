@@ -791,6 +791,22 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
             pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
         }
     }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, a.experts) instead of leaving `g_at == a.experts`.
+    // Clamp +INFINITY logits under gate == 4 to FLT_MAX so softmax exp(mine - mx_c) produces 1.0 instead of 0/NaN.
+    // Finite scores are untouched, keeping the normal path bit-identical.
+#pragma clang loop unroll(full)
+    for (int k = 0; k < PER; ++k) {
+        const int e = int(tid) + 256 * k;
+        if (e < a.experts) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = a.gate == 4 ? -INFINITY : 0.0f;
+            } else if (a.gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < a.used; ++j) {
@@ -820,7 +836,9 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
             }
         }
         if (g_at >= a.experts) {
-            g_at = a.experts;
+            g_at = j < a.experts ? j : 0;
+            g_pw = a.gate == 4 ? -INFINITY : 0.0f;
+        } else if (a.gate != 4 && !isfinite(g_pw)) {
             g_pw = 0.0f;
         }
 #pragma clang loop unroll(full)
