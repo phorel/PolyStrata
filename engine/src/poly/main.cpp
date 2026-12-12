@@ -863,7 +863,7 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
             const int sam_burst_cap =
-                (omni_tree_on && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : most;
+                (omni_tree_on && engine.can_burst_window()) ? std::min(32, engine.max_burst_window()) : most;
             const int aimd_cap =
                 (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
             int aimd_win = most;
