@@ -616,10 +616,9 @@ void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     __m128 acc_m = _mm_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
-        }
+        // every line of the next row's block i (the caller takes a matrix's rows in order), and the activations two ahead
+        for (int o = 0; o < (int) sizeof(block_q4_K); o += 64) _mm_prefetch((const char*) &x[i + nb] + o, _MM_HINT_T0);
+        if (i + 2 < nb) _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         const float d = y[i].d * h2f(x[i].d);
         const float dmin = -y[i].d * h2f(x[i].dmin);
 
@@ -690,10 +689,9 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     float summs = 0.f;
 
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
-        }
+        // every line of the next row's block i (the caller takes a matrix's rows in order), and the activations two ahead
+        for (int o = 0; o < (int) sizeof(block_q5_K); o += 64) _mm_prefetch((const char*) &x[i + nb] + o, _MM_HINT_T0);
+        if (i + 2 < nb) _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         const uint8_t* STRATA_RESTRICT q5 = x[i].qs;
         const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
 
@@ -759,10 +757,9 @@ void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 
     __m256 acc = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
-        }
+        // every line of the next row's block i (the caller takes a matrix's rows in order), and the activations two ahead
+        for (int o = 0; o < (int) sizeof(block_q6_K); o += 64) _mm_prefetch((const char*) &x[i + nb] + o, _MM_HINT_T0);
+        if (i + 2 < nb) _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         const float d = y[i].d * h2f(x[i].d);
         const uint8_t* STRATA_RESTRICT q4 = x[i].ql;
         const uint8_t* STRATA_RESTRICT qh = x[i].qh;
@@ -956,10 +953,15 @@ void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     __m128 acc_m[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
 
+    // the next four rows, a share of their bytes each block, as in dot_iq4_xs_q8_K_x4_avx2: 2048-value rows ran at 7.0 GB/s
+    // from DRAM on one Zen 2 core with only the next block's first line prefetched, 14.1 with this (15.5 from cache)
+    const size_t pf_span = 4 * row_bytes, pf_step = (pf_span + nb - 1) / nb;
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
-        }
+        const char* pf = (const char*) wb + pf_span + (size_t) i * pf_step;
+        for (size_t o = 0; o < pf_step; o += 64) _mm_prefetch(pf + o, _MM_HINT_T0);
+        if (i == 0)
+            for (int r = 0; r < 4 && nb > 1; ++r)
+                for (int o = 0; o < (int) sizeof(block_q4_K); o += 64) _mm_prefetch((const char*) &rows[r][1] + o, _MM_HINT_T0);
         const float yd = y[i].d;
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
         const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
@@ -1252,7 +1254,8 @@ void rows_q4_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
     __m128 acc_m[R];
     for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps(), acc_m[r] = _mm_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+        // every line of the next row's block i: products() takes rows one after the other
+        for (int o = 0; o < (int) sizeof(block_q4_K); o += 64) _mm_prefetch((const char*) &x[i + nb] + o, _MM_HINT_T0);
         const float dx = h2f(x[i].d), dminx = h2f(x[i].dmin);
         std::memcpy(utmp, x[i].scales, 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
