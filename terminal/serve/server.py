@@ -2350,7 +2350,7 @@ class StrataEngine:
             on = sampling.get("experimental_speed_projection")
         if isinstance(on, bool):
             return f" cvec={int(on)}"
-        return "" if CVEC_STATE["enabled"] else " cvec=0"
+        return " cvec=0" if (CVEC_STATE["loaded"] and not CVEC_STATE["enabled"]) else ""
 
     def turn_key(self, ids) -> str:
         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
@@ -2981,12 +2981,19 @@ class StrataEngine:
         no_other_waiter = st[3] is None or st[3][0] == v
         return batch_free and no_other_waiter
 
+    def _cvec_gate(self) -> dict:
+        gate = getattr(self, "cvec_gate", None)
+        if gate is None:
+            gate = self.cvec_gate = {}
+        return gate
+
     def _cvec_try(self, v: int, gen: int, owner) -> bool:
         """Admit this request to the active cvec batch. Caller holds ctl and has not sent GEN/BGEN yet."""
         with self.slot_cv:
-            st = self.cvec_gate.get(gen)
+            gate = self._cvec_gate()
+            st = gate.get(gen)
             if st is None:
-                st = self.cvec_gate[gen] = [None, 0, set(), None]  # [value, count, released ids, waiting (v, owner)]
+                st = gate[gen] = [None, 0, set(), None]  # [value, count, released ids, waiting (v, owner)]
             if not self._cvec_admittable(st, v):
                 if st[1] and st[0] != v and st[3] is None:
                     st[3] = (v, owner)                   # different value waiting: stop taking the current batch
@@ -3000,7 +3007,7 @@ class StrataEngine:
         """This request left. Call once its slot is truly free (BDONE seen), so the flag cannot flip early.
         `req_id` makes it idempotent (a background path and finally may both try); `owner` clears a waiter claim."""
         with self.slot_cv:
-            st = self.cvec_gate.get(gen)
+            st = self._cvec_gate().get(gen)
             if st is not None:
                 if req_id is None or req_id not in st[2]:
                     if req_id is not None:
@@ -3024,7 +3031,7 @@ class StrataEngine:
                 self._cvec_unwait(self.gen, owner)
                 return False
             with self.slot_cv:
-                st = self.cvec_gate.get(self.gen)
+                st = self._cvec_gate().get(self.gen)
                 ok = self._cvec_admittable(st, v)
                 if not ok and st is not None and st[1] and st[0] != v and st[3] is None:
                     st[3] = (v, owner)                   # register early, before taking ctl
@@ -3038,7 +3045,7 @@ class StrataEngine:
     def _cvec_unwait(self, gen: int, owner) -> None:
         """Drop this request's pending waiter claim (cancel / timeout) so it cannot block others."""
         with self.slot_cv:
-            st = self.cvec_gate.get(gen)
+            st = self._cvec_gate().get(gen)
             if st is not None and st[3] is not None and st[3][1] is owner:
                 st[3] = None
             self.slot_cv.notify_all()
@@ -3278,7 +3285,7 @@ class StrataEngine:
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
         my_cvec = 0 if " cvec=0" in keys0 else 1
         with self.slot_cv:
-            self._cvec_next_id += 1
+            self._cvec_next_id = getattr(self, "_cvec_next_id", 0) + 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
         cvec_entered, cvec_gen = False, None
         while True:
