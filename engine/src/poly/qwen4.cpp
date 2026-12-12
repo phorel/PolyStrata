@@ -4196,10 +4196,13 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     }
     if (!k_rope_done) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (tree_verify_ && at) {
             head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n, rms_eps_,
                                 st_, sections_, at + 1);
-        } else {
+        } else
+#endif
+        {
             head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n,
                            rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
         }
@@ -5481,10 +5484,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         idx_store_pool(B, S, pos, n);
     }
     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (tree_verify_ && at) {
         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
                             st_, sections_, at + 1);
-    } else {
+    } else
+#endif
+    {
         head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
                        rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     }
