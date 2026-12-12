@@ -3158,6 +3158,83 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
     const uint lane = tid & 31u;
     constexpr int kRowsPerTg = 4 * ROWS_PER_WARP;
 
+    if (WTYPE == 8 && MAX_T == 1 && ROWS_PER_WARP == 2) {
+        const int lr0 = int(tg.x) * kRowsPerTg + int(warp);
+        const int lr1 = lr0 + 4;
+        if (lr0 < n_rows_this) {
+            const bool has1 = (lr1 < n_rows_this);
+            const ulong nb32 = ulong(n_embd >> 5);
+            const ulong row_nb32 = nb32 * 4ul;
+            device const q4_block_q8_0* wd_b = reinterpret_cast<device const q4_block_q8_0*>(w_down);
+            device const q4_block_q8_0* wi_b = reinterpret_cast<device const q4_block_q8_0*>(w_inj);
+            device const q4_block_q8_0* wr0 = (wi_b != nullptr && lr0 >= hc_lr)
+                                                  ? (wi_b + ulong(lr0 - hc_lr) * row_nb32 + ulong(c) * nb32)
+                                                  : (wd_b + ulong(lr0) * row_nb32 + ulong(c) * nb32);
+            device const q4_block_q8_0* wr1 = has1
+                                                  ? ((wi_b != nullptr && lr1 >= hc_lr)
+                                                         ? (wi_b + ulong(lr1 - hc_lr) * row_nb32 + ulong(c) * nb32)
+                                                         : (wd_b + ulong(lr1) * row_nb32 + ulong(c) * nb32))
+                                                  : wr0;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            const uint nhalves = uint(n_embd >> 4);
+            for (uint p = lane; p < nhalves; p += 64u) {
+                const uint blkA = p >> 1u, hA = p & 1u;
+                const uint pB = p + 32u;
+                const bool hasB = (pB < nhalves);
+                const uint blkB = pB >> 1u, hB = pB & 1u;
+
+                device const q4_block_q8_0* b0A = wr0 + ulong(blkA);
+                device const q4_block_q8_0* b1A = wr1 + ulong(blkA);
+                const float dw0A = float(b0A->d), dw1A = float(b1A->d);
+                device const packed_ushort4* qp0A = reinterpret_cast<device const packed_ushort4*>(b0A->qs + hA * 16u);
+                device const packed_ushort4* qp1A = reinterpret_cast<device const packed_ushort4*>(b1A->qs + hA * 16u);
+                const ushort4 u0A0 = ushort4(qp0A[0]), u0A1 = ushort4(qp0A[1]);
+                const ushort4 u1A0 = ushort4(qp1A[0]), u1A1 = ushort4(qp1A[1]);
+
+                float dw0B = 0.0f, dw1B = 0.0f;
+                ushort4 u0B0 = ushort4(0), u0B1 = ushort4(0), u1B0 = ushort4(0), u1B1 = ushort4(0);
+                if (hasB) {
+                    device const q4_block_q8_0* b0B = wr0 + ulong(blkB);
+                    device const q4_block_q8_0* b1B = wr1 + ulong(blkB);
+                    dw0B = float(b0B->d);
+                    dw1B = float(b1B->d);
+                    device const packed_ushort4* qp0B = reinterpret_cast<device const packed_ushort4*>(b0B->qs + hB * 16u);
+                    device const packed_ushort4* qp1B = reinterpret_cast<device const packed_ushort4*>(b1B->qs + hB * 16u);
+                    u0B0 = ushort4(qp0B[0]); u0B1 = ushort4(qp0B[1]);
+                    u1B0 = ushort4(qp1B[0]); u1B1 = ushort4(qp1B[1]);
+                }
+
+                {
+                    threadgroup const half4* xp = s_xn4 + ulong(blkA * 8u + hA * 4u);
+                    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+                    const float s0 = dot(float4(as_type<char4>(u0A0.xy)), x0) + dot(float4(as_type<char4>(u0A0.zw)), x1)
+                                   + dot(float4(as_type<char4>(u0A1.xy)), x2) + dot(float4(as_type<char4>(u0A1.zw)), x3);
+                    const float s1 = dot(float4(as_type<char4>(u1A0.xy)), x0) + dot(float4(as_type<char4>(u1A0.zw)), x1)
+                                   + dot(float4(as_type<char4>(u1A1.xy)), x2) + dot(float4(as_type<char4>(u1A1.zw)), x3);
+                    acc0 = fma(dw0A, s0, acc0);
+                    acc1 = fma(dw1A, s1, acc1);
+                }
+                if (hasB) {
+                    threadgroup const half4* xp = s_xn4 + ulong(blkB * 8u + hB * 4u);
+                    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+                    const float s0 = dot(float4(as_type<char4>(u0B0.xy)), x0) + dot(float4(as_type<char4>(u0B0.zw)), x1)
+                                   + dot(float4(as_type<char4>(u0B1.xy)), x2) + dot(float4(as_type<char4>(u0B1.zw)), x3);
+                    const float s1 = dot(float4(as_type<char4>(u1B0.xy)), x0) + dot(float4(as_type<char4>(u1B0.zw)), x1)
+                                   + dot(float4(as_type<char4>(u1B1.xy)), x2) + dot(float4(as_type<char4>(u1B1.zw)), x3);
+                    acc0 = fma(dw0B, s0, acc0);
+                    acc1 = fma(dw1B, s1, acc1);
+                }
+            }
+            const float tot0 = simd_sum(acc0);
+            const float tot1 = simd_sum(acc1);
+            if (lane == 0u) {
+                part_buf[ulong(row_base + lr0) * 4ul + ulong(c)] = tot0;
+                if (has1) part_buf[ulong(row_base + lr1) * 4ul + ulong(c)] = tot1;
+            }
+        }
+        return;
+    }
+
     for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
         const int lr = int(tg.x) * kRowsPerTg + ri * 4 + int(warp);
         if (lr >= n_rows_this) break;
@@ -3459,7 +3536,49 @@ kernel void q4_gr_fused_up_kernel(constant Q4Args& a [[buffer(0)]],
     const int col = c0 + int(ch);
 
     float my_gate = 0.0f;
-    for (uint s = 0u; s < 4u; ++s) {
+    if (WTYPE == 8) {
+        // Issue all 4 streams' Q8_0 block loads back-to-back (4-way MLP) and read slo4 from TG SRAM once.
+        device const q4_block_q8_0* b0 = reinterpret_cast<device const q4_block_q8_0*>(w_up) + ulong(col) * 8ul + ulong(lid);
+        device const q4_block_q8_0* b1 = b0 + ulong(n_embd) * 8ul;
+        device const q4_block_q8_0* b2 = b1 + ulong(n_embd) * 8ul;
+        device const q4_block_q8_0* b3 = b2 + ulong(n_embd) * 8ul;
+        const float dw0 = float(b0->d), dw1 = float(b1->d), dw2 = float(b2->d), dw3 = float(b3->d);
+        device const packed_ushort4* q0 = reinterpret_cast<device const packed_ushort4*>(b0->qs);
+        device const packed_ushort4* q1 = reinterpret_cast<device const packed_ushort4*>(b1->qs);
+        device const packed_ushort4* q2 = reinterpret_cast<device const packed_ushort4*>(b2->qs);
+        device const packed_ushort4* q3 = reinterpret_cast<device const packed_ushort4*>(b3->qs);
+        const ushort4 a00 = ushort4(q0[0]), a01 = ushort4(q0[1]), a02 = ushort4(q0[2]), a03 = ushort4(q0[3]);
+        const ushort4 a10 = ushort4(q1[0]), a11 = ushort4(q1[1]), a12 = ushort4(q1[2]), a13 = ushort4(q1[3]);
+        const ushort4 a20 = ushort4(q2[0]), a21 = ushort4(q2[1]), a22 = ushort4(q2[2]), a23 = ushort4(q2[3]);
+        const ushort4 a30 = ushort4(q3[0]), a31 = ushort4(q3[1]), a32 = ushort4(q3[2]), a33 = ushort4(q3[3]);
+        const uint base4 = lid * 8u;
+        const float4 x0 = slo4[0][base4 + 0u], x1 = slo4[0][base4 + 1u], x2 = slo4[0][base4 + 2u], x3 = slo4[0][base4 + 3u];
+        const float4 x4 = slo4[0][base4 + 4u], x5 = slo4[0][base4 + 5u], x6 = slo4[0][base4 + 6u], x7 = slo4[0][base4 + 7u];
+        float p0 = dw0 * (dot(float4(as_type<char4>(a00.xy)), x0) + dot(float4(as_type<char4>(a00.zw)), x1)
+                        + dot(float4(as_type<char4>(a01.xy)), x2) + dot(float4(as_type<char4>(a01.zw)), x3)
+                        + dot(float4(as_type<char4>(a02.xy)), x4) + dot(float4(as_type<char4>(a02.zw)), x5)
+                        + dot(float4(as_type<char4>(a03.xy)), x6) + dot(float4(as_type<char4>(a03.zw)), x7));
+        float p1 = dw1 * (dot(float4(as_type<char4>(a10.xy)), x0) + dot(float4(as_type<char4>(a10.zw)), x1)
+                        + dot(float4(as_type<char4>(a11.xy)), x2) + dot(float4(as_type<char4>(a11.zw)), x3)
+                        + dot(float4(as_type<char4>(a12.xy)), x4) + dot(float4(as_type<char4>(a12.zw)), x5)
+                        + dot(float4(as_type<char4>(a13.xy)), x6) + dot(float4(as_type<char4>(a13.zw)), x7));
+        float p2 = dw2 * (dot(float4(as_type<char4>(a20.xy)), x0) + dot(float4(as_type<char4>(a20.zw)), x1)
+                        + dot(float4(as_type<char4>(a21.xy)), x2) + dot(float4(as_type<char4>(a21.zw)), x3)
+                        + dot(float4(as_type<char4>(a22.xy)), x4) + dot(float4(as_type<char4>(a22.zw)), x5)
+                        + dot(float4(as_type<char4>(a23.xy)), x6) + dot(float4(as_type<char4>(a23.zw)), x7));
+        float p3 = dw3 * (dot(float4(as_type<char4>(a30.xy)), x0) + dot(float4(as_type<char4>(a30.zw)), x1)
+                        + dot(float4(as_type<char4>(a31.xy)), x2) + dot(float4(as_type<char4>(a31.zw)), x3)
+                        + dot(float4(as_type<char4>(a32.xy)), x4) + dot(float4(as_type<char4>(a32.zw)), x5)
+                        + dot(float4(as_type<char4>(a33.xy)), x6) + dot(float4(as_type<char4>(a33.zw)), x7));
+        p0 += simd_shuffle_xor(p0, 4u); p0 += simd_shuffle_xor(p0, 2u); p0 += simd_shuffle_xor(p0, 1u);
+        p1 += simd_shuffle_xor(p1, 4u); p1 += simd_shuffle_xor(p1, 2u); p1 += simd_shuffle_xor(p1, 1u);
+        p2 += simd_shuffle_xor(p2, 4u); p2 += simd_shuffle_xor(p2, 2u); p2 += simd_shuffle_xor(p2, 1u);
+        p3 += simd_shuffle_xor(p3, 4u); p3 += simd_shuffle_xor(p3, 2u); p3 += simd_shuffle_xor(p3, 1u);
+        if (lid == 0u) my_gate = p0;
+        else if (lid == 1u) my_gate = p1;
+        else if (lid == 2u) my_gate = p2;
+        else if (lid == 3u) my_gate = p3;
+    } else for (uint s = 0u; s < 4u; ++s) {
         const ulong r = ulong(s) * ulong(n_embd) + ulong(col);
         float part[1] = {0.0f};
 

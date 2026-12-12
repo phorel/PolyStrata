@@ -906,7 +906,9 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
     }
     static const bool m5_decode = [] {
         const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
     }();
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t sizes[3] = {w_b, row_b, row_b};
@@ -1144,10 +1146,19 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 
 }  // namespace
 
+static bool q4_is_apple10() noexcept {
+    static const bool a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return a10;
+}
+
 bool q4_metal_gr_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }
@@ -1155,7 +1166,8 @@ bool q4_metal_gr_fused_enabled() noexcept {
 bool q4_metal_parallel_waves_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_PARALLEL_WAVES");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }
@@ -1163,7 +1175,8 @@ bool q4_metal_parallel_waves_enabled() noexcept {
 bool q4_metal_fused_epilogue_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }

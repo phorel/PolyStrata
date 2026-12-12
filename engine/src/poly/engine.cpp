@@ -19647,7 +19647,9 @@ bool Engine::hybrid_df2_enabled() noexcept {
 bool Engine::metal_gpu_embed_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_EMBED");
-        return v && v[0] == '1';
+        if (v && *v) return v[0] == '1';
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
     }();
     return on;
 }
@@ -19759,18 +19761,20 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 Layer& L = layers_[(size_t) il];
                 layer_head(L, il, 1);
                 if (!L.moe) continue;
-                moe_shared(L, il, 1);
-                moe_card(L, il, 1);
+                if (!moe_parallel_wave(L, il, 1)) {
+                    moe_shared(L, il, 1);
+                    moe_card(L, il, 1);
+                }
                 layer_tail(L, il, 1);
             }
-            output_rows(0, 1, xn_);
+            const void* out_xq = output_rows_q8(0, 1, xn_, xq_);
             if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
                 if (!picks_uma) {
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                        "logits");
                 }
             } else {
-                lin(output_, xn_, logits_, 1);
+                lin(output_, xn_, logits_, 1, out_xq);
                 finish_logits(logits_, 1);
                 if (picks) {
                     likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -19998,8 +20002,10 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                 Layer& L = layers_[(size_t) il];
                 layer_head(L, il, t);
                 if (!L.moe) continue;
-                moe_shared(L, il, t);
-                moe_card(L, il, t);
+                if (!moe_parallel_wave(L, il, t)) {
+                    moe_shared(L, il, t);
+                    moe_card(L, il, t);
+                }
                 layer_tail(L, il, t);
             }
             if (raw_h) {

@@ -160,10 +160,19 @@ void Qwen4::begin_pass() {
 }
 
 #if defined(STRATA_GPU_METAL)
+static bool metal_is_apple10_q4() noexcept {
+    static const bool a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return a10;
+}
+
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_PLE");
-        return v && v[0] == '1';
+        if (v && *v) return v[0] == '1';
+        return metal_is_apple10_q4();
     }();
     return on;
 }
@@ -188,7 +197,8 @@ int Qwen4::metal_mtp_chain_k() noexcept {
 bool Qwen4::metal_df2_fuse_next_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_DF2_FUSE_NEXT");
-        return v && v[0] == '1';
+        if (v && *v) return v[0] == '1';
+        return metal_is_apple10_q4();
     }();
     return on;
 }
@@ -1688,7 +1698,12 @@ void Qwen4::load_block_drafter() {
     h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
     d_df2_ring_ = nullptr;
 #if defined(STRATA_GPU_METAL)
-    if (const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT"); zb && zb[0] == '1') {
+    static const bool df2_zero_blit = [] {
+        const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT");
+        if (zb && *zb) return zb[0] == '1';
+        return metal_is_apple10_q4();
+    }();
+    if (df2_zero_blit) {
         void* dev_ring = nullptr;
         if (cudaHostGetDevicePointer(&dev_ring, h_df2_ring_, 0) == cudaSuccess && dev_ring) {
             d_df2_ring_ = static_cast<float*>(dev_ring);
@@ -1735,7 +1750,8 @@ void Qwen4::load_block_drafter() {
 #if defined(STRATA_GPU_METAL)
             static const bool allow_fs = [] {
                 const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
-                return fs_env != nullptr && std::strcmp(fs_env, "1") == 0;
+                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0;
+                return metal_is_apple10_q4();
             }();
             if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
 #else
@@ -3727,7 +3743,8 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
 #if defined(STRATA_GPU_METAL)
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_METAL_LIN_MIXED");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return metal_is_apple10_q4();
     }();
     if (!enabled || !opt_.metal_optimize || !xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
     const int n_in = ws[0]->n_in;

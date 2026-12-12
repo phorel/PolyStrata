@@ -798,7 +798,9 @@ struct DFlash2Drafter::Impl {
 
         static const bool df2_mma = [] {
             const char* v = std::getenv("STRATA_METAL_DF2_MMA");
-            return v != nullptr && std::strcmp(v, "1") == 0;
+            if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+            gpu::DeviceProp p{};
+            return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
         }();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");

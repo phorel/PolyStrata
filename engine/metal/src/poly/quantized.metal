@@ -3583,6 +3583,85 @@ template [[host_name("poly_mulr2_q8_0_fast_r3")]]  kernel decltype(poly_mulr2_q8
 template [[host_name("poly_mulr2_q8_0_fast_r4")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 4>)   poly_mulr2_q8_0_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q8_0_fast_r8")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 8>)   poly_mulr2_q8_0_fast_t<2, 2, 8>;
 template [[host_name("poly_mulr2_q8_0_fast_r8_4")]] kernel decltype(poly_mulr2_q8_0_fast_t<4, 1, 8>)  poly_mulr2_q8_0_fast_t<4, 1, 8>;
+
+// Single-read vectorized MoE indirect matvec (kind == 1) for Q6_K: 16 lanes/superblock (2 superblocks in parallel
+// across 32 lanes) so Qwen4's ni = 512 down projection executes in one full-SIMD pass reading ql/qh ONCE (+28% BW).
+template<int NSG, int NR>
+kernel void poly_mul_q6_K_k1_fast_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint row = group.y;
+    const int eid = static_cast<device const int*>(a.p[3])[row];
+    if (eid < 0) return;
+    const int o0 = (int(group.x) * NSG + int(sg)) * NR;
+    if (o0 >= a.no) return;
+
+    device const uchar* w0 = static_cast<device const uchar* device const*>(a.p[0])[eid] + a.offset;
+    device const uchar* x0 = static_cast<device const uchar*>(a.p[1]) + ulong(row / a.every) * a.xstride;
+    device float* out_y = static_cast<device float*>(a.p[2]);
+
+    const int nb = a.ni >> 8;
+    const uint ltid = lane >> 1u;   // 0..15
+    const uint ix   = lane & 1u;    // 0..1
+    const uint ip   = ltid >> 3u;   // 0..1
+    const uint il   = ltid & 7u;    // 0..7
+    const uint l0   = 4u * il;
+    const uint is   = 8u * ip + (l0 >> 4u);
+    const uint q_off_l = 64u * ip + l0;
+    const uint q_off_h = 32u * ip + l0;
+
+    device const block_q6_K* w_base = reinterpret_cast<device const block_q6_K*>(w0);
+    device const block_q6_K* w_row[NR];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, a.no - 1)) * ulong(nb);
+
+    float sumf[NR];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < NR; ++r) sumf[r] = 0.0f;
+
+    for (int ib = int(ix); ib < nb; ib += 2) {
+        device const uchar* xb0 = x0 + ulong(ib) * 288ul + ulong(4u * ip) * 36ul;
+        device const uchar* xb1 = xb0 + 36ul;
+        device const uchar* xb2 = xb0 + 72ul;
+        device const uchar* xb3 = xb0 + 108ul;
+        const float4 dx = float4(
+            float(*reinterpret_cast<device const half*>(xb0)),
+            float(*reinterpret_cast<device const half*>(xb1)),
+            float(*reinterpret_cast<device const half*>(xb2)),
+            float(*reinterpret_cast<device const half*>(xb3)));
+        const short4 q0 = short4(*reinterpret_cast<device const char4*>(xb0 + 4u + l0));
+        const short4 q1 = short4(*reinterpret_cast<device const char4*>(xb1 + 4u + l0));
+        const short4 q2 = short4(*reinterpret_cast<device const char4*>(xb2 + 4u + l0));
+        const short4 q3 = short4(*reinterpret_cast<device const char4*>(xb3 + 4u + l0));
+
+#pragma clang loop unroll(full)
+        for (int r = 0; r < NR; ++r) {
+            device const block_q6_K* blk = w_row[r] + ib;
+            const uint q1w = as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(blk->ql + q_off_l)));
+            const uint q2w = as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(blk->ql + q_off_l + 32u)));
+            const uint qhw = as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(blk->qh + q_off_h)));
+            const short4 p0 = (short4(as_type<uchar4>((q1w & 0x0F0F0F0Fu)        | ((qhw & 0x03030303u) << 4u))) - short4(32)) * q0;
+            const short4 p1 = (short4(as_type<uchar4>((q2w & 0x0F0F0F0Fu)        | ((qhw & 0x0C0C0C0Cu) << 2u))) - short4(32)) * q1;
+            const short4 p2 = (short4(as_type<uchar4>(((q1w >> 4u) & 0x0F0F0F0Fu) | (qhw & 0x30303030u)))       - short4(32)) * q2;
+            const short4 p3 = (short4(as_type<uchar4>(((q2w >> 4u) & 0x0F0F0F0Fu) | ((qhw & 0xC0C0C0C0u) >> 2u))) - short4(32)) * q3;
+            device const int8_t* sc = blk->scales + is;
+            const float4 av = dx * float4(
+                float((p0.x + p0.y) + (p0.z + p0.w)),
+                float((p1.x + p1.y) + (p1.z + p1.w)),
+                float((p2.x + p2.y) + (p2.z + p2.w)),
+                float((p3.x + p3.y) + (p3.z + p3.w)));
+            sumf[r] += float(blk->d) * dot(float4(float(sc[0]), float(sc[2]), float(sc[4]), float(sc[6])), av);
+        }
+    }
+
+#pragma clang loop unroll(full)
+    for (int r = 0; r < NR; ++r) {
+        const float tot = simd_sum(sumf[r]);
+        if (lane == 0u && o0 + r < a.no) out_y[ulong(row) * a.ystride + ulong(o0 + r)] = tot;
+    }
+}
+
+template [[host_name("poly_mul_q6_K_k1_fast")]] kernel decltype(poly_mul_q6_K_k1_fast_t<4, 4>) poly_mul_q6_K_k1_fast_t<4, 4>;
 #ifdef MV_DEQ   // poly_mv_bench's: poly_mul_<type>_deq4 and _deq1, every type from its block decoder
 template<typename Block,void Deq(device const Block*,short,thread float4x4&)> struct BenchDot {
     enum { kSum=0 };
