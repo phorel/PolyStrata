@@ -60,6 +60,6 @@ Results (median, range over the runs):
   2 clients total tok/s                 51.23   (50.33 - 51.71, n=3)
   (0 failed request(s), 1 skipped test(s): see the report)
 
-Report: <job-dir>/results/groot-q4_k_m-compare/B/P13-pair1/2026-12-12-community-unknown-groot-19b-a3b-261023-q4-k-m/README.md
-Share it: open a pull request that adds the folder <job-dir>/results/groot-q4_k_m-compare/B/P13-pair1/2026-12-12-community-unknown-groot-19b-a3b-261023-q4-k-m (see docs/COMMUNITY_BENCHMARKS.md), or paste README.md into a GitHub issue. Home folders, user and host names and IP addresses are already replaced; read it once before you share it.
+Report: <job-dir>/results/groot-q4_k_m-compare/B/P13-pair1/run/README.md
+Share it: open a pull request that adds the folder <job-dir>/results/groot-q4_k_m-compare/B/P13-pair1/run (see docs/COMMUNITY_BENCHMARKS.md), or paste README.md into a GitHub issue. Home folders, user and host names and IP addresses are already replaced; read it once before you share it.
 For results other people can compare with, run the standard benchmark: strata bench run (docs/BENCHMARK_PROTOCOL.md).

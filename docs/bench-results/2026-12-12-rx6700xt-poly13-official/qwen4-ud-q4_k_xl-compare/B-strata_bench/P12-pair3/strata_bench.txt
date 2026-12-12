@@ -60,6 +60,6 @@ Results (median, range over the runs):
   2 clients total tok/s                 42.01   (34.94 - 45.79, n=3)
   (0 failed request(s), 1 skipped test(s): see the report)
 
-Report: <job-dir>/results/qwen4-ud-q4_k_xl-compare/B/P12-pair3/2026-12-12-community-unknown-qwen4-35b-a3b-ud-q4-k-xl/README.md
-Share it: open a pull request that adds the folder <job-dir>/results/qwen4-ud-q4_k_xl-compare/B/P12-pair3/2026-12-12-community-unknown-qwen4-35b-a3b-ud-q4-k-xl (see docs/COMMUNITY_BENCHMARKS.md), or paste README.md into a GitHub issue. Home folders, user and host names and IP addresses are already replaced; read it once before you share it.
+Report: <job-dir>/results/qwen4-ud-q4_k_xl-compare/B/P12-pair3/run/README.md
+Share it: open a pull request that adds the folder <job-dir>/results/qwen4-ud-q4_k_xl-compare/B/P12-pair3/run (see docs/COMMUNITY_BENCHMARKS.md), or paste README.md into a GitHub issue. Home folders, user and host names and IP addresses are already replaced; read it once before you share it.
 For results other people can compare with, run the standard benchmark: strata bench run (docs/BENCHMARK_PROTOCOL.md).
