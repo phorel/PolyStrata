@@ -4135,7 +4135,18 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0) return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const int gr_fast_env = [] {
+        const char* v = std::getenv("STRATA_POLY_GR_FAST");
+        if (v && *v) return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    // On high-SM CUDA GPUs (SM >= 64, e.g. RTX 4090 D), rows <= 2 use GR_FUSED while rows >= 3 (speculative verify)
+    // benefit strongly from fence-free 256-thread full-block Q8_0 GR down + PDL quant (=0 rolls back).
+    const bool fast = q4_gr_fast_active() || (gr_fast_env < 0 && g_gr_fast_override.load(std::memory_order_relaxed) < 0 && rows >= 3);
+#else
     const bool fast = q4_gr_fast_active();
+#endif
     if (lo_xq != nullptr && (lo_xq == xn_xq || (!fast && q8_cnt == nullptr))) return false;
     const int n_out = has_inject ? (hc_lr + hc) : hc_lr;
     void* const inline_q8 = fast ? nullptr : lo_xq;
@@ -4207,7 +4218,18 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || n_embd <= 0 || (n_embd % 4) != 0 || hc_lr <= 0 || hc_lr > 512)
         return false;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const int gr_up_fast_env = [] {
+        const char* v = std::getenv("STRATA_POLY_GR_FAST");
+        if (v && *v) return v[0] != '0' ? 1 : 0;
+        return -1;
+    }();
+    const bool fast_base = q4_gr_fast_active() ||
+                           (gr_up_fast_env < 0 && g_gr_fast_override.load(std::memory_order_relaxed) < 0 && rows >= 3);
+    const bool fast = fast_base && ((n_embd % 32) == 0);
+#else
     const bool fast = q4_gr_fast_active() && ((n_embd % 32) == 0);
+#endif
     if (mixed_xq != nullptr && ((n_embd % 32) != 0 || (!fast && q8_cnt == nullptr))) return false;
 
     if (fast) {

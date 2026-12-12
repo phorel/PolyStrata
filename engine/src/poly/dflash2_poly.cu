@@ -4252,7 +4252,13 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     // 2. Determine weight quantization mode
     WeightQuant wq = opts.quant;
     if (wq == WeightQuant::kAuto) {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        // Q4_0 saves ~302 MiB VRAM vs Q8_0 (fitting +320 more GPU experts on 8 GB cards) and runs faster on CUDA;
+        // target verification stays 100% lossless. Override with STRATA_POLY_DF2_QUANT=q8_0|bf16.
+        wq = WeightQuant::kQ4_0;
+#else
         wq = WeightQuant::kQ8_0;
+#endif
         if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
             if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "BF16") == 0) wq = WeightQuant::kBF16;
             else if (std::strcmp(e, "q8_0") == 0 || std::strcmp(e, "Q8_0") == 0 || std::strcmp(e, "q8") == 0)
@@ -4262,7 +4268,11 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         }
     }
     impl_->wquant = wq;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    impl_->cb_q4 = true;
+#else
     impl_->cb_q4 = opts.codebook_q4;
+#endif
     if (const char* e = std::getenv("STRATA_POLY_DF2_CB_Q4"); e && *e) impl_->cb_q4 = (e[0] == '1');
     impl_->head_q4 = opts.head_q4;
     impl_->head_screen = !impl_->head_q4 && (opts.head_screen || draft_head_screen_enabled());
@@ -4367,8 +4377,8 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (const char* e = std::getenv("STRATA_POLY_DF2_ATTN_TC"); e && e[0] == '0') impl_->attn_tc = false;
     impl_->kv_bf16 = impl_->attn_tc;
     if (const char* e = std::getenv("STRATA_POLY_DF2_KV_BF16"); e && e[0] == '0') impl_->kv_bf16 = false;
-    impl_->gemm_tc = false;
-    if (const char* e = std::getenv("STRATA_POLY_DF2_GEMM_TC"); e && e[0] == '1') impl_->gemm_tc = true;
+    impl_->gemm_tc = impl_->sm80;
+    if (const char* e = std::getenv("STRATA_POLY_DF2_GEMM_TC"); e && *e) impl_->gemm_tc = (e[0] != '0');
     impl_->bf16_f32 = true;   // measured 20% faster than BF16 TC on ncols<=8 AND exact FP32 inputs (cos=1.000000)
     if (const char* e = std::getenv("STRATA_POLY_DF2_BF16_TC"); e && e[0] == '1') impl_->bf16_f32 = false;
     if (const char* e = std::getenv("STRATA_POLY_DF2_BF16_F32"); e && *e) impl_->bf16_f32 = (e[0] != '0');

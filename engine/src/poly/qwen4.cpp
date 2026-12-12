@@ -551,7 +551,9 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     {
         const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
-        mega_graph_ = mv && mv[0] == '1';
+        // Auto-enable MEGA_GRAPH on CUDA for DFlash2 (DMTP keeps opt-in =1 because DMTP device-embed
+        // adds ~0.32 ms/round wall overhead vs host-embed).
+        mega_graph_ = (mv && mv[0] == '1') || (!(mv && mv[0] == '0') && !opt_.draft_model.empty());
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
         ro_verify_en_ = !(rv && rv[0] == '0');
 #if !defined(STRATA_USE_HIP)
@@ -2847,7 +2849,7 @@ void Qwen4::on_loaded() {
             break;
         }
         size_t free_b = 0, total_b = 0;
-        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(256) << 20)) {
+        if (type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > emb_bytes + (size_t(512) << 20)) {
             d_tok_embd_ = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
             h2d(d_tok_embd_, tok_embd_, emb_bytes);
             sync_st("mega tok_embd upload");
@@ -2883,9 +2885,33 @@ void Qwen4::on_loaded() {
         } else {
             (void) cudaGetLastError();
             std::fprintf(stderr,
-                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 1 GiB free for "
+                         "strata-poly: qwen4: STRATA_POLY_MEGA_GRAPH=1 skipped (need %.1f MiB + 512 MiB free for "
                          "device token_embd, %.1f MiB free)\n",
                          (double) emb_bytes / 1048576.0, (double) free_b / 1048576.0);
+        }
+    }
+    // Auto-enable 4-bit bit-plane LM head AFTER fill_expert_cache() when all experts are resident and >=512 MiB
+    // free VRAM remains (never steals expert cache slots on partial-VRAM cards; STRATA_POLY_LM_HEAD_SM120=0 disables).
+    if (!lm_head_sm120_ && all_cached() && output_.p && output_.scale == 1.0f &&
+        output_.n_in > 0 && output_.n_out > 0 && (output_.n_in & 255) == 0 && q4_lm_head_sm120_supported()) {
+        const char* lv = std::getenv("STRATA_POLY_LM_HEAD_SM120");
+        if (!(lv && lv[0] == '0')) {
+            const int t = (int) output_.type;
+            const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
+            size_t free_b = 0, total_b = 0;
+            if (est > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                if (vram_physical_) free_b = sizing_free_bytes(free_b);
+                if (free_b >= est + (size_t(512) << 20)) {
+                    lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
+                    if (lm_head_sm120_) {
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: bit-plane LM head active (type=%d, %dx%d, %.1f MiB, post-cache)\n",
+                                     t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
+                    }
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
 #endif

@@ -77,9 +77,8 @@ bool q8_planes_enabled() noexcept {
     if (!q8_tc_enabled() || !q8_tc_device_supported()) return false;
     static const bool env_on = []() {
         const char* v = std::getenv("STRATA_POLY_Q8_PLANES");
-        // Opt-in (=1 enables zero-extra-VRAM in-place Q8_0 -> q8_planes repacking on SM80+ when Q8_TC=1;
-        // default 0 keeps default path byte-identical to raw Q8_0 decode/prefill).
-        return v && v[0] != '\0' && v[0] != '0';
+        // Default ON on CUDA SM80+ (0 MiB extra VRAM in-place Q8_0 -> q8_planes repack; =0 rolls back).
+        return !(v && v[0] == '0');
     }();
     return env_on;
 }

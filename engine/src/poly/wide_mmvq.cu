@@ -1033,8 +1033,15 @@ bool launch_q45k(const void* weights, const void* x_q8_1, float* y, int n_in, in
 bool enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_WIDE_MMA");
-    return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    return false;
+#else
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_WIDE_MMA");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+#endif
 }
 
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_relaxed); }
