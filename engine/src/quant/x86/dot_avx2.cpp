@@ -1095,10 +1095,16 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
     const __m256i bit3 = _mm256_set1_epi8(0x08);
 
     __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    // The next four rows (the next call's: products() takes an expert's rows four at a time, in order), a share of their bytes
+    // each block.  Prefetching only the next block's first line left two of its three lines (136 bytes) and the next rows'
+    // first blocks to demand misses: 5.4 GB/s from DRAM on one Zen 2 core, 10.3 with this (10.5 from cache).
+    const size_t pf_span = 4 * row_bytes, pf_step = (pf_span + nb - 1) / nb;
     for (int ibl = 0; ibl < nb; ++ibl) {
-        if (ibl + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ibl + 2], _MM_HINT_T0);
-        }
+        const char* pf = (const char*) wb + pf_span + (size_t) ibl * pf_step;
+        for (size_t o = 0; o < pf_step; o += 64) _mm_prefetch(pf + o, _MM_HINT_T0);
+        if (ibl == 0)
+            for (int r = 0; r < 4 && nb > 1; ++r)
+                for (int o = 0; o < (int) sizeof(block_iq4_xs); o += 64) _mm_prefetch((const char*) &rows[r][1] + o, _MM_HINT_T0);
         const float yd = y[ibl].d;
         const __m256i q8v[8] = {
             _mm256_loadu_si256((const __m256i*) (y[ibl].qs +   0)),
@@ -1190,7 +1196,8 @@ void rows_iq4_xs_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRI
     __m256 accum[R];
     for (int r = 0; r < R; ++r) accum[r] = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
-        if (ibl + 2 < nb) _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
+        // the next row's block ibl, every line of it: products() takes an expert's rows one after the other
+        for (int o = 0; o < (int) sizeof(block_iq4_xs); o += 64) _mm_prefetch((const char*) &x[ibl + nb] + o, _MM_HINT_T0);
         const uint8_t* STRATA_RESTRICT qs = x[ibl].qs;
         uint16_t sh = x[ibl].scales_h;
         __m256i sumi1[R], sumi2[R];
