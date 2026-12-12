@@ -938,7 +938,7 @@ static int test_route_parallel_parity(g::Stream stream) {
         const auto wr = w_ref.read(out_n), wp = w_par.read(out_n);
         int local_bad = 0;
         for (size_t i = 0; i < out_n; ++i) {
-            const bool w_ok = (std::isnan(wp[i]) && std::isnan(wr[i])) || (wp[i] == wr[i]) || near(wp[i], wr[i]);
+            const bool w_ok = std::isfinite(wp[i]) && std::isfinite(wr[i]) && ((wp[i] == wr[i]) || near(wp[i], wr[i]));
             if (ir[i] != ip[i] || !w_ok) {
                 if (local_bad < 4) {
                     std::fprintf(stderr, "route_256 mismatch [%s] idx=%zu: par=(%d, %.8g) ref=(%d, %.8g)\n",
@@ -947,11 +947,51 @@ static int test_route_parallel_parity(g::Stream stream) {
                 ++local_bad;
             }
         }
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint8_t> seen(static_cast<size_t>(ne), 0);
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t id = ip[size_t(r) * size_t(n_used) + size_t(k)];
+                if (id < 0 || id >= ne || seen[static_cast<size_t>(id)]) {
+                    if (local_bad < 4) {
+                        std::fprintf(stderr, "route_256 invalid/dup id [%s] row=%d k=%d: id=%d\n", label, r, k, id);
+                    }
+                    ++local_bad;
+                } else {
+                    seen[static_cast<size_t>(id)] = 1;
+                }
+            }
+        }
+        if (gate == p::kGateSoftmaxLogitAdd && !bias && !escale && norm && w_scale == 0.0f && rows >= 8) {
+            // Row 4 (all-NaN) & Row 5 (all--inf): distinct fallback IDs 0..n_used-1 with 0 weight.
+            for (int r : {4, 5}) {
+                for (int k = 0; k < n_used; ++k) {
+                    const size_t idx = size_t(r) * size_t(n_used) + size_t(k);
+                    if (ip[idx] != k || wp[idx] != 0.0f) ++local_bad;
+                }
+            }
+            // Row 6 (3 finite + rest NaN): finite experts (42, ne-2, 7) beat NaN fallbacks and sum to 1.
+            const size_t r6 = size_t(6) * size_t(n_used);
+            if (ip[r6 + 0] != 42 || ip[r6 + 1] != ne - 2 || ip[r6 + 2] != 7) ++local_bad;
+            double sum6 = 0.0;
+            for (int k = 0; k < n_used; ++k) {
+                sum6 += wp[r6 + size_t(k)];
+                if (k >= 3 && wp[r6 + size_t(k)] != 0.0f) ++local_bad;
+            }
+            if (!near(float(sum6), 1.0)) ++local_bad;
+            // Row 7 (two +inf at 13 and ne-1 + finite ramp): tie-break lower ID first, equal 0.5 weights.
+            const size_t r7 = size_t(7) * size_t(n_used);
+            if (ip[r7 + 0] != 13 || ip[r7 + 1] != ne - 1 || !near(wp[r7 + 0], 0.5) || !near(wp[r7 + 1], 0.5)) {
+                ++local_bad;
+            }
+            for (int k = 2; k < n_used; ++k) {
+                if (wp[r7 + size_t(k)] != 0.0f) ++local_bad;
+            }
+        }
         fails += local_bad;
     };
 
     for (int ne : {64, 128, 256, 257, 384, 512}) {
-        const int n_used = 8, rows = 4;
+        const int n_used = 8, rows = 8;
         std::vector<float> logits(size_t(rows) * size_t(ne));
         std::vector<float> bias(static_cast<size_t>(ne)), escale(static_cast<size_t>(ne));
         for (int r = 0; r < rows; ++r) {
@@ -979,6 +1019,19 @@ static int test_route_parallel_parity(g::Stream stream) {
         logits[size_t(3) * size_t(ne) + 17] = 2.0f;
         logits[size_t(3) * size_t(ne) + (ne - 1)] = 3.5f;
         logits[size_t(3) * size_t(ne) + (ne / 2)] = INFINITY;
+        // Row 4: all-NaN
+        for (int e = 0; e < ne; ++e) logits[size_t(4) * size_t(ne) + size_t(e)] = NAN;
+        // Row 5: all--inf
+        for (int e = 0; e < ne; ++e) logits[size_t(5) * size_t(ne) + size_t(e)] = -INFINITY;
+        // Row 6: sparse finite (including negative) + NaN
+        for (int e = 0; e < ne; ++e) logits[size_t(6) * size_t(ne) + size_t(e)] = NAN;
+        logits[size_t(6) * size_t(ne) + 7] = -2.0f;
+        logits[size_t(6) * size_t(ne) + 42] = 5.0f;
+        logits[size_t(6) * size_t(ne) + (ne - 2)] = 3.0f;
+        // Row 7: two +inf (cross-SG / PER=2 boundary) + finite ramp
+        for (int e = 0; e < ne; ++e) logits[size_t(7) * size_t(ne) + size_t(e)] = float(e) * 0.01f;
+        logits[size_t(7) * size_t(ne) + 13] = INFINITY;
+        logits[size_t(7) * size_t(ne) + (ne - 1)] = INFINITY;
 
         for (int gate : {0, 1, 2, 3, 4}) {
             for (bool norm : {false, true}) {
