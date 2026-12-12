@@ -3764,6 +3764,19 @@ void Inkling2::apply_deferred(int prev_il, int prev_pass, int cur_il, const floa
 void Inkling2::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) {
     float* const dst = prev_il >= 0 ? defer_target(cur_il, pass_of(cur_il)) : nullptr;
     const float* const prev_w = (prev_il >= 0 && !defer_inject_fo_) ? fp(blocks_[(size_t) prev_il].f_conv) : nullptr;
+#if !defined(STRATA_GPU_SYCL)
+    if (rows_of_) {
+        InkStateRows st{};
+        if (prev_il >= 0 && !defer_inject_fo_) {
+            const Slot& base = slots_[(size_t) slot_of(prev_il, prev_pass)];
+            const float* const base_pf = past_f(base);
+            for (int i = 0; i < n; ++i) st.p[i] = seq_state(rows_of_[i].seq, base_pf);
+        }
+        bell_add_ink_defer_rows(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1], dst, prev_w, st,
+                                n_embd_, taps_, n, st_);
+        return;
+    }
+#endif
     float* prev_st = nullptr;
     if (prev_il >= 0 && !defer_inject_fo_) {
         const Slot& ps = slots_[(size_t) slot_of(prev_il, prev_pass)];
@@ -3813,11 +3826,16 @@ void Inkling2::on_end_capture() {
 }
 
 void Inkling2::on_graph_launch() {
-    for (auto& p : basinkvs_) {
-        if (p) {
-            p->join_all_pending(st_);
-            p->mark_device_state_dirty();
+    if (step_launch_seqs_ && step_launch_n_ > 0) {
+        for (int i = 0; i < step_launch_n_; ++i) {
+            if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
+                p->join_all_pending(st_);
+                p->mark_device_state_dirty();
+            }
         }
+    } else if (BasinKvPool* p = basinkv_cur()) {
+        p->join_all_pending(st_);
+        p->mark_device_state_dirty();
     }
 }
 
@@ -3917,7 +3935,8 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
     // a few tokens (moe_card()) with --cache-bias pick by slots_moved()'s bias; a prompt batch as before
-    if (cache_b_ && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (cache_b_ && !is_batched && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
     route_rows_card(n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w);
     return true;
 }

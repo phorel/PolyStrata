@@ -139,6 +139,25 @@ public:
         tensors_.push_back({name, std::move(dims), ggml_type, std::vector<uint8_t>(bytes, 0)});
     }
 
+    void add_quant_tensor_seeded(const std::string& name, uint32_t ggml_type, uint64_t block_vals, size_t block_bytes,
+                                 std::vector<uint64_t> dims, uint32_t seed) {
+        uint64_t elems = 1;
+        for (uint64_t d : dims) elems *= d;
+        const size_t nblk = (size_t) (elems / block_vals);
+        std::vector<uint8_t> raw(nblk * block_bytes, 0);
+        uint32_t s = seed;
+        const uint16_t sc_f16 = 0x1819u;  // ~0.001999 in IEEE FP16 (first 2 bytes of IQ3_S / IQ4_NL / Q8_0 blocks)
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t* blk = raw.data() + b * block_bytes;
+            std::memcpy(blk, &sc_f16, 2);
+            for (size_t j = 2; j < block_bytes; ++j) {
+                s = s * 1664525u + 1013904223u;
+                blk[j] = (uint8_t) (s >> 24);
+            }
+        }
+        tensors_.push_back({name, std::move(dims), ggml_type, std::move(raw)});
+    }
+
     void write(const fs::path& path) const {
         std::vector<uint8_t> hdr;
         hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
@@ -399,6 +418,120 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
     m.write(model_path);
 }
 
+void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
+    constexpr uint32_t kLayers = 3, kEmbd = 256, kVocab = 64, kFfExp = 256;
+    constexpr uint32_t kExp = 8, kUsed = 4, kHead = 8, kKv = 4, kDim = 128, kRel = 16;
+    constexpr uint32_t kTaps = 4, kWin = 16, kRank = 32;
+    const uint32_t swa[kLayers] = {1u, 1u, 0u};
+
+    auto make_f32 = [](size_t n, uint32_t seed, float amp, bool bf16_exact = false) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            float val = (((float) ((s >> 8) & 0xffffu) / 32767.5f) - 1.0f) * amp;
+            if (bf16_exact) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &val, 4);
+                bits &= 0xffff0000u;
+                std::memcpy(&val, &bits, 4);
+            }
+            v[i] = val;
+        }
+        return v;
+    };
+
+    GgufBuilder m;
+    m.add_str("general.architecture", "inkling2_loop");
+    m.add_u32("inkling2_loop.block_count", kLayers);
+    m.add_u32("inkling2_loop.embedding_length", kEmbd);
+    m.add_u32("inkling2_loop.vocab_size", kVocab);
+    m.add_f32("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.add_u32("inkling2_loop.expert_count", kExp);
+    m.add_u32("inkling2_loop.expert_used_count", kUsed);
+    m.add_u32("inkling2_loop.expert_feed_forward_length", kFfExp);
+    m.add_u32("inkling2_loop.attention.head_count", kHead);
+    m.add_u32("inkling2_loop.attention.head_count_kv", kKv);
+    m.add_u32("inkling2_loop.attention.key_length", kDim);
+    m.add_u32("inkling2_loop.attention.value_length", kDim);
+    m.add_u32("inkling2_loop.attention.relative_length", kRel);
+    m.add_f32("inkling2_loop.attention.qk_clip", 1.0f);
+    m.add_f32("inkling2_loop.attention.relative_clip", 1.0f);
+    m.add_u32("inkling2_loop.attention.log_scale_floor", 1u);
+    m.add_f32("inkling2_loop.attention.log_scale_alpha", 0.0f);
+    m.add_u32("inkling2_loop.attention.sliding_window", kWin);
+    m.add_u32("inkling2_loop.shortconv.l_cache", kTaps);
+    m.add_u32("inkling2_loop.attn_res.block_size", 1u);
+    m.add_f32("inkling2_loop.activation.situ_beta", 4.0f);
+    m.add_f32("inkling2_loop.activation.situ_linear_beta", 25.0f);
+    m.add_u32("inkling2_loop.loop.start", 1u);
+    m.add_u32("inkling2_loop.loop.end", 2u);
+    m.add_u32("inkling2_loop.loop.count", 3u);
+    m.add_u32("inkling2_loop.loop.gate_rank", kRank);
+    m.add_u32_arr("inkling2_loop.attention.sliding_window_pattern", {swa[0], swa[1], swa[2]});
+
+    m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, 0x101u);
+    m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, 0x202u);
+    m.add_f32_tensor("token_embd_norm.weight", {kEmbd}, 1.0f);
+    m.add_f32_tensor_data("output_res_query.weight", {kEmbd}, make_f32(kEmbd, 0x303u, 0.25f));
+    m.add_f32_tensor("output_norm.weight", {kEmbd}, 1.0f);
+
+    const char* ctrl_names[4] = {"q", "k", "v", "ffn"};
+    for (uint32_t il = 0; il < kLayers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const uint32_t hq = kHead * kDim;
+        const uint32_t kv = kKv * kDim;
+        const uint32_t bseed = 0x1000u + il * 97u;
+        m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, hq}, bseed + 1u);
+        m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kv}, bseed + 2u);
+        m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kv}, bseed + 3u);
+        m.add_q8_0_tensor(p + "attn_output.weight", {hq, kEmbd}, bseed + 4u);
+        m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, hq}, bseed + 5u);
+        m.add_q8_0_tensor(p + "attn_rel.weight", {kEmbd, kRel * kHead}, bseed + 6u);
+        m.add_q8_0_tensor(p + "attn_sink_proj.weight", {kEmbd, kHead}, bseed + 7u);
+        m.add_f32_tensor(p + "attn_q_clip.weight", {kDim, kHead}, 1.0f);
+        m.add_f32_tensor(p + "attn_rel_clip.weight", {kRel, kHead}, 1.0f);
+        m.add_f32_tensor_data(p + "attn_rel_bias.weight", {kRel, kWin}, make_f32(kRel * kWin, bseed + 8u, 0.1f));
+        m.add_f32_tensor_data(p + "attn_k_conv.weight", {kTaps, kv}, make_f32(kTaps * kv, bseed + 9u, 0.3f));
+        m.add_f32_tensor_data(p + "attn_v_conv.weight", {kTaps, kv}, make_f32(kTaps * kv, bseed + 10u, 0.3f));
+        m.add_f32_tensor_data(p + "attn_post_conv.weight", {kTaps, kEmbd}, make_f32(kTaps * kEmbd, bseed + 11u, 0.35f));
+        m.add_f32_tensor_data(p + "ffn_post_conv.weight", {kTaps, kEmbd}, make_f32(kTaps * kEmbd, bseed + 12u, 0.4f));
+        if (swa[il]) {
+            m.add_f32_tensor(p + "attn_norm.weight", {kEmbd}, 1.0f);
+        } else {
+            m.add_f32_tensor(p + "attn_q_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(p + "attn_k_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(p + "attn_v_inp_norm.weight", {kEmbd}, 1.0f);
+            m.add_q8_0_tensor(p + "attn_k_conv_proj.weight", {kEmbd, kTaps * kKv}, bseed + 13u);
+            m.add_q8_0_tensor(p + "attn_v_conv_proj.weight", {kEmbd, kTaps * kKv}, bseed + 14u);
+        }
+        if (il > 0) {
+            const uint32_t rq_cols = swa[il] ? 1u : 3u;
+            m.add_f32_tensor_data(p + "attn_res_query.weight", {kEmbd, rq_cols},
+                                  make_f32(kEmbd * rq_cols, bseed + 15u, 0.2f));
+        }
+        m.add_f32_tensor_data(p + "ffn_res_query.weight", {kEmbd}, make_f32(kEmbd, bseed + 16u, 0.2f));
+        m.add_f32_tensor(p + "ffn_norm.weight", {kEmbd}, 1.0f);
+        if (il >= 1u && il < 2u) {
+            m.add_f32_tensor_data(p + "loop_msg_query.weight", {kEmbd, 4u}, make_f32(kEmbd * 4u, bseed + 17u, 0.2f));
+            uint32_t cs = bseed + 20u;
+            for (const char* cn : ctrl_names) {
+                const std::string pre = p + "loop_" + cn + "_ctrl_";
+                m.add_f32_tensor_data(pre + "down.weight", {2 * kEmbd, kRank}, make_f32(2 * kEmbd * kRank, cs++, 0.15f));
+                m.add_f32_tensor_data(pre + "gain.weight", {kRank, kEmbd}, make_f32(kRank * kEmbd, cs++, 0.15f));
+                m.add_f32_tensor_data(pre + "forget.weight", {kRank, kEmbd}, make_f32(kRank * kEmbd, cs++, 0.15f));
+            }
+        }
+        m.add_f32_tensor_data(p + "ffn_gate_inp.weight", {kEmbd, kExp},
+                              make_f32(kEmbd * kExp, bseed + 40u, 1.5f, /*bf16_exact=*/true));
+        // IQ3_S (type 21: 110 B / 256) gate|up + IQ4_NL (type 20: 18 B / 32) down (matches GSQ-RCO-IQ3_S layout)
+        m.add_quant_tensor_seeded(p + "ffn_gate_up_exps.weight", 21u, 256u, 110u, {kEmbd, 2 * kFfExp, kExp},
+                                  bseed + 50u);
+        m.add_quant_tensor_seeded(p + "ffn_down_exps.weight", 20u, 32u, 18u, {kFfExp, kEmbd, kExp}, bseed + 60u);
+    }
+    m.write(model_path);
+}
+
 void write_synthetic_qwen4_nvfp4(const fs::path& model_path) {
     constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
@@ -476,6 +609,91 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path) {
             m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
         }
         m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+        m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+        m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+        m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+    }
+    m.write(model_path);
+}
+
+// Synthetic Qwen4 with s_dim == 128 and merged attn_qkv_gate + ssm_beta_alpha to exercise q4_gdn_decode_fused(_seqs),
+// multi-token BasinKV window(2..4) CUDA Graph capture, and R=2 halved step() parity.
+void write_synthetic_qwen4_s128(const fs::path& model_path) {
+    constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
+    constexpr uint32_t kExp = 8, kUsed = 2, kFfExp = 64, kFfSh = 64;
+    constexpr uint32_t kHead = 4, kKv = 2, kDim = 128, kRot = 64;
+    constexpr uint32_t kSDim = 128, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
+    constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+    constexpr uint32_t kIdxHeads = 4, kIdxDim = 128, kIdxTopK = 16;
+
+    GgufBuilder m;
+    m.add_str("general.architecture", "qwen4exp");
+    m.add_u32("qwen4exp.block_count", kLayers);
+    m.add_u32("qwen4exp.embedding_length", kEmbd);
+    m.add_u32("qwen4exp.vocab_size", kVocab);
+    m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    m.add_u32("qwen4exp.expert_count", kExp);
+    m.add_u32("qwen4exp.expert_used_count", kUsed);
+    m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+    m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+    m.add_u32("qwen4exp.hyper_connection.count", kHc);
+    m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+    m.add_u32("qwen4exp.attention.head_count", kHead);
+    m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+    m.add_u32("qwen4exp.attention.key_length", kDim);
+    m.add_u32("qwen4exp.attention.value_length", kDim);
+    m.add_u32("qwen4exp.rope.dimension_count", kRot);
+    m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    m.add_u32("qwen4exp.ssm.state_size", kSDim);
+    m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+    m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+    m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+    m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+    m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
+    m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u});
+    m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+    m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+    m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+
+    uint32_t seed = 300;
+    m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+    m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+    m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+    m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+    m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+
+    for (uint32_t il = 0; il < kLayers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(p + "hc_attn_down_inject.weight", {kHcDim, kHcLr + kHc}, ++seed);
+        m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+        m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+        m.add_q8_0_tensor(p + "hc_ffn_down_inject.weight", {kHcDim, kHcLr + kHc}, ++seed);
+        m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+        if (il == 0) {
+            m.add_q8_0_tensor(p + "attn_qkv_gate.weight", {kEmbd, kConvDim + kDInner}, ++seed);
+            m.add_q8_0_tensor(p + "ssm_beta_alpha.weight", {kEmbd, 2 * kVHeads}, ++seed);
+            m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+            m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+            m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+            m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+            m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+        } else {
+            m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+            m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+            m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+            m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+            m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+            m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+            m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+            m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+        }
+        m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
         m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
         m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
         m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
@@ -3160,6 +3378,181 @@ int main() {
                        (tag + ": both concurrent slots match solo greedy generation bit-for-bit").c_str());
             }
         }
+
+        // Partial-cache --batch-mtp on/auto + --defer-rank 0 + --snap-dtype fp16/bf16 + --draft-cache-boost +
+        // win_/step_seqs_ mutual exclusion.
+        {
+            ScopedEnv partial_gpu("STRATA_GPU_EXPERTS", "2");
+
+            auto run_partial_solo = [&](const std::vector<int32_t>& pr, int defer_rank, float draft_boost) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.defer_rank = defer_rank;
+                o.draft_cache_boost = draft_boost;
+                auto eng = Engine::open(o);
+                eng->eval(pr.data(), (int) pr.size(), true);
+                std::vector<int32_t> out;
+                int32_t next = most_likely(eng->logits(), eng->n_vocab());
+                out.push_back(next);
+                for (int i = 1; i < kWant; ++i) {
+                    eng->eval(&next, 1, true);
+                    next = most_likely(eng->logits(), eng->n_vocab());
+                    out.push_back(next);
+                }
+                return out;
+            };
+
+
+            struct Case {
+                const char* name;
+                BatchMtpMode mode;
+                int defer_rank;
+                int max_seqs;
+                float min_hit;
+                SnapDtype snap_dt;
+                float draft_boost;
+                bool graphs;
+                bool expect_draft;
+                bool expect_defer;
+            };
+            const Case cases[] = {
+                {"partial on+defer+fp16+boost eager", BatchMtpMode::kOn, 0, 2, 0.60f, SnapDtype::kFP16, 2.0f, false, true, true},
+                {"partial on+defer+bf16 graphs", BatchMtpMode::kOn, 0, 2, 0.60f, SnapDtype::kBF16, 2.0f, true, true, true},
+                {"partial auto defer=-1 skips", BatchMtpMode::kAuto, -1, 2, 0.05f, SnapDtype::kFP16, 1.0f, false, false, false},
+                {"partial auto max_seqs=1 skips", BatchMtpMode::kAuto, 0, 1, 0.05f, SnapDtype::kFP16, 1.0f, false, false, true},
+                {"partial auto max_seqs=2 drafts", BatchMtpMode::kAuto, 0, 2, 0.05f, SnapDtype::kBF16, 2.0f, true, true, true},
+            };
+
+            for (const Case& c : cases) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = c.graphs;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.batch = 2;
+                o.batch_mtp_mode = c.mode;
+                o.batch_mtp = c.mode != BatchMtpMode::kOff;
+                o.batch_mtp_max_seqs = c.max_seqs;
+                o.batch_mtp_min_hit = c.min_hit;
+                o.defer_rank = c.defer_rank;
+                o.snap_dtype = c.snap_dt;
+                o.draft_cache_boost = c.draft_boost;
+                auto eng = Engine::open(o);
+                expect(eng->steps_guesses(), (std::string("qwen4 ") + c.name + ": steps_guesses() active").c_str());
+
+                std::vector<int32_t> got_a, got_b;
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                got_a.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 1);
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                got_b.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 2);
+
+                bool saw_draft = false;
+                bool saw_all_skip = true;
+                const int64_t def0 = eng->stats().deferred_experts;
+                while ((int) got_a.size() < kWant || (int) got_b.size() < kWant) {
+                    const int seqs[2] = {1, 2};
+                    const int32_t feed[2] = {got_a.back(), got_b.back()};
+                    int32_t g[2] = {-1, -1};
+                    eng->draft_many(seqs, feed, 2, g);
+                    if (g[0] >= 0 || g[1] >= 0) {
+                        saw_draft = true;
+                        saw_all_skip = false;
+                    }
+                    if (c.graphs) eng->step_picks();
+                    eng->step(seqs, feed, 2, g);
+                    int kept[2] = {1, 1};
+                    int row = 0;
+                    for (int s = 0; s < 2; ++s) {
+                        std::vector<int32_t>& got = (s == 0) ? got_a : got_b;
+                        const int32_t p0 = eng->picked(row);
+                        if ((int) got.size() < kWant) got.push_back(p0);
+                        if (g[s] >= 0 && p0 == g[s] && (int) got.size() < kWant) {
+                            const int32_t p1 = eng->picked(row + 1);
+                            got.push_back(p1);
+                            kept[s] = 2;
+                        }
+                        row += (g[s] >= 0) ? 2 : 1;
+                    }
+                    eng->keep_step(kept);
+                }
+                got_a.resize(kWant);
+                got_b.resize(kWant);
+                const int64_t def_delta = eng->stats().deferred_experts - def0;
+                if (c.expect_draft) {
+                    expect(saw_draft, (std::string("qwen4 ") + c.name + ": draft_many produced guesses").c_str());
+                } else {
+                    expect(saw_all_skip, (std::string("qwen4 ") + c.name + ": draft_many cleanly skipped").c_str());
+                }
+                if (c.expect_defer) {
+                    expect(def_delta > 0, (std::string("qwen4 ") + c.name + ": deferred CPU misses in step()").c_str());
+                }
+                const auto pref_a = run_partial_solo(prompt_a, c.defer_rank, c.draft_boost);
+                const auto pref_b = run_partial_solo(prompt_b, c.defer_rank, c.draft_boost);
+                expect(got_a == pref_a && got_b == pref_b,
+                       (std::string("qwen4 ") + c.name + ": matches solo partial-cache greedy tokens").c_str());
+            }
+
+            // Mutual exclusion between window() (win_ > 0) and step() with guesses (!step_seqs_.empty()).
+            {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.batch = 2;
+                o.window = 2;
+                o.batch_mtp = true;
+                auto eng = Engine::open(o);
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                eng->copy_seq(0, 1);
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                eng->copy_seq(0, 2);
+
+                const int seqs[2] = {1, 2};
+                const int32_t feed[2] = {1, 2};
+                const int32_t g[2] = {3, 4};
+                eng->step(seqs, feed, 2, g);
+                bool threw_win = false;
+                try {
+                    const int32_t w[2] = {1, 2};
+                    eng->window(w, 2);
+                } catch (const std::logic_error&) {
+                    threw_win = true;
+                }
+                expect(threw_win, "qwen4 batch-mtp: window() throws while step() with guesses is unsettled");
+                const int kept[2] = {1, 1};
+                eng->keep_step(kept);
+
+                eng->bind(1);
+                const int32_t w[2] = {1, 2};
+                eng->window(w, 2);
+                bool threw_step = false;
+                try {
+                    eng->step(seqs, feed, 2, g);
+                } catch (const std::logic_error&) {
+                    threw_step = true;
+                }
+                expect(threw_step, "qwen4 batch-mtp: step() throws while window() is unsettled");
+                eng->keep(1);
+            }
+        }
     }
 
     // 14. BasinKV multi-sequence (--basinkv --batch > 0): Qwen4, Qwen35 (incl. --batch-mtp), and Inkling 2
@@ -3410,7 +3803,7 @@ int main() {
 
         const fs::path q4_bkv_path = tmp.path / "qwen4_bkv_batch.gguf";
         write_synthetic_qwen4_draft(q4_bkv_path);
-        verify_arch_batch("Qwen4", q4_bkv_path, "wht_int4", true, false);
+        verify_arch_batch("Qwen4", q4_bkv_path, "wht_int4", true, true);
 #if !defined(STRATA_GPU_METAL)
         verify_arch_batch("Qwen4-QSA", tmp.path / "qwen4_basinkv_qsa.gguf", "wht_int4", true, false, true);
 #endif
@@ -3420,6 +3813,482 @@ int main() {
         verify_arch_batch("Qwen35", q35_bkv_path, "int8", true, true);
 
         verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
+
+        // 13b. Qwen4 s_dim=128 fused GDN multi-seq (q4_gdn_decode_fused_seqs), multi-token BasinKV window(2..4)
+        //      CUDA Graph capture across resident_tokens & block boundaries, and multi-chunk differential UVA reseed.
+        const fs::path q4_s128_path = tmp.path / "qwen4_s128.gguf";
+        write_synthetic_qwen4_s128(q4_s128_path);
+        verify_arch_batch("Qwen4-s128", q4_s128_path, "wht_int4", false, false);
+
+        // 11a. BasinKV multi-token window(2..4) + keep(1..4) CUDA Graphs ON vs --no-graphs parity across
+        //      short-context (<= 256), crossing resident_tokens (254 -> 258), and long-context (> 256) block edges.
+        {
+            auto run_bkv_windows = [&](bool graphs) {
+                Options o;
+                o.model = q4_s128_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.basinkv_kv_quant = "wht_int4";
+                o.window = 4;
+                o.graphs = graphs;
+                auto eng = Engine::open(o);
+                eng->reset();
+                // Multi-chunk prefill to pos=250 (short-context), then window(4) + keep(2), window(4) crossing 256!
+                std::vector<int32_t> pre(250);
+                for (size_t i = 0; i < pre.size(); ++i) pre[i] = (int32_t) ((i * 5 + 1) % 60);
+                eval_chunks(*eng, pre, 50);
+                const int32_t w_short[4] = {11, 12, 13, 14};
+                eng->window(w_short, 4);   // records short-context window(4) graph (250..253 <= 256)
+                eng->keep(2);              // pos=252, short-context UVA truncate
+                eng->window(w_short, 4);   // replays short-context window(4) graph (252..255 <= 256)
+                eng->keep(2);              // pos=254
+                const int32_t w_cross[4] = {21, 22, 23, 24};
+                eng->window(w_cross, 4);   // crosses resident_tokens (254..257 > 256 -> head_key=30)
+                eng->keep(3);              // pos=257 (long-context)
+                // Incremental multi-chunk prefill in long context (exercises differential UVA rebuild_hot_slab_for_len)
+                std::vector<int32_t> inc(62);
+                for (size_t i = 0; i < inc.size(); ++i) inc[i] = (int32_t) ((i * 9 + 7) % 60);
+                eval_chunks(*eng, inc, 31);   // pos=319 (1 token before 16-tok block boundary 320)
+                for (int step = 0; step < 5; ++step) {
+                    const int32_t w_long[4] = {
+                        (int32_t) ((step * 3 + 5) % 60),
+                        (int32_t) ((step * 3 + 6) % 60),
+                        (int32_t) ((step * 3 + 7) % 60),
+                        (int32_t) ((step * 3 + 8) % 60),
+                    };
+                    const int wn = (step % 2 == 0) ? 4 : 3;
+                    eng->window(w_long, wn);
+                    eng->keep((step % 3) + 1);
+                }
+                const int32_t fin = 42;
+                eng->eval(&fin, 1, true);
+                return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+            };
+            bool win_ok = false;
+            try {
+                const std::vector<float> ref_ng = run_bkv_windows(false);
+                const std::vector<float> got_gr = run_bkv_windows(true);
+                double md = 0.0;
+                for (size_t v = 0; v < ref_ng.size(); ++v)
+                    md = std::max(md, std::fabs((double) got_gr[v] - (double) ref_ng[v]));
+                win_ok = !ref_ng.empty() && std::isfinite(md) && md < 1e-4 && cudaGetLastError() == cudaSuccess;
+                if (!win_ok) std::fprintf(stderr, "  Qwen4-s128 BasinKV window(3..4) graph diff: md=%g\n", md);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4-s128 BasinKV window(3..4) graph test failed: %s\n", e.what());
+            }
+            expect(win_ok, "Qwen4-s128: BasinKV multi-token window(3..4) + keep() CUDA Graphs matches --no-graphs");
+        }
+
+        // 11b. Partial-VRAM (!all_cached) Qwen4-s128: short-prefill stage_ring (n=48 < stage_ahead, cpu_share=0 & 0.25),
+        //      interleaved eval(48)->step(2)->eval(48)->end_read() prompt-buffer retention, and R=2 halved step() parity.
+        {
+            std::vector<int32_t> p96(96);
+            for (size_t i = 0; i < p96.size(); ++i) p96[i] = (int32_t) ((i * 13 + 3) % 60);
+
+            auto run_offload_ref = [&]() {
+                Options o;
+                o.model = q4_s128_path.string();
+                o.max_context = 256;
+                o.prompt_batch = 64;
+                o.threads = 2;
+                o.gpu_experts = false;
+                o.stage_ring = false;
+                o.cpu_share = 0.0f;
+                o.basinkv = true;
+                o.basinkv_resident = 256;
+                o.basinkv_cap = 4;
+                o.graphs = false;
+                auto eng = Engine::open(o);
+                eng->reset();
+                eng->eval(p96.data(), 48, false);
+                eng->eval(p96.data() + 48, 48, true);
+                eng->end_read();
+                for (int s = 0; s < 10; ++s) eng->eval(&dec_a[s], 1, true);
+                return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+            };
+            std::vector<float> ref_off;
+            try {
+                ref_off = run_offload_ref();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Qwen4-s128 offload ref failed: %s\n", e.what());
+            }
+
+            for (const char* hmode : {"0", "1", ""}) {
+                ScopedEnv env_h("STRATA_POLY_STEP_HALVES", hmode[0] ? hmode : nullptr);
+                bool off_ok = false;
+                try {
+                    Options o;
+                    o.model = q4_s128_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.threads = 2;
+                    o.gpu_experts = false;
+                    o.stage_ring = true;
+                    o.cpu_share = (hmode[0] == '0') ? 0.25f : 0.0f;
+                    o.basinkv = true;
+                    o.basinkv_resident = 256;
+                    o.basinkv_cap = 4;
+                    o.batch = 2;
+                    o.graphs = true;
+                    auto eng = Engine::open(o);
+                    if (eng->sequences() == 3 && !ref_off.empty()) {
+                        // Seq 1 & Seq 2 prefill 96 tokens via 48-tok stage_ring chunks; Seq 0 interleaves BYIELD-style
+                        // 48-tok piece -> R=2 step() on {1, 2} -> second 48-tok piece -> end_read().
+                        eng->bind(1);
+                        eng->reset();
+                        eng->eval(p96.data(), 48, false);
+                        eng->eval(p96.data() + 48, 48, true);
+                        eng->end_read();
+                        eng->copy_seq(1, 2);
+
+                        eng->bind(0);
+                        eng->reset();
+                        eng->eval(p96.data(), 48, false);
+                        for (int s = 0; s < 5; ++s) {
+                            const int seqs[2] = {1, 2};
+                            const int32_t toks[2] = {dec_a[s], dec_a[s]};
+                            eng->step(seqs, toks, 2);
+                        }
+                        eng->bind(0);
+                        eng->eval(p96.data() + 48, 48, true);
+                        eng->end_read();
+                        for (int s = 5; s < 10; ++s) {
+                            const int seqs[2] = {1, 2};
+                            const int32_t toks[2] = {dec_a[s], dec_a[s]};
+                            eng->step(seqs, toks, 2);
+                        }
+                        double md1 = 0.0, md2 = 0.0;
+                        for (int v = 0; v < eng->n_vocab(); ++v) {
+                            md1 = std::max(md1, std::fabs((double) eng->logits_of(0)[v] - (double) ref_off[(size_t) v]));
+                            md2 = std::max(md2, std::fabs((double) eng->logits_of(1)[v] - (double) ref_off[(size_t) v]));
+                        }
+                        off_ok = std::isfinite(md1) && std::isfinite(md2) && md1 < 1e-3 && md2 < 1e-3 &&
+                                 cudaGetLastError() == cudaSuccess;
+                        if (!off_ok)
+                            std::fprintf(stderr, "  Qwen4-s128 offload (halves=%s) diffs: md1=%g md2=%g\n",
+                                         hmode[0] ? hmode : "auto", md1, md2);
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4-s128 offload (halves=%s) failed: %s\n",
+                                 hmode[0] ? hmode : "auto", e.what());
+                }
+                expect(off_ok, (std::string("Qwen4-s128 offload stage_ring + BYIELD + R=2 step (halves=") +
+                                (hmode[0] ? hmode : "auto") + ") matches single-seq")
+                                   .c_str());
+            }
+        }
+    }
+
+    // 13. Inkling 2 (GSQ-IQ3_S + IQ4_NL) partial-VRAM multi-row doorbell, whole-step graph replay,
+    //     deferred multi-row f_conv isolation, default pool+doorbell, and right-sized VMM prompt lending.
+    {
+        const fs::path ink_iq3s_path = tmp.path / "inkling2_nonzero_iq3s.gguf";
+        write_synthetic_inkling2_nonzero_iq3s(ink_iq3s_path);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const std::vector<int32_t> prompt_a = {3, 7, 11, 15, 19, 23, 27};
+        const std::vector<int32_t> prompt_b = {2, 5, 9, 14, 18, 21, 25, 29, 33, 37, 41};
+        const int32_t dec_a[6] = {4, 12, 20, 28, 36, 44};
+        const int32_t dec_b[6] = {6, 13, 22, 31, 39, 47};
+        // 13a. Partial-VRAM (10/24 experts cached in VRAM, 14 on CPU) --batch 2 step() doorbell + whole-step graph
+        //      parity against single-sequence eval(1).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "10");
+            bool ok = false;
+            try {
+                auto make_o = [&](int batch) {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.graphs = true;
+                    o.kv_grow = false;
+                    o.freeze_experts = true;
+                    o.cpu_share = 0;
+                    o.threads = 4;
+                    o.batch = batch;
+                    o.kv_format = default_kv;
+                    return o;
+                };
+
+                auto run_solo = [&](const std::vector<int32_t>& pr, const int32_t* dec) {
+                    auto ref = Engine::open(make_o(0));
+                    ref->reset();
+                    ref->eval(pr.data(), (int) pr.size(), false);
+                    std::vector<std::vector<float>> outs;
+                    for (int s = 0; s < 6; ++s) {
+                        ref->eval(&dec[s], 1, true);
+                        outs.emplace_back(ref->logits(), ref->logits() + ref->n_vocab());
+                    }
+                    return outs;
+                };
+
+                const auto ref_a = run_solo(prompt_a, dec_a);
+                const auto ref_b = run_solo(prompt_b, dec_b);
+
+                auto bat = Engine::open(make_o(2));
+                bat->bind(1);
+                bat->reset();
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->reset();
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+
+                double max_diff_a = 0.0, max_diff_b = 0.0;
+                double max_abs_val = 0.0;
+                const int seqs[2] = {1, 2};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs, feed, 2);
+                    for (int v = 0; v < bat->n_vocab(); ++v) {
+                        const double la = bat->logits_of(0)[v];
+                        const double lb = bat->logits_of(1)[v];
+                        max_abs_val = std::max({max_abs_val, std::fabs(la), std::fabs(lb)});
+                        max_diff_a = std::max(max_diff_a, std::fabs(la - (double) ref_a[(size_t) s][(size_t) v]));
+                        max_diff_b = std::max(max_diff_b, std::fabs(lb - (double) ref_b[(size_t) s][(size_t) v]));
+                    }
+                }
+                const Stats st = bat->stats();
+                ok = std::isfinite(max_diff_a) && std::isfinite(max_diff_b) && max_abs_val > 1e-4 &&
+                     max_diff_a <= 1e-5 && max_diff_b <= 1e-5 && st.cpu_experts > 0 && st.gpu_experts > 0 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  Inkling2 partial-VRAM batch-2 doorbell failed: diff_a=%g diff_b=%g max_val=%g "
+                                 "cpu_exp=%lld gpu_exp=%lld\n",
+                                 max_diff_a, max_diff_b, max_abs_val, (long long) st.cpu_experts,
+                                 (long long) st.gpu_experts);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 partial-VRAM batch-2 doorbell threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 (IQ3_S/IQ4_NL) partial-VRAM --batch 2 doorbell + whole-step graph matches solo eval");
+        }
+
+        // 13b. Partial-VRAM --batch 2 with --defer-rank 2 (bell_add_ink_defer_rows + whole-step graph):
+        //      matches host-routed moe_defer (STRATA_POLY_BELL=0, --no-graphs) and is invariant under {1, 2} <-> {2, 1}
+        //      sequence row permutation (no cross-sequence past_f state contamination).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "10");
+            bool ok = false;
+            try {
+                auto make_def_o = [&](bool graphs) {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 64;
+                    o.graphs = graphs;
+                    o.kv_grow = false;
+                    o.freeze_experts = true;
+                    o.cpu_share = 0;
+                    o.threads = 4;
+                    o.defer_rank = 2;
+                    o.batch = 2;
+                    o.kv_format = default_kv;
+                    return o;
+                };
+
+                std::vector<float> host_a, host_b;
+                {
+                    ScopedEnv bell_off("STRATA_POLY_BELL", "0");
+                    auto ref = Engine::open(make_def_o(false));
+                    ref->bind(1);
+                    ref->reset();
+                    ref->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                    ref->bind(2);
+                    ref->reset();
+                    ref->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                    const int seqs[2] = {1, 2};
+                    for (int s = 0; s < 6; ++s) {
+                        const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                        ref->step(seqs, feed, 2);
+                    }
+                    host_a.assign(ref->logits_of(0), ref->logits_of(0) + ref->n_vocab());
+                    host_b.assign(ref->logits_of(1), ref->logits_of(1) + ref->n_vocab());
+                }
+
+                auto bat = Engine::open(make_def_o(true));
+                bat->bind(1);
+                bat->reset();
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->reset();
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs12[2] = {1, 2};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs12, feed, 2);
+                }
+
+                auto bat_rev = Engine::open(make_def_o(true));
+                bat_rev->bind(1);
+                bat_rev->reset();
+                bat_rev->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat_rev->bind(2);
+                bat_rev->reset();
+                bat_rev->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs21[2] = {2, 1};
+                for (int s = 0; s < 6; ++s) {
+                    const int32_t feed[2] = {dec_b[s], dec_a[s]};
+                    bat_rev->step(seqs21, feed, 2);
+                }
+
+                double max_diff_host_a = 0.0, max_diff_host_b = 0.0;
+                double max_diff_perm_a = 0.0, max_diff_perm_b = 0.0;
+                for (int v = 0; v < bat->n_vocab(); ++v) {
+                    max_diff_host_a = std::max(max_diff_host_a,
+                                               std::fabs((double) bat->logits_of(0)[v] - (double) host_a[(size_t) v]));
+                    max_diff_host_b = std::max(max_diff_host_b,
+                                               std::fabs((double) bat->logits_of(1)[v] - (double) host_b[(size_t) v]));
+                    max_diff_perm_a = std::max(max_diff_perm_a,
+                                               std::fabs((double) bat->logits_of(0)[v] - (double) bat_rev->logits_of(1)[v]));
+                    max_diff_perm_b = std::max(max_diff_perm_b,
+                                               std::fabs((double) bat->logits_of(1)[v] - (double) bat_rev->logits_of(0)[v]));
+                }
+                const Stats st = bat->stats();
+                ok = std::isfinite(max_diff_host_a) && std::isfinite(max_diff_host_b) &&
+                     std::isfinite(max_diff_perm_a) && std::isfinite(max_diff_perm_b) &&
+                     max_diff_host_a <= 1e-5 && max_diff_host_b <= 1e-5 &&
+                     max_diff_perm_a <= 1e-5 && max_diff_perm_b <= 1e-5 &&
+                     st.deferred_experts > 0 && cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  Inkling2 batch-2 bell_add_ink_defer_rows failed: host=(%g,%g) perm=(%g,%g) def_exp=%lld\n",
+                                 max_diff_host_a, max_diff_host_b, max_diff_perm_a, max_diff_perm_b,
+                                 (long long) st.deferred_experts);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 batch-2 bell_add_ink_defer_rows threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 partial-VRAM --batch 2 --defer-rank 2 bell_add_ink_defer_rows matches host moe_defer & row-perm");
+        }
+
+        // 13c. Bounded RAM cold pool (--ram-experts-mib 16) + --batch 2 doorbell parity by default (and STRATA_POLY_BELL=nopool escape hatch).
+        {
+            ScopedEnv cap_env("STRATA_GPU_EXPERTS", "8");
+            bool ok = false;
+            try {
+                Options o;
+                o.model = ink_iq3s_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 64;
+                o.graphs = true;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.cpu_share = 0;
+                o.ram_experts_mib = 16;
+                o.threads = 4;
+                o.batch = 2;
+                o.kv_format = default_kv;
+
+                Options ref_o = o;
+                ref_o.batch = 0;
+                ref_o.ram_experts_mib = -1;
+
+                auto ref_a_eng = Engine::open(ref_o);
+                ref_a_eng->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                for (int s = 0; s < 4; ++s) ref_a_eng->eval(&dec_a[s], 1, true);
+                const std::vector<float> ref_a(ref_a_eng->logits(), ref_a_eng->logits() + ref_a_eng->n_vocab());
+
+                // Default (no STRATA_POLY_BELL env): pool_ uses doorbell automatically on bare-metal (!pool_uncached_).
+                auto bat = Engine::open(o);
+                bat->bind(1);
+                bat->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                bat->bind(2);
+                bat->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                const int seqs[2] = {1, 2};
+                for (int s = 0; s < 4; ++s) {
+                    const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                    bat->step(seqs, feed, 2);
+                }
+                double max_diff_def = 0.0;
+                for (int v = 0; v < bat->n_vocab(); ++v)
+                    max_diff_def = std::max(max_diff_def,
+                                            std::fabs((double) bat->logits_of(0)[v] - (double) ref_a[(size_t) v]));
+
+                // Escape hatch STRATA_POLY_BELL=nopool: host-routed pool_ fallback also agrees within 1e-5.
+                double max_diff_nopool = 0.0;
+                bool nopool_cpu_ok = false;
+                {
+                    ScopedEnv nopool_env("STRATA_POLY_BELL", "nopool");
+                    auto bat_np = Engine::open(o);
+                    bat_np->bind(1);
+                    bat_np->eval(prompt_a.data(), (int) prompt_a.size(), false);
+                    bat_np->bind(2);
+                    bat_np->eval(prompt_b.data(), (int) prompt_b.size(), false);
+                    for (int s = 0; s < 4; ++s) {
+                        const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                        bat_np->step(seqs, feed, 2);
+                    }
+                    for (int v = 0; v < bat_np->n_vocab(); ++v)
+                        max_diff_nopool = std::max(max_diff_nopool,
+                                                   std::fabs((double) bat_np->logits_of(0)[v] - (double) ref_a[(size_t) v]));
+                    nopool_cpu_ok = bat_np->stats().cpu_experts > 0;
+                }
+
+                ok = std::isfinite(max_diff_def) && max_diff_def <= 1e-5 &&
+                     std::isfinite(max_diff_nopool) && max_diff_nopool <= 1e-5 &&
+                     bat->stats().cpu_experts > 0 && nopool_cpu_ok && cudaGetLastError() == cudaSuccess;
+                if (!ok)
+                    std::fprintf(stderr, "  Inkling2 pool+bell failed: def_diff=%g nopool_diff=%g\n",
+                                 max_diff_def, max_diff_nopool);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 pool+bell threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 --ram-experts-mib 16 --batch 2 default pool+doorbell (and STRATA_POLY_BELL=nopool) matches solo eval");
+        }
+#endif
+
+        // 13d. Right-sized VMM prompt lending: short turn (40 tokens -> 256-row bucket) followed by wider turn
+        //      (300 tokens -> 512-row bucket, testing live prompt_map_ growth and lend_prompt() reclaim).
+        {
+            bool ok = false;
+            try {
+                Options o;
+                o.model = ink_iq3s_path.string();
+                o.max_context = 1024;
+                o.prompt_batch = 1024;
+                o.graphs = true;
+                o.kv_grow = true;
+                o.threads = 4;
+                o.batch = 1;
+                o.kv_format = default_kv;
+
+                std::vector<int32_t> short_turn(40), wide_turn(300);
+                for (size_t i = 0; i < short_turn.size(); ++i) short_turn[i] = (int32_t) ((i * 7 + 3) % 60);
+                for (size_t i = 0; i < wide_turn.size(); ++i) wide_turn[i] = (int32_t) ((i * 5 + 1) % 60);
+
+                auto eng = Engine::open(o);
+                eng->bind(1);
+                eng->reset();
+                const bool r1 = eng->read(short_turn.data(), (int) short_turn.size());
+                eng->end_read();
+                const int s1[1] = {1};
+                const int32_t t1 = 17;
+                eng->step(s1, &t1, 1);
+                // Grow prompt_map_ from 256-row bucket -> 512-row bucket across consecutive evals without end_read()
+                eng->eval(short_turn.data(), (int) short_turn.size(), false);
+                eng->eval(wide_turn.data(), (int) wide_turn.size(), false);
+                eng->end_read();
+                const int32_t t2 = 29;
+                eng->step(s1, &t2, 1);
+
+                bool all_finite = r1;
+                for (int v = 0; v < eng->n_vocab(); ++v)
+                    all_finite = all_finite && std::isfinite(eng->logits_of(0)[v]);
+                ok = all_finite && cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  Inkling2 right-sized prompt lending test threw: %s\n", e.what());
+            }
+            expect(ok, "Inkling 2 right-sized prompt_map_ bucket lending (256 -> 512 rows + lend_prompt) succeeds");
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

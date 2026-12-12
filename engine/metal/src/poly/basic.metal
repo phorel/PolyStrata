@@ -135,6 +135,74 @@ template [[host_name("poly_gemv_v4_r2")]] kernel decltype(poly_gemv_v4_r_t<2>) p
 template [[host_name("poly_gemv_v4_r4")]] kernel decltype(poly_gemv_v4_r_t<4>) poly_gemv_v4_r_t<4>;
 template [[host_name("poly_gemv_v4_r8")]] kernel decltype(poly_gemv_v4_r_t<8>) poly_gemv_v4_r_t<8>;
 
+// Barrier-free 4-SG multi-row BF16/F32 GEMV (1 SG = 32 lanes per output row, 4 outputs/TG, zero TG memory).
+kernel void poly_gemv_v4_sg_1(constant BasicArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const uint o = grp * 4u + warp;
+    if (o >= uint(a.rows)) return;
+    const int n4 = a.n >> 2;
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(a.p[1]);
+    float acc = 0.0f;
+    if (a.kind) {
+        device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+#pragma clang loop unroll_count(2)
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+            acc += dot(wf, float4(x4[i]));
+        }
+    } else {
+        device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + ulong(o) * ulong(n4);
+#pragma clang loop unroll_count(2)
+        for (int i = int(lane); i < n4; i += 32) acc += dot(float4(w4[i]), float4(x4[i]));
+    }
+    const float sum = simd_sum(acc);
+    if (lane == 0u) a.p[2][o] = sum;
+}
+
+template<int MAXR>
+kernel void poly_gemv_v4_sg_r_t(constant BasicArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const uint o = grp * 4u + warp;
+    if (o >= uint(a.rows)) return;
+    const int n4 = a.n >> 2;
+    const int ntok = int(a.count);
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(a.p[1]);
+    float acc[MAXR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) acc[t] = 0.0f;
+    if (a.kind) {
+        device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+#pragma clang loop unroll(full)
+            for (int t = 0; t < MAXR; ++t) {
+                if (MAXR == 2 || t < ntok) acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + uint(i)]));
+            }
+        }
+    } else {
+        device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = float4(w4[i]);
+#pragma clang loop unroll(full)
+            for (int t = 0; t < MAXR; ++t) {
+                if (MAXR == 2 || t < ntok) acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + uint(i)]));
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) {
+        if (MAXR == 2 || t < ntok) {
+            const float sum = simd_sum(acc[t]);
+            if (lane == 0u) a.p[2][ulong(t) * ulong(a.rows) + o] = sum;
+        }
+    }
+}
+template [[host_name("poly_gemv_v4_sg_r2")]] kernel decltype(poly_gemv_v4_sg_r_t<2>) poly_gemv_v4_sg_r_t<2>;
+template [[host_name("poly_gemv_v4_sg_r4")]] kernel decltype(poly_gemv_v4_sg_r_t<4>) poly_gemv_v4_sg_r_t<4>;
+template [[host_name("poly_gemv_v4_sg_r8")]] kernel decltype(poly_gemv_v4_sg_r_t<8>) poly_gemv_v4_sg_r_t<8>;
+
 kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;
     const uint n4 = uint(a.n);
@@ -216,8 +284,24 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
     else if (a.kind == 9) {
         int pair = i < uint(a.n) ? 0 : 2; ulong j = i < uint(a.n) ? i : i-a.n;
         reinterpret_cast<device uint*>(a.p[pair+1])[j]=reinterpret_cast<device uint*>(a.p[pair])[j];
+    } else if (a.kind == 10) {
+        a.p[1][i] = float(reinterpret_cast<device const half*>(a.p[0])[i]);
     }
 
+}
+
+inline ushort basic_snap_pack_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+inline ushort basic_snap_pack_f16(float v, thread bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return as_type<ushort>(half(v));
 }
 
 struct ConvArgs {
@@ -225,10 +309,12 @@ struct ConvArgs {
     device float* state;
     device const float* w;
     device float* out;
-    device float* snap;
+    device void* snap;
+    device void* snap_ovf;
     ulong stride;
     int channels, rows, kind;
     uint snaps;
+    int snap_fmt, pad;
 };
 // A channel's input at row r: B * x (kind 0) or x (kind 1); before the call's first row, the state's (it holds the
 // `past` values before row 0, oldest first)
@@ -257,9 +343,35 @@ kernel void poly_conv(constant ConvArgs& a [[buffer(0)]], uint2 tg [[threadgroup
     }
     a.out[ulong(row)*a.channels+c]=y;
     if (a.snap && row < 32 && ((a.snaps >> row) & 1u)) {   // the state after this row
-        device float* dst = a.snap + ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
-        if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
-        else { dst[0]=s1; dst[1]=v; }
+        const ulong off = ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
+        if (a.snap_fmt == 0) {
+            device float* dst = static_cast<device float*>(a.snap) + off;
+            if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
+            else { dst[0]=s1; dst[1]=v; }
+        } else if (a.snap_fmt == 1) {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            bool ovf = false;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(s2, ovf);
+                dst[2] = basic_snap_pack_f16(v, ovf);
+            } else {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(v, ovf);
+            }
+            if (ovf && a.snap_ovf)
+                atomic_fetch_or_explicit(static_cast<device atomic_uint*>(a.snap_ovf), 1u, memory_order_relaxed);
+        } else {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(s2);
+                dst[2] = basic_snap_pack_bf16(v);
+            } else {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(v);
+            }
+        }
     }
 }
 // The state after the call's last row: the last `past` inputs, the old state's where the call has fewer rows (read
@@ -281,7 +393,7 @@ struct RouteArgs {
     float in_scale, w_scale;
     int norm, route_top;
     float skip_weight;
-    int skip_min, tail_renorm, pad;
+    int skip_min, tail_renorm, bias_from_rank;
 };
 kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
@@ -321,21 +433,87 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         int e=lane+32*k;
         pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0): -INFINITY;
     }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, a.experts) instead of leaving `at == a.experts`.
+    // Clamp +INFINITY logits under gate == 4 to FLT_MAX so softmax exp(mine - mx_c) produces 1.0 instead of 0/NaN.
+    // Finite scores are untouched, keeping the normal path bit-identical.
+    for (int k = 0; k < per; ++k) {
+        int e = int(lane) + 32 * k;
+        if (e < a.experts) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = a.gate == 4 ? -INFINITY : 0.0f;
+            } else if (a.gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
+        }
+    }
     float sum=0, mine=0; int my_id=0;
-    for(int j=0;j<a.used;++j) {
-        float best=-INFINITY; int at=a.experts;
-        for(int k=0;k<per;++k) if(pick[k]>best) {best=pick[k];at=lane+32*k;}
-        for(int o=16;o;o>>=1) {
-            float b=simd_shuffle_xor(best,o); int id=simd_shuffle_xor(at,o);
-            if(b>best || (b==best && id<at)) {best=b;at=id;}
+    const int k0 = (a.gate == 4 && a.bias_from_rank > 0) ? min(a.bias_from_rank, a.used) : 0;
+    if (k0 > 0) {
+        float raw_pick[16];
+        for (int k = 0; k < per; ++k) {
+            int e = int(lane) + 32 * k;
+            raw_pick[k] = e < a.experts ? (p[k] > -INFINITY ? p[k] : -FLT_MAX) : -INFINITY;
         }
-        float pw=0;
-        if(at<a.experts) {
-            for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
-            pw=simd_shuffle(pw,at%32);
+        for (int j = 0; j < a.used; ++j) {
+            float best = -INFINITY; int at = a.experts;
+            if (j < k0) {
+                for (int k = 0; k < per; ++k) if (raw_pick[k] > best) { best = raw_pick[k]; at = int(lane) + 32 * k; }
+            } else {
+                for (int k = 0; k < per; ++k) if (pick[k] > best) { best = pick[k]; at = int(lane) + 32 * k; }
+            }
+            for (int o = 16; o; o >>= 1) {
+                float b = simd_shuffle_xor(best, o); int id = simd_shuffle_xor(at, o);
+                if (b > best || (b == best && id < at)) { best = b; at = id; }
+            }
+            if (at >= a.experts) at = j < a.experts ? j : 0;
+            float pw = -INFINITY;
+            if (at < a.experts) {
+                for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = p[k]; raw_pick[k] = -INFINITY; pick[k] = -INFINITY; }
+                pw = simd_shuffle(pw, at % 32);
+            }
+            sum += pw;
+            if (int(lane) == j) { mine = pw; my_id = at; }
         }
-        sum+=pw;
-        if(int(lane)==j) {mine=pw;my_id=at;}
+        // Re-sort tail [k0, used) descending by unbiased raw scaled logit (ties: lower expert id).
+        if (k0 < a.used) {
+            float rem_v = (int(lane) >= k0 && int(lane) < a.used) ? mine : -INFINITY;
+            int rem_id = (int(lane) >= k0 && int(lane) < a.used) ? my_id : a.experts;
+            float out_v = mine;
+            int out_id = my_id;
+            for (int s = k0; s < a.used; ++s) {
+                float best = rem_v;
+                int at = rem_id;
+                for (int o = 16; o; o >>= 1) {
+                    float b = simd_shuffle_xor(best, o);
+                    int id = simd_shuffle_xor(at, o);
+                    if (b > best || (b == best && id < at)) { best = b; at = id; }
+                }
+                if (int(lane) == s) { out_v = best; out_id = at; }
+                if (rem_id == at) { rem_v = -INFINITY; rem_id = a.experts; }
+            }
+            mine = out_v;
+            my_id = out_id;
+        }
+    } else {
+        for(int j=0;j<a.used;++j) {
+            float best=-INFINITY; int at=a.experts;
+            for(int k=0;k<per;++k) if(pick[k]>best) {best=pick[k];at=lane+32*k;}
+            for(int o=16;o;o>>=1) {
+                float b=simd_shuffle_xor(best,o); int id=simd_shuffle_xor(at,o);
+                if(b>best || (b==best && id<at)) {best=b;at=id;}
+            }
+            if (at >= a.experts) at = j < a.experts ? j : 0;
+            float pw = a.gate == 4 ? -INFINITY : 0.0f;
+            if(at<a.experts) {
+                for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
+                pw=simd_shuffle(pw,at%32);
+                if (a.gate != 4 && !isfinite(pw)) pw = 0.0f;
+            }
+            sum+=pw;
+            if(int(lane)==j) {mine=pw;my_id=at;}
+        }
     }
     if (a.gate == 4) {
         const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
@@ -395,6 +573,289 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
     }
 }
 
+struct RouteConsensusArgs {
+    device const float* logits;
+    device const ulong* slots;
+    device int* ids;
+    device float* weights;
+    int experts, used, rows, bias_from_rank;
+    float in_scale, vram_bias, consensus_bias, w_scale;
+    int norm;
+    int pad;
+};
+kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint s_forced[16];
+    if (tid < 16u) atomic_store_explicit(&s_forced[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int row = int(sg);
+    const int k0 = clamp(a.bias_from_rank, 0, a.used);
+    const int per = a.experts <= 64 ? 2 : a.experts <= 128 ? 4 : a.experts <= 256 ? 8 : 16;
+    float p[16], raw_p[16];
+    uint picked_bits = 0u;
+    for (int k = 0; k < per; ++k) {
+        int e = int(lane) + 32 * k;
+        float v = (row < a.rows && e < a.experts) ? a.logits[ulong(row) * a.experts + e] * a.in_scale : -INFINITY;
+        float rp = v;
+        // Guard against non-finite or -inf logits: keep valid experts strictly above -INFINITY in p[] so Pass 1/2
+        // never emit `at == a.experts`, keep raw_p[] at -INFINITY for NaN/-inf so degenerate rows get zero weight,
+        // and clamp +INFINITY to FLT_MAX so final softmax produces 1.0 instead of 0/NaN. Finite inputs are untouched.
+        if (row < a.rows && e < a.experts) {
+            if (!(v > -INFINITY)) {
+                v = -FLT_MAX;
+                rp = -INFINITY;
+            } else if (!isfinite(v)) {
+                v = FLT_MAX;
+                rp = FLT_MAX;
+            }
+        }
+        p[k] = v;
+        raw_p[k] = rp;
+    }
+
+    // Pass 1: unbiased Top-k0 per row; union all cold misses (slots[e] == 0) into s_forced.
+    float mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < k0; ++j) {
+        float best = -INFINITY;
+        int at = a.experts;
+        for (int k = 0; k < per; ++k) if (p[k] > best) { best = p[k]; at = int(lane) + 32 * k; }
+        for (int o = 16; o; o >>= 1) {
+            float b = simd_shuffle_xor(best, o);
+            int id = simd_shuffle_xor(at, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; }
+        }
+        if (at >= a.experts) at = j < a.experts ? j : 0;
+        float pw = -INFINITY;
+        if (at < a.experts) {
+            for (int k = 0; k < per; ++k) {
+                if (int(lane) + 32 * k == at) {
+                    pw = raw_p[k];
+                    p[k] = -INFINITY;
+                    picked_bits |= (1u << k);
+                }
+            }
+            pw = simd_shuffle(pw, at & 31);
+        }
+        if (int(lane) == j) { mine = pw; my_id = at; }
+        if (lane == 0u && row < a.rows && at < a.experts) {
+            bool in_vram = a.slots != nullptr && a.slots[at] != 0ul;
+            if (!in_vram) atomic_fetch_or_explicit(&s_forced[at >> 5], 1u << (at & 31), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 2: select remaining tail slots [k0, used) using VRAM (+vram_bias) U C_forced (+consensus_bias).
+    float pick[16];
+    for (int k = 0; k < per; ++k) {
+        int e = int(lane) + 32 * k;
+        if (row < a.rows && e < a.experts && !(picked_bits & (1u << k))) {
+            bool in_vram = a.slots != nullptr && a.slots[e] != 0ul;
+            float bonus = 0.0f;
+            if (in_vram) {
+                bonus = a.vram_bias;
+            } else {
+                uint mask = atomic_load_explicit(&s_forced[e >> 5], memory_order_relaxed);
+                if ((mask >> (e & 31)) & 1u) bonus = a.consensus_bias;
+            }
+            float pk = raw_p[k] + bonus;
+            if (!(pk > -INFINITY)) pk = -FLT_MAX;
+            pick[k] = pk;
+        } else {
+            pick[k] = -INFINITY;
+        }
+    }
+    for (int j = k0; j < a.used; ++j) {
+        float best = -INFINITY;
+        int at = a.experts;
+        for (int k = 0; k < per; ++k) if (pick[k] > best) { best = pick[k]; at = int(lane) + 32 * k; }
+        for (int o = 16; o; o >>= 1) {
+            float b = simd_shuffle_xor(best, o);
+            int id = simd_shuffle_xor(at, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; }
+        }
+        if (at >= a.experts) at = j < a.experts ? j : 0;
+        float pw = -INFINITY;
+        if (at < a.experts) {
+            for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = raw_p[k]; pick[k] = -INFINITY; }
+            pw = simd_shuffle(pw, at & 31);
+        }
+        if (int(lane) == j) { mine = pw; my_id = at; }
+    }
+
+    // Re-sort tail [k0, used) descending by unbiased raw scaled logit (ties: lower expert id).
+    if (k0 < a.used) {
+        float rem_v = (int(lane) >= k0 && int(lane) < a.used) ? mine : -INFINITY;
+        int rem_id = (int(lane) >= k0 && int(lane) < a.used) ? my_id : a.experts;
+        float out_v = mine;
+        int out_id = my_id;
+        for (int s = k0; s < a.used; ++s) {
+            float best = rem_v;
+            int at = rem_id;
+            for (int o = 16; o; o >>= 1) {
+                float b = simd_shuffle_xor(best, o);
+                int id = simd_shuffle_xor(at, o);
+                if (b > best || (b == best && id < at)) { best = b; at = id; }
+            }
+            if (int(lane) == s) { out_v = best; out_id = at; }
+            if (rem_id == at) { rem_v = -INFINITY; rem_id = a.experts; }
+        }
+        mine = out_v;
+        my_id = out_id;
+    }
+
+    if (row >= a.rows) return;
+    const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
+    float mx_c = ok ? mine : -INFINITY;
+    mx_c = simd_max(mx_c);
+    float wc = (ok && isfinite(mx_c)) ? exp(mine - mx_c) : 0.0f;
+    float sum_c = simd_sum(wc);
+    if (int(lane) >= a.used) return;
+    if (my_id < 0 || my_id >= a.experts) {
+        a.ids[ulong(row) * a.used + lane] = 0;
+        a.weights[ulong(row) * a.used + lane] = 0.0f;
+        return;
+    }
+    if (a.norm) wc /= max(sum_c, 6.103515625e-5f);
+    if (a.w_scale != 0.0f) wc *= a.w_scale;
+    a.ids[ulong(row) * a.used + lane] = my_id;
+    a.weights[ulong(row) * a.used + lane] = wc;
+}
+
+// Parallel 8-SG (256 threads/row) MoE router for experts in [64, 512] (unpruned): PER=1 (<=256) or PER=2 (257..512).
+// Preserves exact tie-breaking (lowest expert index) and parity with poly_route across gates 0..4 and non-finite logits.
+template<int PER>
+kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_mx[8], s_sum[8], s_best[8], s_pw[8];
+    threadgroup int s_id[8];
+
+    float p[PER], pick[PER];
+    float mx = -INFINITY;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < PER; ++k) {
+        const int e = int(tid) + 256 * k;
+        p[k] = e < a.experts ? a.logits[ulong(row) * ulong(a.experts) + ulong(e)] * a.in_scale : -INFINITY;
+        mx = max(mx, p[k]);
+    }
+    if (a.gate == 0) {
+        mx = simd_max(mx);
+        if (lane == 0u) s_mx[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                 max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+        float sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            p[k] = e < a.experts ? exp(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) s_sum[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sum = ((s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])) +
+              ((s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]));
+        const float inv = 1.0f / sum;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) p[k] *= inv;
+    } else if (a.gate == 3) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+            p[k] = e < a.experts ? 1.0f / (1.0f + exp(-p[k])) : -INFINITY;
+        }
+    } else if (a.gate == 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    } else {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const float x = p[k];
+            p[k] = a.gate == 1 ? 1.0f / (1.0f + exp(-x)) : sqrt(x > 20.0f ? x : log(1.0f + exp(x)));
+        }
+    }
+    if (a.gate != 3 && a.gate != 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+    float sum = 0.0f, mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < a.used; ++j) {
+        float best = -INFINITY, bp = 0.0f;
+        int at = a.experts;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            if (pick[k] > best) {
+                best = pick[k];
+                at = int(tid) + 256 * k;
+                bp = p[k];
+            }
+        }
+        for (int o = 16; o; o >>= 1) {
+            const float b = simd_shuffle_xor(best, o);
+            const int id = simd_shuffle_xor(at, o);
+            const float wv = simd_shuffle_xor(bp, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; bp = wv; }
+        }
+        if (lane == 0u) { s_best[sg] = best; s_id[sg] = at; s_pw[sg] = bp; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float g_best = s_best[0], g_pw = s_pw[0];
+        int g_at = s_id[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (s_best[s] > g_best || (s_best[s] == g_best && s_id[s] < g_at)) {
+                g_best = s_best[s]; g_at = s_id[s]; g_pw = s_pw[s];
+            }
+        }
+        if (g_at >= a.experts) {
+            g_at = a.experts;
+            g_pw = 0.0f;
+        }
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            if (int(tid) + 256 * k == g_at) pick[k] = -INFINITY;
+        }
+        sum += g_pw;
+        if (int(tid) == j) { mine = g_pw; my_id = g_at; }
+        if (j + 1 < a.used) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0u) return;
+    if (a.gate == 4) {
+        const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
+        float mx_c = ok ? mine : -INFINITY;
+        mx_c = simd_max(mx_c);
+        const float wc = (ok && isfinite(mx_c)) ? exp(mine - mx_c) : 0.0f;
+        const float sum_c = simd_sum(wc);
+        mine = wc;
+        sum = sum_c;
+    }
+    if (int(lane) >= a.used) return;
+    if (my_id < 0 || my_id >= a.experts) {
+        a.ids[ulong(row) * ulong(a.used) + lane] = 0;
+        a.weights[ulong(row) * ulong(a.used) + lane] = 0.0f;
+        return;
+    }
+    if (a.norm) mine /= max(sum, 6.103515625e-5f);
+    if (a.escale) mine *= a.escale[my_id];
+    if (a.w_scale != 0.0f) mine *= a.w_scale;
+    a.ids[ulong(row) * ulong(a.used) + lane] = my_id;
+    a.weights[ulong(row) * ulong(a.used) + lane] = mine;
+}
+template [[host_name("poly_route_256_1")]] kernel decltype(poly_route_256_t<1>) poly_route_256_t<1>;
+template [[host_name("poly_route_256_2")]] kernel decltype(poly_route_256_t<2>) poly_route_256_t<2>;
+
 struct ScaledArgs { device const float* x[32]; device float* acc[32]; float w[32]; int count,n; };
 kernel void poly_scaled(constant ScaledArgs& a [[buffer(0)]],uint i [[thread_position_in_grid]]) {
     if(i>=uint(a.n)) return;
@@ -431,6 +892,68 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid) return;
     sum = 0;
+    at = a.n;
+    for (uint g = 0; g < groups; ++g) { sum += ts[g]; at = min(at, ta[g]); }
+    reinterpret_cast<device int*>(out)[0] = at < a.n ? at : 0;
+    out[1] = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+}
+
+// --draft-vocab-file: a result's index into the curated rows back to its token (likeliest_remap_ids())
+kernel void poly_likeliest_remap(constant BasicArgs& a [[buffer(0)]], uint row [[thread_position_in_grid]]) {
+    if (row >= a.count) return;
+    device int* out = reinterpret_cast<device int*>(a.p[0]) + ulong(row) * 2;
+    const int at = out[0];
+    out[0] = at >= 0 && at < a.n ? reinterpret_cast<device const int*>(a.p[1])[at] : 0;
+}
+kernel void poly_likeliest_v4(constant BasicArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tm[32], ts[32];
+    threadgroup int ta[32];
+    device const float* x = a.p[0] + ulong(row) * a.n;
+    device float* out = a.p[1] + ulong(row) * 2;
+    const uint groups = (nt + 31) / 32;
+    const int n4 = a.n >> 2;
+    const int tail = n4 << 2;
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(x);
+    float m = -INFINITY;
+    for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
+        const float4 v = float4(x4[i4]);
+        m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    for (int i = tail + int(tid); i < a.n; i += int(nt)) m = max(m, x[i]);
+    m = simd_max(m);
+    if (!lane) tm[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = tm[0];
+    for (uint g = 1; g < groups; ++g) m = max(m, tm[g]);
+    float sum = 0.0f;
+    int at = a.n;
+    const float m_lo = m - 20.0f;
+    for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
+        const float4 v = float4(x4[i4]);
+        const int base = i4 << 2;
+        if (v.x == m) at = min(at, base);
+        if (v.y == m) at = min(at, base + 1);
+        if (v.z == m) at = min(at, base + 2);
+        if (v.w == m) at = min(at, base + 3);
+        if (v.x > m_lo) sum += exp(v.x - m);
+        if (v.y > m_lo) sum += exp(v.y - m);
+        if (v.z > m_lo) sum += exp(v.z - m);
+        if (v.w > m_lo) sum += exp(v.w - m);
+    }
+    for (int i = tail + int(tid); i < a.n; i += int(nt)) {
+        const float v = x[i];
+        if (v == m) at = min(at, i);
+        if (v > m_lo) sum += exp(v - m);
+    }
+    sum = simd_sum(sum);
+    at = simd_min(at);
+    if (!lane) { ts[sg] = sum; ta[sg] = at; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid) return;
+    sum = 0.0f;
     at = a.n;
     for (uint g = 0; g < groups; ++g) { sum += ts[g]; at = min(at, ta[g]); }
     reinterpret_cast<device int*>(out)[0] = at < a.n ? at : 0;

@@ -61,7 +61,8 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 /// and advances hist [D, hist_len] (oldest-first per channel). Supports window snapshots via snap / stride / snaps.
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
-                     void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                     void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                     int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
@@ -134,8 +135,9 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                          const float* dt, const float* a, float* state, const float* o_norm,
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                         float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
-                         size_t stride = 0, unsigned snaps = 0);
+                         float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
+                         size_t stride = 0, unsigned snaps = 0,
+                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 /// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
 /// CUDA/HIP supports Q8_0 (8), Q6_K (14, hc_dim % 256 == 0), and BF16 (30, hc_dim % 8 == 0).
@@ -164,6 +166,17 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 
+/// Optional fused MoE combine inputs absorbed into `q4_gr_fused_read` (Metal, rows == 1, apply == true):
+/// computes `fo[i] = sh_fo[i] * sigmoid(sg[0]) + sum_{k=0..n_used-1} moe_w[k] * moe_d[k, i]` on the fly
+/// inside `q4_gr_fused_down`, materializing `fo` into `block_out` for `q4_gr_fused_up` behind the existing barrier.
+struct Q4GrMoeCombine {
+    const float* sh_fo = nullptr;
+    const float* sg = nullptr;
+    const float* moe_d = nullptr;
+    const float* moe_w = nullptr;
+    int n_used = 0;
+};
+
 #if defined(STRATA_GPU_METAL)
 /// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..16 sequences, s_dim == 128):
 /// replaces 2x q4_split_2d + per-sequence conv4_silu/gdn_step_sigmoid + separate Q8_1 quantization (3 launches total).
@@ -181,22 +194,68 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 /// Legacy Metal overload taking quantized Q8_1 lo directly (forwards to the unified overload above).
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Returns true iff STRATA_METAL_GR_FUSED=1 is set in the environment (cached once).
+bool q4_metal_gr_fused_enabled() noexcept;
+
+/// Returns true iff STRATA_METAL_PARALLEL_WAVES=1 is set (default 0, opt-in).
+bool q4_metal_parallel_waves_enabled() noexcept;
+
+/// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
+bool q4_metal_fused_epilogue_enabled() noexcept;
+
+/// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
+/// for up to `max_rows` (<= 8; chunks of up to 4 reuse the same scratch).
+struct Q4GrFusedScratch {
+    size_t part_floats = 0;
+    size_t ssg_floats = 0;
+};
+Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows = 8) noexcept;
+
+/// Opt-in fully fused 2-kernel Metal Gated Residual read (and optional preceding residual write):
+/// eliminates standalone q4_gr_norm_quant / q4_gr_write_norm_quant launches and gr_xn_ / q8_ round-trips.
+/// Supports rows in 1..8 (chunked in groups of up to 4), hc == 4, hc_lr == 256, n_embd > 0 && (n_embd % 32) == 0
+/// (and (n_embd % 256) == 0 when w_down_type or separate w_inj_type is Q4_K or Q6_K),
+/// and weight GGML types Q4_K (12), Q8_0 (8), Q6_K (14), BF16 (30), F16 (1).
+/// Returns true if launched, false if the caller should fall back to the stock GR path.
+bool q4_gr_fused_read(int w_down_type, const void* w_down,
+                      int w_inj_type, const void* w_inj,
+                      bool has_inject,
+                      int w_up_type, const void* w_up,
+                      float* r_io,
+                      const float* block_out,
+                      const float* prev_inject,
+                      const float* w_norm,
+                      float* out_mixed,
+                      void* out_xq,
+                      float* out_inj,
+                      float* part_buf,
+                      float* ssg_buf,
+                      int n_embd, int hc, int hc_lr, int rows, float eps,
+                      void* stream,
+                      const Q4GrMoeCombine* moe_combine = nullptr);
+
+/// Fused Router logits [rows, n_expert] (F32 or BF16 weights) + Shared-Expert scalar gate [rows] (F32 weights)
+/// in a single Metal dispatch (eliminating standalone q4_shexp_gate_mul).
+void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
+                           const float* xn, float* rl_out, float* sg_out,
+                           int n_embd, int n_expert, int rows, void* stream);
 #else
+/// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
+/// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                              float eps, void* stream);
+
 // ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
 
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
 
-/// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
-///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
-///   2) r[t, c, i] = fmaf(fo_i, 2 * sigmoid(inject[t, c] / hc), r[t, c, i])  for c = 0..hc-1
-///   3) if tap_out != nullptr: tap_out[t * tap_stride + i] = mean_c r[t, c, i]
-/// Bit-for-bit identical to mul_sigmoid + expert_weights + moe_sum + q4_gr_write (+ tap_hc_mean).
-void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
-                             const float* w, const float* down_scale, const int32_t* ids,
-                             const float* inject, float* tap_out, int64_t tap_stride,
-                             int n_embd, int n_used, int hc, int rows, void* stream);
+
 
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
@@ -237,6 +296,16 @@ void q4_loop_mixer_combine(float* x_io, const float* delta,
 void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
                        int n_embd, int hc, int rows, bool per_stream, float eps, void* stream);
 #endif
+
+/// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap (CUDA/HIP and Metal):
+///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
+///   2) r[t, c, i] = fmaf(fo_i, 2 * sigmoid(inject[t, c] / hc), r[t, c, i])  for c = 0..hc-1
+///   3) if tap_out != nullptr: tap_out[t * tap_stride + i] = mean_c r[t, c, i]
+/// Bit-for-bit identical to mul_sigmoid + expert_weights + moe_sum + q4_gr_write (+ tap_hc_mean).
+void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
+                             const float* w, const float* down_scale, const int32_t* ids,
+                             const float* inject, float* tap_out, int64_t tap_stride,
+                             int n_embd, int n_used, int hc, int rows, void* stream);
 
 #if !defined(STRATA_GPU_METAL)
 // ---- The MTP draft head screened by a 2-bit copy of the output matrix (CUDA, HIP; qwen4.cu) ----

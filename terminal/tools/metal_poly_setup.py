@@ -5,10 +5,23 @@ import json
 import struct
 from pathlib import Path
 
+from strata_control import user_args
+from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
 Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
 Q4_FAMILIES = frozenset({"inkling"})
+BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
+GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
+POLY_PROFILES = ("lossless", "fast", "off")
+_BOOL_FLAGS = frozenset({
+    "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
+    "--tail-renorm", "--no-tail-renorm", "--basinkv-paged", "--prefill-prefetch",
+})
+_SETUP_CHOICE_FLAGS = frozenset({
+    "--max-context", "--kv", "--vision", "--mtp", "--spec-min-p",
+    "--batch-mtp", "--layer-split", "--draft-model", "--no-draft",
+})
 SMALL_MAC_INKLING_MAX_GB = 20.0
 
 
@@ -31,6 +44,9 @@ def add_arguments(parser):
                         help="conversation checkpoints kept in RAM (0 disables)")
     parser.add_argument("--prompt-batch", type=int, default=None,
                         help="prompt tokens read per batch")
+    parser.add_argument("--poly-profile", choices=POLY_PROFILES, default=None,
+                        help="hardware-aware strata-poly auto-config profile on Apple Silicon: lossless (default), "
+                             "fast (opt-in cache-bias / requant on partial-cache), or off")
     parser.add_argument("--no-draft", action="store_true", default=False,
                         help="disable the draft model or draft block (saved as \"mtp\": false until --mtp on)")
 
@@ -38,7 +54,7 @@ def add_arguments(parser):
 def requested(a):
     return any(
         getattr(a, key, None) is not None
-        for key in ("metal_optimize", "metal_memory", "poly_kv", "attn_requant", "prompt_cache", "prompt_batch")
+        for key in ("metal_optimize", "metal_memory", "poly_kv", "attn_requant", "prompt_cache", "prompt_batch", "poly_profile")
     ) or bool(getattr(a, "no_draft", False))
 
 
@@ -46,7 +62,7 @@ def validate(a, poly_families):
     if requested(a) and a.family not in poly_families:
         raise ValueError(
             "--metal-optimize, --no-metal-optimize, --metal-memory, --poly-kv, --attn-requant, "
-            "--prompt-cache, --prompt-batch and --no-draft require a strata-poly --family"
+            "--prompt-cache, --prompt-batch, --poly-profile and --no-draft require a strata-poly --family"
         )
     kv = getattr(a, "poly_kv", None)
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
@@ -156,6 +172,9 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     strip_flag(args, "--metal-optimize", takes_value=False)
     strip_flag(args, "--no-metal-optimize", takes_value=False)
     args.append("--metal-optimize" if optimize else "--no-metal-optimize")
+    written = old.get("args_written", [])
+    if not isinstance(written, list) or not all(isinstance(x, str) for x in written):
+        written = []
     small_inkling = is_small_mac_inkling(family, ram_gb)
     for attr, flag, default in (
         ("metal_memory", "--metal-memory", "balanced"),
@@ -166,7 +185,13 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     ):
         value = getattr(a, attr, None)
         if value is None:
-            value = flag_value(previous, flag, default)
+            if attr == "poly_kv" and old.get("poly_auto_kv") is True:
+                prev_kv = flag_value(previous, flag, None)
+                written_kv = flag_value(written, flag, None) if written else prev_kv
+                # Unmodified auto-generated --kv is ephemeral so reruns can upgrade to BasinKV or --poly-profile off.
+                value = default if prev_kv == written_kv else prev_kv
+            else:
+                value = flag_value(previous, flag, default)
         if value is not None:
             strip_flag(args, flag, takes_value=True)
             args.extend((flag, str(value)))
@@ -189,7 +214,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
     result["architecture"] = arch
-    if arch not in ("qwen35moe", "inkling2_loop", "inkling2"):
+    if arch not in ("qwen35moe", "qwen4exp", "inkling2_loop", "inkling2"):
         return result
     if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1 or (
             batch is not None and (not isinstance(batch, int) or isinstance(batch, bool) or batch < 0)):
@@ -307,11 +332,12 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
     count, nextn = number("block_count"), number("nextn_predict_layers", 0)
     heads, dim = number("attention.head_count_kv"), number("attention.key_length")
+    label = "Qwen35MoE" if arch == "qwen35moe" else "Qwen4"
     if not count or nextn is None or nextn >= count or not heads or not dim or number("attention.value_length") != dim:
-        result["reason"] = "Qwen35MoE KV geometry incomplete"
+        result["reason"] = f"{label} KV geometry incomplete"
         return result
     if kv == "auto":
-        kv = "q8_0" if dim % 32 == 0 else "fp16"
+        kv = "q8_0" if (arch == "qwen35moe" and dim % 32 == 0) else "fp16"
     result["kv_format"] = kv
     base = count - nextn
     draft_name = f"blk.{base}.nextn.eh_proj.weight"
@@ -319,15 +345,17 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         f"blk.{base}.{key}" in names for key in ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight"))
     layers = range(base + int(enabled))
     attn = [i for i in layers if f"blk.{i}.attn_k.weight" in names]
-    gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names]
+    gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names or f"blk.{i}.attn_qkv_gate.weight" in names]
     if len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0") or (kv == "q8_0" and dim % 32):
-        result["reason"] = "Qwen35MoE layer or KV geometry incomplete"
+        result["reason"] = f"{label} layer or KV geometry incomplete"
         return result
+    has_ple = "per_layer_token_embd.weight" in names
     row = 2 * heads * (dim * 2 if kv == "fp16" else dim + (dim // 32) * 2)
     initial = min(context, 4096) if memory == "balanced" else context
     result.update(kv_initial_bytes=len(attn) * row * initial * slots,
                   kv_max_bytes=len(attn) * row * context * slots,
-                  attention_layers=len(attn), sequence_count=slots, draft_enabled=enabled, reason=None)
+                  attention_layers=len(attn), sequence_count=slots, draft_enabled=enabled,
+                  has_ple=has_ple, reason=None)
     state, groups, rank, inner = (number(k) for k in ("ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size"))
     if not gdn:
         result["recurrent_bytes"] = 0
@@ -352,3 +380,563 @@ def report(result, say):
         say("  " + result["reason"])
     say("  These components are not a total memory requirement; weights, expert copies, "
         "the server and macOS also need memory.")
+
+
+def default_min_free_mib(ram_gb: float) -> int | None:
+    """Proportional unified-memory --conversation-cache-min-free-mib matching Layer 1 engine scaling."""
+    if ram_gb <= 0.0 or ram_gb >= 32.0:
+        return None
+    total_mib = int(round(ram_gb * 1024.0))
+    return max(512, min(2560, total_mib // 16))
+
+
+def recommend_linger_tier(ram_gb: float) -> dict:
+    """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
+
+    All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 256 MiB, conv cache 512 MiB, fp16 snapshots)
+    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
+    - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
+    - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
+    """
+    ram = float(ram_gb or 0.0)
+    if ram >= 96.0:
+        return {
+            "tier": ">=96GB",
+            "mode": "linger-flagship-batch8",
+            "context": 131072,
+            "parallel": 8,
+            "max_active_decode": 8,
+            "decode_quantum": 16,
+            "kv": "q8_0",
+            "kv_whole": True,
+            "basinkv_pool_mib": None,
+            "lossless": True,
+            "snap_dtype": None,
+            "shared_prefix_mib": 8192,
+            "conversation_cache_mib": 8192,
+            "min_free_mib": 2560,
+            "swap_adaptive": False,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 0,
+        }
+    if ram >= 48.0:
+        return {
+            "tier": "48-95GB",
+            "mode": "linger-lossless-batch4",
+            "context": 65536,
+            "parallel": 4,
+            "max_active_decode": 4,
+            "decode_quantum": 8,
+            "kv": "q8_0",
+            "kv_whole": True,
+            "basinkv_pool_mib": None,
+            "lossless": True,
+            "snap_dtype": None,
+            "shared_prefix_mib": 2048,
+            "conversation_cache_mib": 2048,
+            "min_free_mib": 2560,
+            "swap_adaptive": False,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 0,
+        }
+    if ram > 18.0:
+        return {
+            "tier": "24-36GB",
+            "mode": "linger-batch2",
+            "context": 32768,
+            "parallel": 2,
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+            "kv": "basinkv",
+            "kv_whole": False,
+            "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
+            "lossless": False,
+            "snap_dtype": "fp16",
+            "shared_prefix_mib": 512,
+            "conversation_cache_mib": 1024,
+            "min_free_mib": 1536 if ram <= 24.0 else 2560,
+            "swap_adaptive": ram <= 24.0,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 0,
+        }
+    return {
+        "tier": "<=18GB",
+        "mode": "linger-compact-batch2",
+        "context": 24576,
+        "parallel": 2,
+        "max_active_decode": 2,
+        "decode_quantum": 8,
+        "kv": "basinkv",
+        "kv_whole": False,
+        "basinkv_pool_mib": 256,
+        "lossless": False,
+        "snap_dtype": "fp16",
+        "shared_prefix_mib": 512,
+        "conversation_cache_mib": 512,
+        "min_free_mib": 1024 if ram <= 16.0 else 1152,
+        "swap_adaptive": True,
+        "effort_position": "end",
+        "reasoning_budget_tokens": 0,
+    }
+
+
+def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192, parallel=1,
+                        draft=True, profile="lossless", headers=(), estimate=None,
+                        metal_memory="balanced") -> dict:
+    """Derive Apple Silicon hardware-aware strata-poly flags from RAM, chip class, model size and workload."""
+    if profile not in POLY_PROFILES:
+        raise ValueError(f"unknown poly profile {profile!r} (expected one of {', '.join(POLY_PROFILES)})")
+    info = info or {}
+    ram_gb = float(info.get("ram_gb") or 0.0)
+    hw = parse_apple_chip(info.get("chip", ""), ram_gb=ram_gb,
+                          perf_cores=info.get("perf_cores", 0),
+                          gpu_cores=info.get("gpu_cores", 0))
+    if ram_gb <= 0.0:
+        gpu_budget_gb = 0.0
+    elif ram_gb <= 24.0 and metal_memory == "balanced":
+        gpu_budget_gb = ram_gb * 0.48
+    elif ram_gb < 64.0:
+        gpu_budget_gb = min(ram_gb * 0.75, ram_gb - max(6.0, ram_gb * 0.20))
+    else:
+        gpu_budget_gb = ram_gb * 0.75
+
+    spec = model_spec or {}
+    est = estimate or {}
+    header_has_ple = any(t.name == "per_layer_token_embd.weight" for h in (headers or ()) for t in getattr(h, "tensors", ()))
+    has_ple = bool(est.get("has_ple")) or header_has_ple or float(spec.get("ple_gb") or 0.0) > 0.0 or family == "qwen4"
+    ple_gb = float(spec.get("ple_gb") or 0.0)
+    if ple_gb <= 0.0 and (est.get("has_ple") or header_has_ple) and family == "qwen4":
+        ple_gb = 11.52
+    if "arena_gb" in spec and "dense_gb" in spec:
+        active_weights_gb = float(spec["arena_gb"]) + float(spec["dense_gb"])
+    elif "download_gb" in spec:
+        active_weights_gb = max(0.0, float(spec["download_gb"]) - ple_gb)
+    else:
+        active_weights_gb = 0.0
+
+    parallel = max(1, int(parallel or 1))
+    context = max(1, int(context or 8192))
+    slots = 1 + (parallel if parallel > 1 else 0)
+    kv_max_bytes = est.get("kv_max_bytes")
+    if isinstance(kv_max_bytes, (int, float)) and kv_max_bytes > 0:
+        scale = (544.0 / 1024.0) if est.get("kv_format") == "fp16" else 1.0
+        kv_q8_max_gb = (float(kv_max_bytes) * scale) / (1 << 30)
+    elif family in Q8_FAMILIES or family in BASINKV_FAMILIES:
+        kv_q8_max_gb = (11.0 * 544.0 * context * slots) / 1e9
+    else:
+        kv_q8_max_gb = 0.0
+
+    runtime_overhead_gb = 1.5 if ram_gb <= 24.0 else 2.5
+    resident_need_gb = active_weights_gb + kv_q8_max_gb + runtime_overhead_gb
+    if ram_gb <= 0.0 or active_weights_gb <= 0.0:
+        regime = "unknown"
+    elif resident_need_gb <= gpu_budget_gb * 0.92:
+        regime = "all_cached"
+    elif resident_need_gb <= gpu_budget_gb * 1.15:
+        regime = "tight_fit"
+    else:
+        regime = "partial_cache"
+
+    base_plan = {
+        "profile": profile,
+        "hw": hw,
+        "family": family,
+        "model": model,
+        "regime": regime,
+        "gpu_budget_gb": round(gpu_budget_gb, 2),
+        "active_weights_gb": round(active_weights_gb, 2),
+        "ple_gb": round(ple_gb, 2),
+        "kv_q8_max_gb": round(kv_q8_max_gb, 3),
+        "resident_need_gb": round(resident_need_gb, 2),
+    }
+    if profile == "off":
+        return {**base_plan, "args": [], "cfg_updates": {"poly_profile": "off"},
+                "reasons": ["auto-config disabled (--poly-profile off)"]}
+
+    args = []
+    cfg_updates = {"poly_profile": profile}
+    reasons = []
+
+    min_free = default_min_free_mib(ram_gb)
+    if min_free is not None:
+        args += ["--conversation-cache-min-free-mib", str(min_free)]
+        reasons.append(f"{ram_gb:g} GB unified memory: proportional host RAM floor {min_free} MiB")
+
+    if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+        args += ["--conversation-cache-mib", "1024"]
+        reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
+        cfg_updates["effort_position"] = "end"
+        reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
+                       "server answer_room handles dynamic thinking room unless an explicit budget is set")
+    elif regime == "all_cached" and ram_gb >= 48.0:
+        conv_mib = 8192 if ram_gb >= 96.0 else 2048
+        args += ["--conversation-cache-mib", str(conv_mib)]
+        reasons.append(f"all_cached >=48 GB: conversation KV cache ({conv_mib} MiB) keeps multi-turn sessions hot")
+        if family == "qwen4":
+            cfg_updates["effort_position"] = "end"
+            reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes")
+
+    if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
+        args.append("--ple-direct")
+        reasons.append("direct PLE reader avoids page-cache pressure on unified memory")
+
+    kv_tight = (gpu_budget_gb > 0.0 and active_weights_gb > 0.0
+                and kv_q8_max_gb > max(0.5, gpu_budget_gb - active_weights_gb - 1.5))
+    use_basinkv = (family in BASINKV_FAMILIES) and (
+        (regime == "partial_cache" and (context >= 32768 or parallel >= 2))
+        or (regime == "tight_fit" and parallel >= 2 and context >= 32768)
+        or (regime == "all_cached" and kv_tight and context >= 65536)
+    )
+    if use_basinkv and ram_gb > 0.0:
+        if ram_gb <= 18.0:
+            pool_mib = 320 if parallel <= 2 else 480
+        elif ram_gb <= 24.0:
+            pool_mib = 512 if parallel <= 2 else 768
+        elif ram_gb <= 48.0 and parallel <= 2:
+            pool_mib = 768
+        else:
+            pool_mib = 1024
+        args += ["--basinkv", "--basinkv-index", "sphere", "--basinkv-kv-quant", "wht_int4",
+                 "--basinkv-hot-quant", "q8_0", "--basinkv-pool-mib", str(pool_mib)]
+        reasons.append(f"BasinKV paged sparse KV offload (pool {pool_mib} MiB) for {regime} long/batch workload")
+    elif family in Q8_FAMILIES and (regime in ("partial_cache", "tight_fit") or context >= 32768 or parallel >= 2):
+        args += ["--kv", "q8_0"]
+        reasons.append("Q8_0 KV cache halves attention memory footprint")
+
+    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv:
+        args.append("--kv-whole")
+        reasons.append("all_cached >=48 GB: --kv-whole pre-allocates KV in VRAM to preserve Metal ICB graph capture")
+
+    if parallel <= 1 and draft and regime == "partial_cache" and family in GDN_FAMILIES:
+        args += ["--window", "2"]
+        reasons.append("partial-cache GDN single-stream: --window 2 saves rollback snapshots and cold-expert fanout")
+    elif parallel >= 2 and draft and family in GDN_FAMILIES:
+        args += ["--batch-mtp", "auto"]
+        reasons.append("adaptive batched speculative decoding (--batch-mtp auto)")
+
+    if regime == "partial_cache":
+        args += ["--defer-rank", "0"]
+        reasons.append("async cold-expert deferral overlaps CPU experts with Metal GPU execution")
+
+    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family == "qwen4" and ram_gb <= 24.0)):
+        if ram_gb <= 16.0:
+            sp_mib = 1024 if parallel >= 2 else 512
+        elif ram_gb <= 24.0:
+            sp_mib = 1024 if parallel >= 2 else 512
+        elif ram_gb <= 48.0:
+            sp_mib = 2048
+        else:
+            sp_mib = 4096
+        args += ["--shared-prefix-mib", str(sp_mib)]
+        reasons.append(f"shared-prefix KV cache ({sp_mib} MiB)")
+
+    has_cache_snap = _has_flag(args, "--shared-prefix-mib") or _has_flag(args, "--conversation-cache-mib")
+    if family == "qwen4" and (
+        (0.0 < ram_gb <= 24.0 and has_cache_snap)
+        or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
+    ):
+        args += ["--snap-dtype", "fp16"]
+        reasons.append("FP16 GDN snapshots halve speculative rollback and KV-cache snapshot memory")
+
+    if parallel >= 3 and regime in ("partial_cache", "tight_fit"):
+        cfg_updates["max_active_decode"] = "auto"
+        reasons.append("auto active-decode slot cap avoids memory thrash under high concurrency")
+
+    if profile == "fast" and regime in ("partial_cache", "tight_fit"):
+        if family == "qwen4" and regime == "partial_cache":
+            args += ["--dense-requant", "q4_k"]
+            reasons.append("fast profile: Q4_K dense requant frees VRAM for additional hot experts")
+        if family in GDN_FAMILIES:
+            if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+                if parallel <= 1:
+                    args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2",
+                             "--skip-weight", "0.06", "--tail-renorm",
+                             "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "2048",
+                             "--prefill-prefetch"]
+                    reasons.append("fast profile: rank-gated VRAM cache-bias, 2048-token prefill cache-bias "
+                                   "and prefetch for <=24 GB Qwen4")
+                else:
+                    args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2", "--consensus-bias", "0.8",
+                             "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "2048",
+                             "--prefill-prefetch", "--skip-weight", "0.06", "--tail-renorm"]
+                    reasons.append("fast profile: rank-gated consensus routing, 2048-token prefill cache-bias "
+                                   "and tail pruning for <=24 GB Qwen4 batch")
+            elif parallel <= 1:
+                args += ["--cache-bias", "0.5", "--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", "2048"]
+                reasons.append("fast profile: single-stream VRAM cache-bias (0.5) reduces cold CPU misses")
+            else:
+                args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2", "--consensus-bias", "0.8",
+                         "--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", "2048",
+                         "--skip-weight", "0.06", "--tail-renorm"]
+                reasons.append("fast profile: rank-gated consensus routing and tail pruning for partial-cache batch")
+
+    return {**base_plan, "args": args, "cfg_updates": cfg_updates, "reasons": reasons}
+
+
+def _has_flag(arg_list, flag):
+    prefix = flag + "="
+    return any(tok == flag or tok.startswith(prefix) for tok in arg_list)
+
+
+def _iter_flag_groups(arg_list):
+    i = 0
+    n = len(arg_list)
+    while i < n:
+        tok = arg_list[i]
+        if tok in _BOOL_FLAGS or "=" in tok or i + 1 >= n:
+            yield tok, None
+            i += 1
+        else:
+            yield tok, arg_list[i + 1]
+            i += 2
+
+
+def _user_preserved_args(old: dict) -> list[str]:
+    if not isinstance(old, dict):
+        return []
+    captured = user_args.capture(old, _SETUP_CHOICE_FLAGS)
+    raw_user = old.get(user_args.USER_KEY)
+    if isinstance(raw_user, list) and all(isinstance(x, str) for x in raw_user):
+        written = old.get(user_args.WRITTEN_KEY)
+        cur_args = old.get("args")
+        if isinstance(written, list) and isinstance(cur_args, list):
+            was_flags = {user_args.flag_of(g) for g in user_args.groups(written)}
+            cur_flags = {user_args.flag_of(g) for g in user_args.groups(cur_args)}
+            deleted = was_flags - cur_flags
+        else:
+            deleted = set()
+        seen = {user_args.flag_of(g) for g in user_args.groups(captured)}
+        for g in user_args.groups(raw_user):
+            f = user_args.flag_of(g)
+            if f and f not in seen and f not in deleted:
+                captured.extend(g)
+                seen.add(f)
+    if user_args.WRITTEN_KEY not in old and isinstance(old.get("args"), list):
+        seen = {user_args.flag_of(g) for g in user_args.groups(captured)}
+        for g in user_args.groups(old["args"]):
+            f = user_args.flag_of(g)
+            if f in ("--basinkv", "--kv-sparse", "--ple-mmap", "--no-tail-renorm") and f not in seen:
+                captured.extend(g)
+                seen.add(f)
+    return captured
+
+
+def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
+                       context=8192, parallel=1, draft=True, headers=(), estimate=None,
+                       allow_auto_kv=True) -> dict:
+    """Resolve --poly-profile (CLI > saved > lossless), plan flags, and merge without overriding explicit/user flags."""
+    old = old if isinstance(old, dict) else {}
+    req = getattr(a, "poly_profile", None)
+    saved = old.get("poly_profile")
+    if req in POLY_PROFILES:
+        profile = req
+    elif saved in POLY_PROFILES:
+        profile = saved
+    else:
+        profile = "lossless"
+    existing = cfg.setdefault("args", [])
+    metal_memory = flag_value(existing, "--metal-memory", "balanced")
+    plan = recommend_poly_args(
+        info, family=family, model=model, model_spec=model_spec,
+        context=context, parallel=parallel, draft=draft, profile=profile,
+        headers=headers, estimate=estimate, metal_memory=metal_memory,
+    )
+    user_preserved = _user_preserved_args(old)
+    old_basinkv_cfg = bool(old.get("basinkv"))
+    has_user_kv = _has_flag(existing, "--kv") or _has_flag(user_preserved, "--kv")
+    has_user_basinkv = (
+        _has_flag(existing, "--basinkv") or _has_flag(existing, "--kv-sparse")
+        or _has_flag(user_preserved, "--basinkv") or _has_flag(user_preserved, "--kv-sparse")
+        or old_basinkv_cfg
+    )
+    has_user_kv_resident = _has_flag(existing, "--kv-resident") or _has_flag(user_preserved, "--kv-resident")
+    has_user_ple = (
+        _has_flag(existing, "--ple-direct") or _has_flag(existing, "--ple-mmap")
+        or _has_flag(user_preserved, "--ple-direct") or _has_flag(user_preserved, "--ple-mmap")
+    )
+    has_user_tail_renorm = (
+        _has_flag(existing, "--tail-renorm") or _has_flag(existing, "--no-tail-renorm")
+        or _has_flag(user_preserved, "--tail-renorm") or _has_flag(user_preserved, "--no-tail-renorm")
+    )
+    user_pb_raw = flag_value(existing, "--prefill-cache-bias", None)
+    if user_pb_raw is None:
+        user_pb_raw = flag_value(user_preserved, "--prefill-cache-bias", None)
+    try:
+        user_pb_off = user_pb_raw is not None and float(user_pb_raw) <= 0.0
+    except (TypeError, ValueError):
+        user_pb_off = False
+    user_sp_off = (
+        cfg.get("shared_prefix_mib") == 0
+        or old.get("shared_prefix_mib") == 0
+        or flag_value(existing, "--shared-prefix-mib", None) == "0"
+        or flag_value(user_preserved, "--shared-prefix-mib", None) == "0"
+    )
+    user_conv_off = (
+        flag_value(existing, "--conversation-cache-mib", None) == "0"
+        or flag_value(user_preserved, "--conversation-cache-mib", None) == "0"
+    )
+    applied_args = []
+    auto_added_kv = False
+    auto_added_sp_mib = False
+    for flag, val in _iter_flag_groups(plan["args"]):
+        if _has_flag(existing, flag) or _has_flag(user_preserved, flag):
+            continue
+        if has_user_kv and (flag == "--kv" or flag.startswith("--basinkv")):
+            continue
+        if flag == "--kv" and (not allow_auto_kv or (headers and kv_header_error(headers, val))):
+            continue
+        if has_user_basinkv and (flag == "--kv" or flag == "--basinkv"):
+            continue
+        if (has_user_basinkv or has_user_kv_resident) and flag == "--kv-whole":
+            continue
+        if old_basinkv_cfg and flag.startswith("--basinkv-"):
+            cfg_key = "basinkv_" + flag[len("--basinkv-"):].replace("-", "_")
+            if old.get(cfg_key) is not None:
+                continue
+        if has_user_ple and flag in ("--ple-direct", "--ple-mmap"):
+            continue
+        if has_user_tail_renorm and flag in ("--tail-renorm", "--no-tail-renorm"):
+            continue
+        if user_pb_off and flag == "--prefill-cache-bias-max":
+            continue
+        if user_sp_off and flag == "--shared-prefix-mib":
+            continue
+        if user_sp_off and user_conv_off and not (parallel >= 2 and draft) and flag == "--snap-dtype":
+            continue
+        existing.append(flag)
+        applied_args.append(flag)
+        if val is not None:
+            existing.append(val)
+            applied_args.append(val)
+        if flag == "--kv":
+            auto_added_kv = True
+        elif flag == "--shared-prefix-mib":
+            auto_added_sp_mib = True
+    ram_gb = float((info or {}).get("ram_gb") or 0.0)
+    has_sp_dir = (
+        _has_flag(existing, "--shared-prefix-dir") or _has_flag(user_preserved, "--shared-prefix-dir")
+        or bool(cfg.get("shared_prefix_dir")) or bool(old.get("shared_prefix_dir"))
+    )
+    if (auto_added_sp_mib and family == "qwen4" and 0.0 < ram_gb <= 24.0
+            and not has_sp_dir and isinstance(cfg.get("tokenizer"), str) and cfg["tokenizer"].strip()):
+        sp_dir = str(Path(cfg["tokenizer"]).parent / "shared-prefix")
+        existing += ["--shared-prefix-dir", sp_dir]
+        applied_args += ["--shared-prefix-dir", sp_dir]
+    plan["applied_args"] = applied_args
+    cfg["poly_profile"] = profile
+    cfg["poly_auto_kv"] = auto_added_kv
+    old_auto_mad = (old.get("poly_auto_max_active_decode") is True
+                    and old.get("max_active_decode") == "auto")
+    old_auto_defaults = old.get("poly_auto_cfg_defaults")
+    if not isinstance(old_auto_defaults, dict):
+        old_auto_defaults = {}
+    auto_set_mad = False
+    new_auto_defaults = {}
+    for key, val in plan["cfg_updates"].items():
+        if key == "poly_profile":
+            continue
+        if key == "max_active_decode":
+            if key not in cfg and (key not in old or old_auto_mad):
+                cfg[key] = val
+                auto_set_mad = True
+        else:
+            was_auto = key in old_auto_defaults and old.get(key) == old_auto_defaults[key]
+            if key not in cfg and (key not in old or was_auto):
+                cfg[key] = val
+                new_auto_defaults[key] = val
+    cfg["poly_auto_max_active_decode"] = auto_set_mad
+    if new_auto_defaults or old_auto_defaults:
+        cfg["poly_auto_cfg_defaults"] = new_auto_defaults
+    return plan
+
+
+def reconcile_carried_config(done: dict, plan: dict | None, previous: dict | None) -> None:
+    """Post-carry cleanup of auto-owned config keys and defensive mutual-exclusion on carried user flags."""
+    prev = previous if isinstance(previous, dict) else {}
+    if (prev.get("poly_auto_max_active_decode") is True
+            and prev.get("max_active_decode") == "auto"
+            and not done.get("poly_auto_max_active_decode")
+            and done.get("max_active_decode") == "auto"):
+        done.pop("max_active_decode", None)
+    prev_auto_defaults = prev.get("poly_auto_cfg_defaults")
+    cur_auto_defaults = done.get("poly_auto_cfg_defaults")
+    if isinstance(prev_auto_defaults, dict):
+        cur_map = cur_auto_defaults if isinstance(cur_auto_defaults, dict) else {}
+        for key, auto_val in prev_auto_defaults.items():
+            if key not in cur_map and done.get(key) == auto_val:
+                done.pop(key, None)
+    if done.get("poly_auto_cfg_defaults") == {}:
+        done.pop("poly_auto_cfg_defaults", None)
+
+    args_list = done.get("args")
+    if not isinstance(args_list, list) or not isinstance(plan, dict):
+        return
+    applied_flags = {f for f, _ in _iter_flag_groups(plan.get("applied_args") or [])}
+    if not applied_flags:
+        return
+    gs = user_args.groups(args_list)
+
+    def _gflag(g):
+        f = user_args.flag_of(g)
+        return f.split("=", 1)[0] if f else ""
+
+    final_flags = {_gflag(g) for g in gs if _gflag(g)}
+    drop: set[str] = set()
+    has_basinkv = ("--basinkv" in final_flags) or ("--kv-sparse" in final_flags) or bool(done.get("basinkv"))
+    has_kv = "--kv" in final_flags
+    if "--kv" in applied_flags and has_basinkv:
+        drop.add("--kv")
+        done["poly_auto_kv"] = False
+    if "--basinkv" in applied_flags and has_kv:
+        drop.update(f for f in applied_flags if f.startswith("--basinkv"))
+    if "--kv-whole" in applied_flags and (has_basinkv or "--kv-resident" in final_flags):
+        drop.add("--kv-whole")
+    if "--ple-direct" in applied_flags and "--ple-mmap" in final_flags:
+        drop.add("--ple-direct")
+    if "--tail-renorm" in applied_flags and "--no-tail-renorm" in final_flags:
+        drop.add("--tail-renorm")
+    if "--shared-prefix-dir" in applied_flags:
+        sp_val = flag_value(args_list, "--shared-prefix-mib", None)
+        if done.get("shared_prefix_mib") == 0 or (sp_val is None and not done.get("shared_prefix_mib")) or sp_val == "0":
+            drop.add("--shared-prefix-dir")
+    if "--prefill-cache-bias-max" in applied_flags:
+        pb_val = flag_value(args_list, "--prefill-cache-bias", None)
+        try:
+            if pb_val is None or float(pb_val) <= 0.0:
+                drop.add("--prefill-cache-bias-max")
+        except (TypeError, ValueError):
+            drop.add("--prefill-cache-bias-max")
+    if drop:
+        done["args"] = user_args.flat([g for g in gs if _gflag(g) not in drop])
+
+
+def report_plan(plan, say):
+    """Print a concise plain-English summary of the hardware-aware auto-config plan."""
+    hw = plan.get("hw") or {}
+    chip = hw.get("chip") or "Apple Silicon"
+    ram_gb = hw.get("ram_gb") or 0.0
+    gpu_family = hw.get("gpu_family") or "unknown"
+    bw = hw.get("est_bandwidth_gbs") or 0
+    profile = plan.get("profile", "lossless")
+    regime = plan.get("regime", "unknown")
+    parts = [chip]
+    if ram_gb > 0:
+        parts.append(f"{ram_gb:g} GB RAM")
+    if gpu_family != "unknown":
+        parts.append(gpu_family)
+    if bw > 0:
+        parts.append(f"~{bw} GB/s")
+    say(f"  Hardware auto-config ({profile}): {', '.join(parts)}; residency={regime}")
+    if plan.get("gpu_budget_gb") and plan.get("active_weights_gb"):
+        ple_note = f" (+ {plan['ple_gb']:.1f} GiB PLE table)" if plan.get("ple_gb") else ""
+        say(f"  active weights ~{plan['active_weights_gb']:.1f} GiB vs Metal budget ~{plan['gpu_budget_gb']:.1f} GiB{ple_note}")
+    auto_args = plan["applied_args"] if "applied_args" in plan else (plan.get("args") or [])
+    if auto_args:
+        say("  auto flags: " + " ".join(auto_args))
+    elif profile == "off":
+        say("  auto flags: none (--poly-profile off)")
+    else:
+        say("  auto flags: none (engine defaults fit this Mac)")
+    if profile == "lossless" and regime == "partial_cache":
+        say("  tip: add --poly-profile fast for opt-in cache-bias / dense-requant speedups on partial-cache Macs")

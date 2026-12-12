@@ -535,14 +535,32 @@ struct split_nvfp4 {   // dot_nvfp4's
 #define MULR2_(name,QK,SPLIT,NR,MAXR,SUFFIX) template [[host_name("poly_mulr2_" #name SUFFIX)]] kernel decltype(poly_mulr2<block_##name,QK,SPLIT,NR,MAXR>) poly_mulr2<block_##name,QK,SPLIT,NR,MAXR>;
 #define MULR2(name,QK,SPLIT) MULR2_(name,QK,SPLIT,4,8,"") MULR2_(name,QK,SPLIT,1,8,"_1")
 MULR2_(q8_0,32,split_q8_0,4,8,"")
-// Threadgroup-staged LUT helpers for IQ2_XS (8 KiB + 128 B), IQ2_S (8 KiB), and IQ3_XXS (2 KiB + 128 B).
+// Threadgroup-staged LUT helpers for IQ2_XS (8 KiB + 128 B), IQ2_XXS (4 KiB + 128 B), IQ2_S (8 KiB),
+// IQ3_XXS (2 KiB + 128 B), and IQ3_S (4 KiB).
 struct lut_none {
-    enum { kHasLut=0 };
+    enum { kHasLut=0, kNeedsNeg=0 };
     struct Storage { uint dummy; };
     static inline void load(threadgroup Storage&, uint, uint) {}
 };
+struct lut_const {
+    enum { kHasLut=0, kNeedsNeg=1 };
+    struct Storage { uint dummy; };
+    static inline void load(threadgroup Storage&, uint, uint) {}
+};
+struct lut_iq2_xxs {
+    enum { kHasLut=1, kNeedsNeg=1 };
+    struct Storage { short4 grid_lo[256]; short4 grid_hi[256]; uchar signs[128]; };
+    static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
+        for (uint i = tid; i < 256u; i += nthreads) {
+            const uint2 g = as_type<uint2>(iq2xxs_grid[i]);
+            s.grid_lo[i] = short4(as_type<uchar4>(g.x));
+            s.grid_hi[i] = short4(as_type<uchar4>(g.y));
+        }
+        for (uint i = tid; i < 128u; i += nthreads) s.signs[i] = ksigns_iq2xs[i];
+    }
+};
 struct lut_iq2_xs {
-    enum { kHasLut=1 };
+    enum { kHasLut=1, kNeedsNeg=1 };
     struct Storage { short4 grid_lo[512]; short4 grid_hi[512]; uchar signs[128]; };
     static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
         for (uint i = tid; i < 512u; i += nthreads) {
@@ -554,22 +572,30 @@ struct lut_iq2_xs {
     }
 };
 struct lut_iq2_s {
-    enum { kHasLut=1 };
+    enum { kHasLut=1, kNeedsNeg=1 };
     struct Storage { uint2 grid[1024]; };
     static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
         for (uint i = tid; i < 1024u; i += nthreads) s.grid[i] = as_type<uint2>(iq2s_grid[i]);
     }
 };
 struct lut_iq3_xxs {
-    enum { kHasLut=1 };
+    enum { kHasLut=1, kNeedsNeg=1 };
     struct Storage { short4 grid[256]; uchar signs[128]; };
     static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
         for (uint i = tid; i < 256u; i += nthreads) s.grid[i] = short4(as_type<uchar4>(iq3xxs_grid[i]));
         for (uint i = tid; i < 128u; i += nthreads) s.signs[i] = ksigns_iq2xs[i];
     }
 };
+struct lut_iq3_s {
+    enum { kHasLut=1, kNeedsNeg=1 };
+    struct Storage { short4 grid[512]; };
+    static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
+        for (uint i = tid; i < 512u; i += nthreads) s.grid[i] = short4(as_type<uchar4>(iq3s_grid[i]));
+    }
+};
 // Exact 16-bit integer dot for 16 signed-grid elements against Q8_1 int8 codes:
-// max |x| <= 128 and max grid byte <= 62 (iq2_xs/iq2_s: 43, iq3_xxs: 62), so 4 products per lane <= 31,744 <= 32,767.
+// max |x| <= 128 and max grid byte <= 62 (iq2_xxs/iq2_xs/iq2_s: 43, iq3_xxs: 62, iq3_s: 15),
+// so 4 products per lane <= 31,744 <= 32,767 (iq3_s <= 7,680).
 static inline int signed_grid16_i16(uint2 g1, uint2 g2, uint s1, uint s2,
                                     thread const short4* qv, thread const short4* nqv) {
     const bool4 b0 = (ushort4(s1) & ushort4(1u, 2u, 4u, 8u)) != 0u;
@@ -620,6 +646,63 @@ struct dot_q4_K_tg {
         return dx*fma(float(b->d)*float(sc[0]),float(s),-float(b->dmin)*float(sc[1])*float(xsum));
     }
 };
+struct dot_q5_K_tg {
+    enum { kSum=1 };
+    static inline float run(device const block_q5_K* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short xsum, threadgroup const lut_none::Storage&) {
+        const short is=(il>>2)*2, il3=il&3;
+        const uint bit=uint(il>>1);
+        const uchar2 sc=get_scale_min_k4_just2(is,il3>>1,b->scales);
+        const uint4 qv4=uint4(*reinterpret_cast<device const packed_uint4*>(b->qs+32*(il>>2)+16*(il&1)));
+        const uint4 qhv4=uint4(*reinterpret_cast<device const packed_uint4*>(b->qh+16*(il&1)));
+        const uint sh=(il3>=2)?4u:0u;
+        const uint w0=((qv4.x>>sh)&0x0F0F0F0Fu)|(((qhv4.x>>bit)&0x01010101u)<<4u);
+        const uint w1=((qv4.y>>sh)&0x0F0F0F0Fu)|(((qhv4.y>>bit)&0x01010101u)<<4u);
+        const uint w2=((qv4.z>>sh)&0x0F0F0F0Fu)|(((qhv4.z>>bit)&0x01010101u)<<4u);
+        const uint w3=((qv4.w>>sh)&0x0F0F0F0Fu)|(((qhv4.w>>bit)&0x01010101u)<<4u);
+        const short4 p=short4(as_type<uchar4>(w0))*qv[0]+short4(as_type<uchar4>(w1))*qv[1]
+                      +short4(as_type<uchar4>(w2))*qv[2]+short4(as_type<uchar4>(w3))*qv[3];
+        const int s=(int(p.x)+int(p.y))+(int(p.z)+int(p.w));
+        return dx*fma(float(b->d)*float(sc[0]),float(s),-float(b->dmin)*float(sc[1])*float(xsum));
+    }
+};
+struct dot_q6_K_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_q6_K* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short, threadgroup const lut_none::Storage&) {
+        device const ushort* ql=reinterpret_cast<device const ushort*>(b->ql)+32*(il>>3)+16*((il>>1)&1)+8*(il&1);
+        device const ushort* qh=reinterpret_cast<device const ushort*>(b->qh)+16*(il>>3)+8*(il&1);
+        const float sc=float(reinterpret_cast<device const int8_t*>(b->scales)[il]);
+        const short kk=(il>>1)&3;
+        const uint mask1=kk>1?(kk>2?0xC0C0C0C0u:0x30303030u):(kk>0?0x0C0C0C0Cu:0x03030303u);
+        const uint mask2=kk>1?0xF0F0F0F0u:0x0F0F0F0Fu;
+        const uint shr_h=kk>2?2u:0u, shl_h=kk>1?0u:(kk>0?2u:4u), shr_l=kk>1?4u:0u;
+        short4 p=short4(0);
+#pragma clang loop unroll(full)
+        for(int i=0;i<4;++i) {
+            const uint low=(uint(ql[2*i])|(uint(ql[2*i+1])<<16u))&mask2;
+            const uint high=(uint(qh[2*i])|(uint(qh[2*i+1])<<16u))&mask1;
+            const char4 c=as_type<char4>(((high<<shl_h)>>shr_h)|(low>>shr_l))-char4(32);
+            p+=short4(c)*qv[i];
+        }
+        const int s=(int(p.x)+int(p.y))+(int(p.z)+int(p.w));
+        return (float(b->d)*sc*dx)*float(s);
+    }
+};
+struct dot_q8_0_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_q8_0* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short, threadgroup const lut_none::Storage&) {
+        device const packed_ushort4* wp=reinterpret_cast<device const packed_ushort4*>(b->qs+16*il);
+        const ushort4 u0=ushort4(wp[0]), u1=ushort4(wp[1]);
+        const int4 p=int4(short4(as_type<char4>(u0.xy))*qv[0])
+                    +int4(short4(as_type<char4>(u0.zw))*qv[1])
+                    +int4(short4(as_type<char4>(u1.xy))*qv[2])
+                    +int4(short4(as_type<char4>(u1.zw))*qv[3]);
+        const int s=(p.x+p.y)+(p.z+p.w);
+        return (float(b->d)*dx)*float(s);
+    }
+};
 struct dot_iq2_s_tg {
     enum { kSum=0 };
     static inline float run(device const block_iq2_s* b, short il, float dx, thread const short4* qv,
@@ -647,6 +730,21 @@ struct dot_iq2_xs_tg {
                                                   lut.signs[v0>>9u],lut.signs[v1>>9u],qv,nqv));
     }
 };
+struct dot_iq2_xxs_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_iq2_xxs* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_iq2_xxs::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32;
+        const uint aux_g=uint(q2[0])|(uint(q2[1])<<16u);
+        const uint aux_s=uint(q2[2])|(uint(q2[3])<<16u);
+        const float dl=float(b->d)*(0.5f+float(aux_s>>28u))*0.25f;
+        const uint idx0=(aux_g>>(16*h))&255u, idx1=(aux_g>>(16*h+8))&255u;
+        const uint s1=lut.signs[(aux_s>>(14*h))&127u], s2=lut.signs[(aux_s>>(14*h+7))&127u];
+        return (dl*dx)*float(signed_grid16_s4_i16(lut.grid_lo[idx0],lut.grid_hi[idx0],lut.grid_lo[idx1],lut.grid_hi[idx1],
+                                                  s1,s2,qv,nqv));
+    }
+};
 struct dot_iq3_xxs_tg {
     enum { kSum=0 };
     static inline float run(device const block_iq3_xxs* b, short il, float dx, thread const short4* qv,
@@ -659,6 +757,95 @@ struct dot_iq3_xxs_tg {
         const uint s1=lut.signs[(aux32>>(14*h))&127u];
         const uint s2=lut.signs[(aux32>>(14*h+7))&127u];
         return (dl*dx)*float(signed_grid16_s4_i16(lut.grid[q3[0]],lut.grid[q3[1]],lut.grid[q3[2]],lut.grid[q3[3]],s1,s2,qv,nqv));
+    }
+};
+struct dot_iq3_s_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_iq3_s* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_iq3_s::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+8*ib32+4*h;
+        device const uint8_t* signs=b->signs+4*ib32+2*h;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*float(1u+2u*((uint(b->scales[ib32>>1])>>(4*(ib32&1)))&0xfu));
+        const uint i0=uint(qs[0])|((qh<<8u)&256u);
+        const uint i1=uint(qs[1])|((qh<<7u)&256u);
+        const uint i2=uint(qs[2])|((qh<<6u)&256u);
+        const uint i3=uint(qs[3])|((qh<<5u)&256u);
+        return (dl*dx)*float(signed_grid16_s4_i16(lut.grid[i0],lut.grid[i1],lut.grid[i2],lut.grid[i3],
+                                                  signs[0],signs[1],qv,nqv));
+    }
+};
+// Direct constant-LUT IQ dots (zero TG staging / zero barrier) for small ni <= 512 (e.g. MoE down proj).
+struct dot_iq2_s_c {
+    enum { kSum=0 };
+    static inline float run(device const block_iq2_s* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+4*ib32+2*h;
+        device const uint8_t* signs=qs+QK_K/8;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*(0.5f+float((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        const uint2 g1=as_type<uint2>(iq2s_grid[uint(qs[0])|((qh<<8u)&0x300u)]);
+        const uint2 g2=as_type<uint2>(iq2s_grid[uint(qs[1])|((qh<<6u)&0x300u)]);
+        return (dl*dx)*float(signed_grid16_i16(g1,g2,signs[0],signs[1],qv,nqv));
+    }
+};
+struct dot_iq2_xs_c {
+    enum { kSum=0 };
+    static inline float run(device const block_iq2_xs* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32+2*h;
+        const uint v0=q2[0], v1=q2[1];
+        const float dl=float(b->d)*(0.5f+float((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        const uint2 g1=as_type<uint2>(iq2xs_grid[v0&511u]);
+        const uint2 g2=as_type<uint2>(iq2xs_grid[v1&511u]);
+        return (dl*dx)*float(signed_grid16_i16(g1,g2,ksigns_iq2xs[v0>>9u],ksigns_iq2xs[v1>>9u],qv,nqv));
+    }
+};
+struct dot_iq2_xxs_c {
+    enum { kSum=0 };
+    static inline float run(device const block_iq2_xxs* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32;
+        const uint aux_g=uint(q2[0])|(uint(q2[1])<<16u);
+        const uint aux_s=uint(q2[2])|(uint(q2[3])<<16u);
+        const float dl=float(b->d)*(0.5f+float(aux_s>>28u))*0.25f;
+        const uint2 g1=as_type<uint2>(iq2xxs_grid[(aux_g>>(16*h))&255u]);
+        const uint2 g2=as_type<uint2>(iq2xxs_grid[(aux_g>>(16*h+8))&255u]);
+        const uint s1=ksigns_iq2xs[(aux_s>>(14*h))&127u], s2=ksigns_iq2xs[(aux_s>>(14*h+7))&127u];
+        return (dl*dx)*float(signed_grid16_i16(g1,g2,s1,s2,qv,nqv));
+    }
+};
+struct dot_iq3_xxs_c {
+    enum { kSum=0 };
+    static inline float run(device const block_iq3_xxs* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* q3=b->qs+8*ib32+4*h;
+        device const uint16_t* gas=reinterpret_cast<device const uint16_t*>(b->qs+QK_K/4)+2*ib32;
+        const uint aux32=uint(gas[0])|(uint(gas[1])<<16u);
+        const float dl=float(b->d)*(0.5f+float(aux32>>28u))*0.5f;
+        const uint2 g1=uint2(iq3xxs_grid[q3[0]],iq3xxs_grid[q3[1]]);
+        const uint2 g2=uint2(iq3xxs_grid[q3[2]],iq3xxs_grid[q3[3]]);
+        const uint s1=ksigns_iq2xs[(aux32>>(14*h))&127u], s2=ksigns_iq2xs[(aux32>>(14*h+7))&127u];
+        return (dl*dx)*float(signed_grid16_i16(g1,g2,s1,s2,qv,nqv));
+    }
+};
+struct dot_iq3_s_c {
+    enum { kSum=0 };
+    static inline float run(device const block_iq3_s* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+8*ib32+4*h;
+        device const uint8_t* signs=b->signs+4*ib32+2*h;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*float(1u+2u*((uint(b->scales[ib32>>1])>>(4*(ib32&1)))&0xfu));
+        const uint2 g1=uint2(iq3s_grid[uint(qs[0])|((qh<<8u)&256u)],iq3s_grid[uint(qs[1])|((qh<<7u)&256u)]);
+        const uint2 g2=uint2(iq3s_grid[uint(qs[2])|((qh<<6u)&256u)],iq3s_grid[uint(qs[3])|((qh<<5u)&256u)]);
+        return (dl*dx)*float(signed_grid16_i16(g1,g2,signs[0],signs[1],qv,nqv));
     }
 };
 // Dedicated low-register MoE indirect matvec (kind 1): multi-SIMDgroup with optional threadgroup LUT staging
@@ -692,7 +879,7 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
         device const char4* q=reinterpret_cast<device const char4*>(block+4+(start&16));
         short4 qv[4], nqv[4];
         qv[0]=short4(q[0]); qv[1]=short4(q[1]); qv[2]=short4(q[2]); qv[3]=short4(q[3]);
-        if(Lut::kHasLut) { nqv[0]=-qv[0]; nqv[1]=-qv[1]; nqv[2]=-qv[2]; nqv[3]=-qv[3]; }
+        if(Lut::kNeedsNeg) { nqv[0]=-qv[0]; nqv[1]=-qv[1]; nqv[2]=-qv[2]; nqv[3]=-qv[3]; }
         short xsum=0;
         if(DotTg::kSum) {
             const short4 s=(qv[0]+qv[1])+(qv[2]+qv[3]);
@@ -709,21 +896,23 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
 }
 #define MULK1(name,QK,LUT,NSG,NR) template [[host_name("poly_mul_" #name "_k1")]] kernel decltype(poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>) poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>;
 MULK1(nvfp4,64,lut_none,1,4) MULK1(q4_K,256,lut_none,4,4)
-MULK1(iq2_s,256,lut_iq2_s,8,8) MULK1(iq2_xs,256,lut_iq2_xs,8,8) MULK1(iq3_xxs,256,lut_iq3_xxs,8,8)
+MULK1(q5_K,256,lut_none,4,4) MULK1(q6_K,256,lut_none,4,4) MULK1(q8_0,32,lut_none,4,4)
+MULK1(iq2_xxs,256,lut_iq2_xxs,8,8) MULK1(iq2_s,256,lut_iq2_s,8,8) MULK1(iq2_xs,256,lut_iq2_xs,8,8)
+MULK1(iq3_xxs,256,lut_iq3_xxs,8,8) MULK1(iq3_s,256,lut_iq3_s,8,8)
 
-// GPU expert deduplication table (776 B <= kMmvqIdsGroupBytes = 1024 B) for multi-token verify (MTP & DFlash2).
+// GPU expert deduplication table (3080 B <= kMmvqIdsGroupBytes = 4096 B) for multi-token verify & batch-MTP (count <= 256).
 struct MmvqIdsGroup {
     int n_groups;
-    int expert_id[64];
-    int start[65];
-    int member[64];
+    int expert_id[256];
+    int start[257];
+    int member[256];
 };
 kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup int s_ids[64];
-    threadgroup int s_gid[64];
-    threadgroup int s_cnt[64];
-    threadgroup int s_pos[64];
-    threadgroup int s_sg[2];
+    threadgroup int s_ids[256];
+    threadgroup int s_gid[256];
+    threadgroup int s_cnt[256];
+    threadgroup int s_pos[256];
+    threadgroup int s_sg[8];
     const int count = a.rows;
     const uint sg = tid >> 5u, lane = tid & 31u;
     device const int* ids = static_cast<device const int*>(a.p[0]);
@@ -753,9 +942,13 @@ kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thre
     if (lane == 0u) s_sg[sg] = rep_tot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const int ng = s_sg[0] + s_sg[1];
+    int ng = 0, sg_rep_base = 0;
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) sg_rep_base += s_sg[s];
+        ng += s_sg[s];
+    }
     if (is_rep) {
-        const int my_g = (sg ? s_sg[0] : 0) + rep_pre;
+        const int my_g = sg_rep_base + rep_pre;
         s_gid[tid] = my_g;
         s_cnt[my_g] = gsize;
         g->expert_id[my_g] = my_id;
@@ -768,14 +961,18 @@ kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thre
     if (lane == 0u) s_sg[sg] = tot0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    int sg_pos_base = 0;
+    for (uint s = 0u; s < sg; ++s) sg_pos_base += s_sg[s];
     if (int(tid) < ng) {
-        const int base_off = (sg ? s_sg[0] : 0) + p0;
+        const int base_off = sg_pos_base + p0;
         s_pos[tid] = base_off;
         g->start[tid] = base_off;
     }
     if (tid == 0u) {
         g->n_groups = ng;
-        g->start[ng] = s_sg[0] + s_sg[1];
+        int tot = 0;
+        for (uint s = 0u; s < 8u; ++s) tot += s_sg[s];
+        g->start[ng] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -830,6 +1027,75 @@ struct grp_split_q4_K {
         return dx*fma(k,s,-m*xs);
     }
 };
+struct grp_split_q5_K {
+    enum { kSum=1 };
+    static void decode(device const block_q5_K* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_none::Storage&) {
+        const short is = (il >> 2) * 2, il3 = il & 3;
+        const uint bit = uint(il >> 1);
+        const uchar2 sc = get_scale_min_k4_just2(is, il3 >> 1, b->scales);
+        const uint4 qv4 = uint4(*reinterpret_cast<device const packed_uint4*>(b->qs + 32 * (il >> 2) + 16 * (il & 1)));
+        const uint4 qhv4 = uint4(*reinterpret_cast<device const packed_uint4*>(b->qh + 16 * (il & 1)));
+        const uint sh = (il3 >= 2) ? 4u : 0u;
+        w[0] = float4(as_type<uchar4>(((qv4.x >> sh) & 0x0F0F0F0Fu) | (((qhv4.x >> bit) & 0x01010101u) << 4u)));
+        w[1] = float4(as_type<uchar4>(((qv4.y >> sh) & 0x0F0F0F0Fu) | (((qhv4.y >> bit) & 0x01010101u) << 4u)));
+        w[2] = float4(as_type<uchar4>(((qv4.z >> sh) & 0x0F0F0F0Fu) | (((qhv4.z >> bit) & 0x01010101u) << 4u)));
+        w[3] = float4(as_type<uchar4>(((qv4.w >> sh) & 0x0F0F0F0Fu) | (((qhv4.w >> bit) & 0x01010101u) << 4u)));
+        k = float(b->d) * float(sc[0]);
+        m = float(b->dmin) * float(sc[1]);
+    }
+    static float apply(thread const float4* w, float k, float m, float dx, device const char4* q) {
+        const float4 x0=float4(q[0]), x1=float4(q[1]), x2=float4(q[2]), x3=float4(q[3]);
+        const float s = dot(w[0],x0)+dot(w[1],x1)+dot(w[2],x2)+dot(w[3],x3);
+        const float4 xsum = (x0+x1)+(x2+x3);
+        const float xs = (xsum[0]+xsum[1])+(xsum[2]+xsum[3]);
+        return dx*fma(k,s,-m*xs);
+    }
+};
+struct grp_split_q6_K {
+    enum { kSum=0 };
+    static void decode(device const block_q6_K* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_none::Storage&) {
+        device const ushort* ql = reinterpret_cast<device const ushort*>(b->ql) + 32*(il>>3) + 16*((il>>1)&1) + 8*(il&1);
+        device const ushort* qh = reinterpret_cast<device const ushort*>(b->qh) + 16*(il>>3) + 8*(il&1);
+        const float sc = float(reinterpret_cast<device const int8_t*>(b->scales)[il]);
+        const short kk = (il >> 1) & 3;
+        const uint mask1 = kk>1 ? (kk>2 ? 0xC0C0C0C0u : 0x30303030u) : (kk>0 ? 0x0C0C0C0Cu : 0x03030303u);
+        const uint mask2 = kk>1 ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
+        const uint shr_h = kk>2 ? 2u : 0u, shl_h = kk>1 ? 0u : (kk>0 ? 2u : 4u), shr_l = kk>1 ? 4u : 0u;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const uint low  = (uint(ql[2*i]) | (uint(ql[2*i+1]) << 16u)) & mask2;
+            const uint high = (uint(qh[2*i]) | (uint(qh[2*i+1]) << 16u)) & mask1;
+            const char4 c = as_type<char4>(((high << shl_h) >> shr_h) | (low >> shr_l)) - char4(32);
+            w[i] = float4(c);
+        }
+        k = float(b->d) * sc;
+        m = 0.0f;
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_q8_0 {
+    enum { kSum=0 };
+    static void decode(device const block_q8_0* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_none::Storage&) {
+        device const packed_ushort4* wp = reinterpret_cast<device const packed_ushort4*>(b->qs + 16 * il);
+        const ushort4 u0 = ushort4(wp[0]), u1 = ushort4(wp[1]);
+        w[0] = float4(as_type<char4>(u0.xy));
+        w[1] = float4(as_type<char4>(u0.zw));
+        w[2] = float4(as_type<char4>(u1.xy));
+        w[3] = float4(as_type<char4>(u1.zw));
+        k = float(b->d);
+        m = 0.0f;
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
 struct grp_split_iq2_s {
     enum { kSum=0 };
     static void decode(device const block_iq2_s* b, short il, thread float4* w, thread float& k, thread float& m,
@@ -873,6 +1139,30 @@ struct grp_split_iq2_xs {
         return (k*dx)*s;
     }
 };
+struct grp_split_iq2_xxs {
+    enum { kSum=0 };
+    static void decode(device const block_iq2_xxs* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_iq2_xxs::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32;
+        const uint aux_g=uint(q2[0])|(uint(q2[1])<<16u);
+        const uint aux_s=uint(q2[2])|(uint(q2[3])<<16u);
+        k = float(b->d)*(0.5f+float(aux_s>>28u))*0.25f;
+        m = 0.0f;
+        const uint idx0=(aux_g>>(16*h))&255u, idx1=(aux_g>>(16*h+8))&255u;
+        const uint s1=lut.signs[(aux_s>>(14*h))&127u], s2=lut.signs[(aux_s>>(14*h+7))&127u];
+        const float4 g0=float4(lut.grid_lo[idx0]), g1=float4(lut.grid_hi[idx0]);
+        const float4 g2=float4(lut.grid_lo[idx1]), g3=float4(lut.grid_hi[idx1]);
+        w[0]=select(g0,-g0,(ushort4(s1)&ushort4(1u,2u,4u,8u))!=0u);
+        w[1]=select(g1,-g1,(ushort4(s1)&ushort4(16u,32u,64u,128u))!=0u);
+        w[2]=select(g2,-g2,(ushort4(s2)&ushort4(1u,2u,4u,8u))!=0u);
+        w[3]=select(g3,-g3,(ushort4(s2)&ushort4(16u,32u,64u,128u))!=0u);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
 struct grp_split_iq3_xxs {
     enum { kSum=0 };
     static void decode(device const block_iq3_xxs* b, short il, thread float4* w, thread float& k, thread float& m,
@@ -890,6 +1180,130 @@ struct grp_split_iq3_xxs {
         w[1]=select(g1,-g1,(ushort4(s1)&ushort4(16u,32u,64u,128u))!=0u);
         w[2]=select(g2,-g2,(ushort4(s2)&ushort4(1u,2u,4u,8u))!=0u);
         w[3]=select(g3,-g3,(ushort4(s2)&ushort4(16u,32u,64u,128u))!=0u);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq3_s {
+    enum { kSum=0 };
+    static void decode(device const block_iq3_s* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_iq3_s::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+8*ib32+4*h;
+        device const uint8_t* signs=b->signs+4*ib32+2*h;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        k = float(b->d)*float(1u+2u*((uint(b->scales[ib32>>1])>>(4*(ib32&1)))&0xfu));
+        m = 0.0f;
+        const uint s1=signs[0], s2=signs[1];
+        const float4 g0=float4(lut.grid[uint(qs[0])|((qh<<8u)&256u)]);
+        const float4 g1=float4(lut.grid[uint(qs[1])|((qh<<7u)&256u)]);
+        const float4 g2=float4(lut.grid[uint(qs[2])|((qh<<6u)&256u)]);
+        const float4 g3=float4(lut.grid[uint(qs[3])|((qh<<5u)&256u)]);
+        w[0]=select(g0,-g0,(ushort4(s1)&ushort4(1u,2u,4u,8u))!=0u);
+        w[1]=select(g1,-g1,(ushort4(s1)&ushort4(16u,32u,64u,128u))!=0u);
+        w[2]=select(g2,-g2,(ushort4(s2)&ushort4(1u,2u,4u,8u))!=0u);
+        w[3]=select(g3,-g3,(ushort4(s2)&ushort4(16u,32u,64u,128u))!=0u);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq2_s_c {
+    enum { kSum=0 };
+    static void decode(device const block_iq2_s* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+4*ib32+2*h;
+        device const uint8_t* signs=qs+QK_K/8;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        k = float(b->d)*(0.5f+float((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        m = 0.0f;
+        const uint2 g1=as_type<uint2>(iq2s_grid[uint(qs[0])|((qh<<8u)&0x300u)]);
+        const uint2 g2=as_type<uint2>(iq2s_grid[uint(qs[1])|((qh<<6u)&0x300u)]);
+        decode_signed_grid8(g1, signs[0], w[0], w[1]);
+        decode_signed_grid8(g2, signs[1], w[2], w[3]);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq2_xs_c {
+    enum { kSum=0 };
+    static void decode(device const block_iq2_xs* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32+2*h;
+        const uint v0=q2[0], v1=q2[1];
+        k = float(b->d)*(0.5f+float((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        m = 0.0f;
+        const uint2 g1=as_type<uint2>(iq2xs_grid[v0&511u]);
+        const uint2 g2=as_type<uint2>(iq2xs_grid[v1&511u]);
+        decode_signed_grid8(g1, ksigns_iq2xs[v0>>9u], w[0], w[1]);
+        decode_signed_grid8(g2, ksigns_iq2xs[v1>>9u], w[2], w[3]);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq2_xxs_c {
+    enum { kSum=0 };
+    static void decode(device const block_iq2_xxs* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32;
+        const uint aux_g=uint(q2[0])|(uint(q2[1])<<16u);
+        const uint aux_s=uint(q2[2])|(uint(q2[3])<<16u);
+        k = float(b->d)*(0.5f+float(aux_s>>28u))*0.25f;
+        m = 0.0f;
+        const uint2 g1=as_type<uint2>(iq2xxs_grid[(aux_g>>(16*h))&255u]);
+        const uint2 g2=as_type<uint2>(iq2xxs_grid[(aux_g>>(16*h+8))&255u]);
+        decode_signed_grid8(g1, ksigns_iq2xs[(aux_s>>(14*h))&127u], w[0], w[1]);
+        decode_signed_grid8(g2, ksigns_iq2xs[(aux_s>>(14*h+7))&127u], w[2], w[3]);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq3_xxs_c {
+    enum { kSum=0 };
+    static void decode(device const block_iq3_xxs* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* q3=b->qs+8*ib32+4*h;
+        device const uint16_t* gas=reinterpret_cast<device const uint16_t*>(b->qs+QK_K/4)+2*ib32;
+        const uint aux32=uint(gas[0])|(uint(gas[1])<<16u);
+        k = float(b->d)*(0.5f+float(aux32>>28u))*0.5f;
+        m = 0.0f;
+        const uint2 g1=uint2(iq3xxs_grid[q3[0]],iq3xxs_grid[q3[1]]);
+        const uint2 g2=uint2(iq3xxs_grid[q3[2]],iq3xxs_grid[q3[3]]);
+        decode_signed_grid8(g1, ksigns_iq2xs[(aux32>>(14*h))&127u], w[0], w[1]);
+        decode_signed_grid8(g2, ksigns_iq2xs[(aux32>>(14*h+7))&127u], w[2], w[3]);
+    }
+    static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
+        const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
+        return (k*dx)*s;
+    }
+};
+struct grp_split_iq3_s_c {
+    enum { kSum=0 };
+    static void decode(device const block_iq3_s* b, short il, thread float4* w, thread float& k, thread float& m,
+                       threadgroup const lut_const::Storage&) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+8*ib32+4*h;
+        device const uint8_t* signs=b->signs+4*ib32+2*h;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        k = float(b->d)*float(1u+2u*((uint(b->scales[ib32>>1])>>(4*(ib32&1)))&0xfu));
+        m = 0.0f;
+        const uint2 g1=uint2(iq3s_grid[uint(qs[0])|((qh<<8u)&256u)],iq3s_grid[uint(qs[1])|((qh<<7u)&256u)]);
+        const uint2 g2=uint2(iq3s_grid[uint(qs[2])|((qh<<6u)&256u)],iq3s_grid[uint(qs[3])|((qh<<5u)&256u)]);
+        decode_signed_grid8(g1, signs[0], w[0], w[1]);
+        decode_signed_grid8(g2, signs[1], w[2], w[3]);
     }
     static float apply(thread const float4* w, float k, float, float dx, device const char4* q) {
         const float s = dot(w[0],float4(q[0]))+dot(w[1],float4(q[1]))+dot(w[2],float4(q[2]))+dot(w[3],float4(q[3]));
@@ -934,7 +1348,7 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
             device const char4* q=reinterpret_cast<device const char4*>(block+4+(start&16));
             short4 qv[4], nqv[4];
             qv[0]=short4(q[0]); qv[1]=short4(q[1]); qv[2]=short4(q[2]); qv[3]=short4(q[3]);
-            if(Lut::kHasLut) { nqv[0]=-qv[0]; nqv[1]=-qv[1]; nqv[2]=-qv[2]; nqv[3]=-qv[3]; }
+            if(Lut::kNeedsNeg) { nqv[0]=-qv[0]; nqv[1]=-qv[1]; nqv[2]=-qv[2]; nqv[3]=-qv[3]; }
             short xsum=0;
             if(DotTg::kSum) {
                 const short4 s=(qv[0]+qv[1])+(qv[2]+qv[3]);
@@ -987,7 +1401,14 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
 }
 #define MULK1G(name,QK,LUT,NSG,NR) template [[host_name("poly_mul_" #name "_k1g")]] kernel decltype(poly_mul_k1g<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name,NSG,NR>) poly_mul_k1g<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name,NSG,NR>;
 MULK1G(nvfp4,64,lut_none,1,4) MULK1G(q4_K,256,lut_none,4,4)
-MULK1G(iq2_s,256,lut_iq2_s,8,8) MULK1G(iq2_xs,256,lut_iq2_xs,8,8) MULK1G(iq3_xxs,256,lut_iq3_xxs,8,8)
+MULK1G(q5_K,256,lut_none,4,4) MULK1G(q6_K,256,lut_none,4,4) MULK1G(q8_0,32,lut_none,4,4)
+MULK1G(iq2_xxs,256,lut_iq2_xxs,8,8) MULK1G(iq2_s,256,lut_iq2_s,8,8) MULK1G(iq2_xs,256,lut_iq2_xs,8,8)
+MULK1G(iq3_xxs,256,lut_iq3_xxs,8,8) MULK1G(iq3_s,256,lut_iq3_s,8,8)
+#define MULK1S(name,QK,NSG,NR) \
+    template [[host_name("poly_mul_" #name "_k1s")]] kernel decltype(poly_mul_k1<block_##name,QK,lut_const,dot_##name##_c,NSG,NR>) poly_mul_k1<block_##name,QK,lut_const,dot_##name##_c,NSG,NR>; \
+    template [[host_name("poly_mul_" #name "_k1gs")]] kernel decltype(poly_mul_k1g<block_##name,QK,lut_const,dot_##name##_c,grp_split_##name##_c,NSG,NR>) poly_mul_k1g<block_##name,QK,lut_const,dot_##name##_c,grp_split_##name##_c,NSG,NR>;
+MULK1S(iq2_xxs,256,4,4) MULK1S(iq2_s,256,4,4) MULK1S(iq2_xs,256,4,4)
+MULK1S(iq3_xxs,256,4,4) MULK1S(iq3_s,256,4,4)
 
 // Fused MoE routed-expert gate_up + SwiGLU + Q8_1 quantization (on-chip SRAM super-operator).
 // Eliminates the FP32 g_ round-trip and separate swiglu_rows_quantize_q8_1 launch.
@@ -1056,7 +1477,7 @@ kernel void poly_mul_k1_gu_swiglu_q8(constant GuSwigluArgs& a [[buffer(0)]],
         device const char4* q = reinterpret_cast<device const char4*>(block + 4 + (start & 16));
         short4 qv[4], nqv[4];
         qv[0] = short4(q[0]); qv[1] = short4(q[1]); qv[2] = short4(q[2]); qv[3] = short4(q[3]);
-        if (Lut::kHasLut) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
+        if (Lut::kNeedsNeg) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
         short xsum = 0;
         if (DotTg::kSum) {
             const short4 s = (qv[0] + qv[1]) + (qv[2] + qv[3]);
@@ -1131,7 +1552,7 @@ kernel void poly_mul_k1g_gu_swiglu_q8(constant GuSwigluArgs& a [[buffer(0)]],
             device const char4* q = reinterpret_cast<device const char4*>(block + 4 + (start & 16));
             short4 qv[4], nqv[4];
             qv[0] = short4(q[0]); qv[1] = short4(q[1]); qv[2] = short4(q[2]); qv[3] = short4(q[3]);
-            if (Lut::kHasLut) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
+            if (Lut::kNeedsNeg) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
             short xsum = 0;
             if (DotTg::kSum) {
                 const short4 s = (qv[0] + qv[1]) + (qv[2] + qv[3]);
@@ -1206,7 +1627,9 @@ kernel void poly_mul_k1g_gu_swiglu_q8(constant GuSwigluArgs& a [[buffer(0)]],
     template [[host_name("poly_mul_" #name "_k1_gu_swiglu_q8")]] kernel decltype(poly_mul_k1_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg>) poly_mul_k1_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg>; \
     template [[host_name("poly_mul_" #name "_k1g_gu_swiglu_q8")]] kernel decltype(poly_mul_k1g_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name>) poly_mul_k1g_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name>;
 MULK1_GUSWIGLU(nvfp4,64,lut_none) MULK1_GUSWIGLU(q4_K,256,lut_none)
-MULK1_GUSWIGLU(iq2_s,256,lut_iq2_s) MULK1_GUSWIGLU(iq2_xs,256,lut_iq2_xs) MULK1_GUSWIGLU(iq3_xxs,256,lut_iq3_xxs)
+MULK1_GUSWIGLU(q5_K,256,lut_none) MULK1_GUSWIGLU(q6_K,256,lut_none) MULK1_GUSWIGLU(q8_0,32,lut_none)
+MULK1_GUSWIGLU(iq2_xxs,256,lut_iq2_xxs) MULK1_GUSWIGLU(iq2_s,256,lut_iq2_s) MULK1_GUSWIGLU(iq2_xs,256,lut_iq2_xs)
+MULK1_GUSWIGLU(iq3_xxs,256,lut_iq3_xxs) MULK1_GUSWIGLU(iq3_s,256,lut_iq3_s)
 MULR2_(q6_K,256,split_q6_K,4,8,"")
 MULR2(nvfp4,64,split_nvfp4)
 // Generic low-register MoE indirect matvec (kind 1, no dead kind branches).
@@ -1218,7 +1641,10 @@ kernel void poly_mul_k1_nr(constant QArgs& a [[buffer(0)]],uint3 group [[threadg
                            uint lane [[thread_index_in_threadgroup]]) {
     const uint row=group.y,gx=group.x;
     const int no=a.no;
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    // a pruned or missed expert slot (id < 0) has no weights and keeps its output rows, as in poly_mul and the k1 kernels
+    const int id=static_cast<device int*>(a.p[3])[row];
+    if(id<0) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);
     device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
     constexpr int SUBS=32/LPR;
@@ -1437,6 +1863,33 @@ kernel void poly_mul_k1_gu_situ_q8(constant GuSituArgs& a [[buffer(0)]],
 MV_TYPES_DEQ_DOT(DEQDOT)
 MV_TYPES(MUL)
 MV_TYPES(MULF16)
+// --draft-vocab-file's MTP head, zero-copy: output o is weight row ids[o] (a.p[3]), x row group.y.  poly_mul's dot
+// with NR 1, kept apart so the default kernels stay as they are.
+template<typename Block,int QK,typename Dot>
+kernel void poly_mul_idx(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    const int o=int(group.x);
+    if(o>=a.no || int(group.y)>=a.rows) return;
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(a.p[0])+
+                                ulong(reinterpret_cast<device const int*>(a.p[3])[o])*per;
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(group.y)*a.xstride;
+    float acc=0;
+    for(int start=lane*16;start<a.ni;start+=32*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        acc+=Dot::run(weights+start/QK,short((start%QK)/16),xv,xs);
+    }
+    const float sum=simd_sum(acc);
+    if(!lane) static_cast<device float*>(a.p[2])[ulong(group.y)*a.ystride+o]=sum;
+}
+#define MULIDX(name,QK) template [[host_name("poly_mul_idx_" #name)]] kernel decltype(poly_mul_idx<block_##name,QK,dot_##name>) poly_mul_idx<block_##name,QK,dot_##name>;
+MV_TYPES(MULIDX)
 K1_TYPES(MULK1_NR)
 K1_TYPES(MULK0)
 K1_TYPES(MULK9)
@@ -1860,6 +2313,7 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
     }
 }
 template [[host_name("poly_mulr2_q4_K_mma256")]]    kernel decltype(poly_mulr2_q4_K_mma256_t<4, 2>) poly_mulr2_q4_K_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q4_K_mma256_32")]] kernel decltype(poly_mulr2_q4_K_mma256_t<4, 1>) poly_mulr2_q4_K_mma256_t<4, 1>;
 
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q5_K (rows=2..8).
 // Reads blk->qh/scales ONCE per superblock and blk->qs ONCE per 64-elem group via contiguous uint2 loads.
@@ -2031,6 +2485,7 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
     }
 }
 template [[host_name("poly_mulr2_q5_K_mma256")]]    kernel decltype(poly_mulr2_q5_K_mma256_t<4, 2>) poly_mulr2_q5_K_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q5_K_mma256_32")]] kernel decltype(poly_mulr2_q5_K_mma256_t<4, 1>) poly_mulr2_q5_K_mma256_t<4, 1>;
 
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q6_K (rows=3..8).
 // Uses 16-element-permuted sx so each 16-elem Q6_K scale sub-block stays exact across 2 MMAs (zero scale mixing!).
@@ -2154,6 +2609,7 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
     }
 }
 template [[host_name("poly_mulr2_q6_K_mma256")]]    kernel decltype(poly_mulr2_q6_K_mma256_t<4, 2>) poly_mulr2_q6_K_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q6_K_mma256_32")]] kernel decltype(poly_mulr2_q6_K_mma256_t<4, 1>) poly_mulr2_q6_K_mma256_t<4, 1>;
 
 // 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q8_0 (rows=4..8, ni % 256 == 0).
 template<int NSG, int NT>
@@ -2259,6 +2715,7 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
     }
 }
 template [[host_name("poly_mulr2_q8_0_mma256")]]    kernel decltype(poly_mulr2_q8_0_mma256_t<4, 2>) poly_mulr2_q8_0_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q8_0_mma256_32")]] kernel decltype(poly_mulr2_q8_0_mma256_t<4, 1>) poly_mulr2_q8_0_mma256_t<4, 1>;
 
 // Fast uint4-load split for Q5_K fallback.
 struct split_q5_K_fast {
@@ -3103,24 +3560,29 @@ template [[host_name("poly_mulr2_q5_K_fast_r2")]]  kernel decltype(poly_mulr2_q5
 template [[host_name("poly_mulr2_q5_K_fast_r3")]]  kernel decltype(poly_mulr2_q5_K_fast_t<2, 2, 3>)   poly_mulr2_q5_K_fast_t<2, 2, 3>;
 template [[host_name("poly_mulr2_q5_K_fast_r4")]]  kernel decltype(poly_mulr2_q5_K_fast_t<2, 2, 4>)   poly_mulr2_q5_K_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q5_K_fast_r8")]]  kernel decltype(poly_mulr2_q5_K_fast_t<2, 2, 8>)   poly_mulr2_q5_K_fast_t<2, 2, 8>;
+template [[host_name("poly_mulr2_q5_K_fast_r8_4")]] kernel decltype(poly_mulr2_q5_K_fast_t<4, 1, 8>)  poly_mulr2_q5_K_fast_t<4, 1, 8>;
 template [[host_name("poly_mul_q6_K_fast")]]       kernel decltype(poly_mul_q6_K_fast_t<2, 2>)        poly_mul_q6_K_fast_t<2, 2>;
 template [[host_name("poly_mul_q6_K_fast4")]]      kernel decltype(poly_mul_q6_K_fast_t<4, 4>)        poly_mul_q6_K_fast_t<4, 4>;
 template [[host_name("poly_mulr2_q6_K_fast_r2")]]  kernel decltype(poly_mulr2_q6_K_fast_t<2, 4, 2>)   poly_mulr2_q6_K_fast_t<2, 4, 2>;
 template [[host_name("poly_mulr2_q6_K_fast_r3")]]  kernel decltype(poly_mulr2_q6_K_fast_t<2, 2, 3>)   poly_mulr2_q6_K_fast_t<2, 2, 3>;
 template [[host_name("poly_mulr2_q6_K_fast_r4")]]  kernel decltype(poly_mulr2_q6_K_fast_t<2, 2, 4>)   poly_mulr2_q6_K_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q6_K_fast_r8")]]  kernel decltype(poly_mulr2_q6_K_fast_t<2, 2, 8>)   poly_mulr2_q6_K_fast_t<2, 2, 8>;
+template [[host_name("poly_mulr2_q6_K_fast_r8_4")]] kernel decltype(poly_mulr2_q6_K_fast_t<4, 1, 8>)  poly_mulr2_q6_K_fast_t<4, 1, 8>;
 template [[host_name("poly_mul_q4_K_fast")]]       kernel decltype(poly_mul_q4_K_fast_t<2, 2>)        poly_mul_q4_K_fast_t<2, 2>;
 template [[host_name("poly_mul_q4_K_fast4")]]      kernel decltype(poly_mul_q4_K_fast_t<4, 4>)        poly_mul_q4_K_fast_t<4, 4>;
 template [[host_name("poly_mulr2_q4_K_fast_r2")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 2>)   poly_mulr2_q4_K_fast_t<2, 2, 2>;
 template [[host_name("poly_mulr2_q4_K_fast_r3")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 3>)   poly_mulr2_q4_K_fast_t<2, 2, 3>;
 template [[host_name("poly_mulr2_q4_K_fast_r4")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 4>)   poly_mulr2_q4_K_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q4_K_fast_r8")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 8>)   poly_mulr2_q4_K_fast_t<2, 2, 8>;
+template [[host_name("poly_mulr2_q4_K_fast_r8_4")]] kernel decltype(poly_mulr2_q4_K_fast_t<4, 1, 8>)  poly_mulr2_q4_K_fast_t<4, 1, 8>;
+template [[host_name("poly_mul_q8_0_fast1")]]      kernel decltype(poly_mul_q8_0_fast_t<1, 1>)        poly_mul_q8_0_fast_t<1, 1>;
 template [[host_name("poly_mul_q8_0_fast")]]       kernel decltype(poly_mul_q8_0_fast_t<2, 2>)        poly_mul_q8_0_fast_t<2, 2>;
 template [[host_name("poly_mul_q8_0_fast4")]]      kernel decltype(poly_mul_q8_0_fast_t<4, 4>)        poly_mul_q8_0_fast_t<4, 4>;
 template [[host_name("poly_mulr2_q8_0_fast_r2")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 4, 2>)   poly_mulr2_q8_0_fast_t<2, 4, 2>;
 template [[host_name("poly_mulr2_q8_0_fast_r3")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 3>)   poly_mulr2_q8_0_fast_t<2, 2, 3>;
 template [[host_name("poly_mulr2_q8_0_fast_r4")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 4>)   poly_mulr2_q8_0_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q8_0_fast_r8")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 8>)   poly_mulr2_q8_0_fast_t<2, 2, 8>;
+template [[host_name("poly_mulr2_q8_0_fast_r8_4")]] kernel decltype(poly_mulr2_q8_0_fast_t<4, 1, 8>)  poly_mulr2_q8_0_fast_t<4, 1, 8>;
 #ifdef MV_DEQ   // poly_mv_bench's: poly_mul_<type>_deq4 and _deq1, every type from its block decoder
 template<typename Block,void Deq(device const Block*,short,thread float4x4&)> struct BenchDot {
     enum { kSum=0 };

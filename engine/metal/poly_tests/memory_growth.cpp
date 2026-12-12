@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "gguf_types.hpp"
 #include "inkling2.hpp"
+#include "mmq.hpp"
 #include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "runtime.hpp"
@@ -33,6 +34,8 @@ public:
     std::optional<uint64_t> small_host;
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
+    size_t mock_host_extra = 0;
+    Engine::MetalVmStats mock_vm_stats{};
     bool fail_rebind = false;
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
@@ -60,12 +63,133 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
+    void configure_auto_window_fixture(int n_exp, size_t mat_bytes, int expert_cap = -1) {
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        expert_cap_ = expert_cap;
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
+        L.gu_stride = L.u_stride = mat_bytes;
+    }
+    size_t host_footprint() const { return metal_host_footprint_bytes(); }
+    size_t planned_pool() const { return metal_planned_pool_bytes(); }
+    int64_t auto_ram_mib(size_t budget_bytes) const { return metal_auto_ram_experts_mib(budget_bytes); }
+    int test_default_stage_mib(bool lend) const { return default_stage_mib(lend); }
+    int test_moe_stage_min_rows() const { return moe_stage_min_rows(); }
+    bool test_batched(int n) const { return batched(layers_[0], n); }
+    void set_pool_bytes(size_t b) { pool_bytes_ = b; }
+    void set_cold_lut_bytes(size_t b) { cold_lut_bytes_ = b; }
+    void set_ram_experts_mib(int64_t m) { opt_.ram_experts_mib = m; }
+    void set_pool_uncached(bool v) { opt_.pool_uncached = v; pool_uncached_ = v; }
+    void set_stage_mib(int m) { opt_.stage_mib = m; }
+    std::pair<size_t, size_t> test_plan_pool_sizes(size_t want, const std::vector<size_t>& cls_bytes,
+                                                   const std::vector<size_t>& outside_cnt) {
+        pool_sizes_.clear();
+        std::vector<size_t> outside_bytes;
+        outside_bytes.reserve(cls_bytes.size());
+        for (size_t c = 0; c < cls_bytes.size(); ++c) {
+            pool_sizes_.push_back({cls_bytes[c], 0, 0, 0, 0, 0, 0});
+            outside_bytes.push_back(cls_bytes[c] * outside_cnt[c]);
+        }
+        size_t slots = 0, bytes = 0;
+        plan_pool_sizes(want, outside_bytes, outside_cnt, slots, bytes);
+        return {slots, bytes};
+    }
+    const std::vector<PoolSize>& test_pool_sizes() const { return pool_sizes_; }
+    void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
+        if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        if (!enable_mmq) mmq_.reset();
+        n_moe_ = 1;
+        n_expert_ = 4;
+        cached_ = all_cached ? 4 : 1;
+        layers_[0].moe = true;
+        layers_[0].mmq = enable_mmq;
+        in_step_ = in_step;
+        windowed_ = windowed;
+        block_pass_ = block_pass;
+    }
+    using Engine::MetalVmStats;
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
-                                                     uint64_t reclaim) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim);
+                                                     uint64_t reclaim,
+                                                     uint64_t comp = 0,
+                                                     uint64_t swap = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
+        return metal_small_ram_cap_for(total, swap, growing);
+    }
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    }
+    static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
+                                         const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                         const char** reason_out = nullptr) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
+    }
+    static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                      uint64_t min_free_bytes, int in_flight) {
+        return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
+    void set_reseed_fixture(size_t min_free, int64_t prows) {
+        host_min_free_bytes_ = min_free;
+        prompt_rows_ = prows;
+        n_expert_ = 4;
+        layers_.resize(1);
+        layers_[0].moe = true;
+        layers_[0].slot.assign(4, nullptr);
+        prompt_use_.assign(4, 10.f);
+        pool_uncached_ = true;
+        rekeep_backed_off_ = false;
+    }
+    void setup_bounded_reseed_pool(size_t min_free, size_t n_slots, size_t slot_bytes) {
+        set_reseed_fixture(min_free, 4096);
+        n_expert_ = (int) n_slots;
+        layers_[0].slot.assign(n_slots, nullptr);
+        layers_[0].gu_bytes = slot_bytes / 3;
+        layers_[0].u_bytes = slot_bytes / 3;
+        layers_[0].d_bytes = slot_bytes - 2 * (slot_bytes / 3);
+        layers_[0].gu_stride = layers_[0].gu_bytes;
+        layers_[0].u_stride = layers_[0].u_bytes;
+        dummy_exp_backing.assign(n_slots * slot_bytes, 0x5A);
+        layers_[0].exp_gate = dummy_exp_backing.data();
+        layers_[0].exp_up = dummy_exp_backing.data();
+        layers_[0].exp_down = dummy_exp_backing.data();
+        prompt_use_.assign(n_slots, 0.f);
+        for (size_t e = 0; e < n_slots; ++e) prompt_use_[e] = float(100 - e);
+        pool_sizes_.clear();
+        pool_sizes_.push_back({slot_bytes, 0, 0, n_slots, 0, 0, n_slots});
+        pool_size_of_.assign(layers_.size(), 0);
+        pool_bytes_ = n_slots * slot_bytes;
+        pool_ = std::make_unique<uint8_t[]>(pool_bytes_);
+        pool_of_.assign(layers_.size() * n_slots, -1);
+        pool_who_.assign(n_slots, -1);
+        pool_prot_.assign(n_slots, 0);
+        pool_pin_.assign(n_slots, 0);
+        pool_tick_.assign(n_slots, 0);
+        pool_ref_.assign(n_slots, 0);
+        pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
+        if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
+    }
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+        metal_swap_prev_bytes_ = prev_swap;
+        metal_swap_low_bytes_ = low_swap;
+    }
+    uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
+    uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
+    size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
+    size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
+    void call_rekeep() { rekeep(); }
+    void call_pool_reseed() { pool_reseed(); }
+    uint64_t reseed_skips() const { return pool_reseed_skips_; }
+    int64_t current_prompt_rows() const { return prompt_rows_; }
     void set_cache_bytes(size_t b) { metal_cache_bytes_ = b; }
     void policy_fixture() {
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
@@ -73,7 +197,8 @@ public:
     }
     bool mind() { return metal_mind_memory(); }
     void freeze_policy() { freeze_experts_ = true; }
-    void small_cache_fill_fixture(int n_exp, size_t mat_bytes) {
+    void small_cache_fill_fixture(int n_exp, size_t mat_bytes, size_t fake_scratch_floats = 0,
+                                  size_t fake_state_floats = 4, bool alloc_h_state = false, int swaps = 0) {
         const auto path = std::filesystem::temp_directory_path() /
                           ("poly-metal-small-cache-" + std::to_string(getpid()) + ".gguf");
         const uint64_t header[] = {(uint64_t(3) << 32) | 0x46554747, 0, 0, 0};
@@ -82,12 +207,17 @@ public:
         catch (...) { std::filesystem::remove(path); throw; }
         std::filesystem::remove(path);
         opt_.gpu_experts = true;
-        opt_.expert_swaps = 0;
+        opt_.expert_swaps = swaps;
         n_moe_ = 1;
         n_expert_ = n_exp;
         cached_ = 0;
         exp_at_ = 0;
-        scratch_at_ = 0;
+        scratch_at_ = fake_scratch_floats;
+        state_n_ = fake_state_floats;
+        if (alloc_h_state && !h_state_) {
+            h_state_bytes_ = 16;
+            h_state_ = static_cast<uint8_t*>(hmalloc(h_state_bytes_, "test h_state"));
+        }
         recorded_ = false;
         metal_cache_limit_ = SIZE_MAX;
         metal_cache_bytes_ = 0;
@@ -199,12 +329,14 @@ public:
         cache_graph(exp_);
     }
 protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm_stats; }
     std::optional<uint64_t> metal_host_available() const override { return host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return small_host ? small_host : host; }
     uint64_t metal_host_total_bytes() const override { return total_ram; }
     size_t metal_current_allocated_bytes() const override {
         return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
     }
+    size_t host_extra_bytes() const override { return mock_host_extra; }
     void metal_resize_cache(size_t limit) override {
         if (!mock_cache) { Engine::metal_resize_cache(limit); return; }
         ++resizes; resized_to = limit; metal_cache_bytes_ = limit;
@@ -558,7 +690,8 @@ public:
         d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "bell wts"));
         d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "bell slots"));
         at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "bell at"));
-        h_at_ = static_cast<long long*>(hmalloc(size_t(rows_) * 2 * sizeof(long long), "bell h_at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "bell h_at"));
         h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_r"));
         h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "bell h_rl"));
         h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_x"));
@@ -690,6 +823,13 @@ public:
     }
     void invalidate() { metal_invalidate_graphs(); }
     void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
     void set_rec_short(bool v) {
         rec_short_ = v;
         if (!v) rec_off_ = 0;
@@ -723,6 +863,21 @@ protected:
     int whole_first_layers() const override { return first_layers_; }
     bool bells() const override { return true; }
     bool metal_bell_defer_ok() const override { return true; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "bell cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
@@ -748,7 +903,19 @@ protected:
             strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
         }
     }
-    bool route_card(int, int n, int32_t* ids, float* w) override {
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
         strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
         return true;
     }
@@ -782,6 +949,7 @@ private:
     std::vector<float*> dense_bias_;
     std::vector<float*> route_logits_;
     std::vector<std::vector<float>> route_logits_host_;
+    float* cache_b_ = nullptr;
 };
 
 // Minimal real-Engine fixture for Engine::step() Metal Doorbell: 12 layers (0 dense, 1..10 MoE, 11 dense),
@@ -856,7 +1024,8 @@ public:
         d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "step wts"));
         d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "step slots"));
         at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "step at"));
-        h_at_ = static_cast<long long*>(hmalloc(size_t(rows_) * 2 * sizeof(long long), "step h_at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "step h_at"));
         h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_r"));
         h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "step h_rl"));
         h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x"));
@@ -1005,6 +1174,13 @@ public:
 
     void invalidate() { metal_invalidate_graphs(); }
     void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
     void set_rec_short(bool v) {
         rec_short_ = v;
         if (!v) rec_off_ = 0;
@@ -1024,10 +1200,48 @@ public:
         opt_.defer_rank = prev_defer;
         return ok;
     }
-    void set_cache_bias(float cb) {
+    void set_cache_bias(float cb, int from_rank = 0, float cons_bias = 0.f) {
         opt_.cache_bias = cb;
-        if (cb > 0.f) bias_rl_.assign(kExperts, 0.f);
+        opt_.cache_bias_from_rank = from_rank;
+        opt_.consensus_bias = cons_bias;
+        if (cb > 0.f || cons_bias > 0.f) bias_rl_.assign(kExperts, 0.f);
         else bias_rl_.clear();
+        if (cb > 0.f) slots_moved();
+    }
+    bool test_consensus_active(int il, int n, bool in_step, bool in_step_guesses) {
+        const bool prev_s = in_step_, prev_g = in_step_guesses_;
+        in_step_ = in_step;
+        in_step_guesses_ = in_step_guesses;
+        const bool ok = consensus_routing_active(il, n);
+        in_step_ = prev_s;
+        in_step_guesses_ = prev_g;
+        return ok;
+    }
+    void set_consensus_test_logits(bool enable) {
+        for (int il = 0; il < kLayers; ++il) {
+            if (!layers_[il].moe) continue;
+            std::vector<float> rl(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                float* row = rl.data() + size_t(r) * kExperts;
+                if (enable) {
+                    if (r == 0) {
+                        // Row 0: cold e2 (5.0) is Top-1 -> enters C_forced; VRAM e0 (3.5) is #2.
+                        row[0] = 3.5f; row[1] = 1.0f; row[2] = 5.0f; row[3] = 0.5f;
+                    } else {
+                        // Rows 1..3: VRAM e0 (5.0) is Top-1; cold e3 (3.0) beats cold e2 (2.0) without consensus,
+                        // but with consensus_bias=1.5 e2 gets 3.5 > 3.0 and converges onto row 0's forced e2!
+                        row[0] = 5.0f; row[1] = 0.5f; row[2] = 2.0f; row[3] = 3.0f;
+                    }
+                } else {
+                    const bool odd = ((il + r) & 1) != 0;
+                    row[0] = odd ? 1.0f : 4.0f;
+                    row[1] = odd ? 4.0f : 1.0f;
+                    row[2] = odd ? 0.5f : 3.0f;
+                    row[3] = odd ? 3.0f : 0.5f;
+                }
+            }
+            std::memcpy(g::host_view(route_logits_[il]), rl.data(), rl.size() * sizeof(float));
+        }
     }
     size_t step_pass_count() const { return step_passes_.size(); }
     size_t step_used_count() const { return step_used_.size(); }
@@ -1066,6 +1280,113 @@ public:
         if (!metal_bell_chunk_slots_.empty()) metal_bell_chunk_slots_.erase(metal_bell_chunk_slots_.begin());
     }
 
+    // Opt-in helper to test --batch-mtp + --defer-rank >= 0 + recorded Metal Doorbell + rollback.
+    void enable_batch_mtp_for_test() {
+        if (guesses_ready_) return;
+        opt_.batch_mtp = true;
+        opt_.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+        draft_ = true;
+        block_layer_ = true;
+        rec_n_ = kEmbd;
+        state_n_ = rec_n_ + kEmbd;
+        const size_t state_floats = state_n_ + size_t(rows_) * kEmbd;
+        for (int s = 0; s < kSeqs; ++s) {
+            seqs_[s].state = static_cast<float*>(dmalloc(state_floats * sizeof(float), "step seq state"));
+            std::memset(g::host_view(seqs_[s].state), 0, state_floats * sizeof(float));
+        }
+        state_ = seqs_[0].state;
+        hn_ = state_ + rec_n_;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        step_snap_slots_ = kSeqs;
+        step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
+        snap_ = step_snap_;
+        step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
+        h_guesses_ = static_cast<strata::poly::Likeliest*>(
+            hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
+        guesses_ready_ = true;
+    }
+    std::vector<float> step_guesses_and_read(const std::vector<int>& seqs, const std::vector<int32_t>& toks,
+                                             const std::vector<int32_t>& guesses, int defer_rank,
+                                             const std::vector<int>& kept) {
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        step(seqs.data(), toks.data(), int(seqs.size()), guesses.data());
+        int total_rows = 0;
+        for (int32_t gtok : guesses) total_rows += (gtok >= 0 ? 2 : 1);
+        std::vector<float> out(size_t(total_rows) * kVocab);
+        for (int r = 0; r < total_rows; ++r)
+            std::memcpy(out.data() + size_t(r) * kVocab, logits_of(r), kVocab * sizeof(float));
+        if (!kept.empty()) {
+            keep_step(kept.data());
+            ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        }
+        return out;
+    }
+    std::vector<float> read_seq_state_rec(int seq) {
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        std::vector<float> v(kEmbd);
+        const float* p = (seq == bound_) ? state_ : seqs_[size_t(seq)].state;
+        std::memcpy(v.data(), g::host_view(p), size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    std::vector<float> tok_embed_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        std::memcpy(v.data(), tok_table_.data() + size_t(tok) * kEmbd, size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    void set_win_for_test(int w) { win_ = w; }
+    void clear_step_seqs_for_test() { step_seqs_.clear(); step_snap_idx_.clear(); }
+    bool last_in_step_guesses() const { return last_in_step_guesses_; }
+    int last_can_record_n() const { return last_can_record_n_; }
+
+    // Test Engine::run() window() halves branch with 16-bit FP16 snapshots (tight 3 * snap_stride_ * 2B allocation).
+    std::vector<float> test_window_halves_fp16(const std::vector<int32_t>& toks4, int keep_n) {
+        enable_batch_mtp_for_test();
+        metal_invalidate_graphs();
+        bind(0);
+        reset_positions();
+        opt_.defer_rank = -1;
+        opt_.window = 4;
+        snap_places_ = 3;
+        snap_dtype_ = strata::poly::SnapDtype::kFP16;
+        snap_stride_ = (rec_n_ + 15u) & ~size_t(15u);
+        const size_t tight_bytes = size_t(snap_places_) * snap_stride_ * sizeof(uint16_t);
+        snap_ = static_cast<float*>(dmalloc(tight_bytes, "tight fp16 win snap"));
+        step_snap_ = snap_;
+        if (!tok_fp16_dev_) {
+            tok_fp16_dev_ = static_cast<uint16_t*>(
+                dmalloc(size_t(kVocab) * kEmbd * sizeof(uint16_t), "tok fp16 table"));
+            uint16_t* hv = static_cast<uint16_t*>(g::host_view(tok_fp16_dev_));
+            for (size_t i = 0; i < tok_table_.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(tok_table_[i]);
+                std::memcpy(hv + i, &h, sizeof(uint16_t));
+            }
+        }
+        const bool prev_draft = draft_;
+        draft_ = false;
+        halves_ = true;
+        halves_snap_at_seen_.clear();
+        window(toks4.data(), int(toks4.size()));
+        keep(keep_n);
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        halves_ = false;
+        draft_ = prev_draft;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap restore"));
+        step_snap_ = snap_;
+        return read_seq_state_rec(0);
+    }
+    const std::vector<const void*>& halves_snap_at_seen() const { return halves_snap_at_seen_; }
+    size_t fp16_snap_stride_bytes() const { return ((kEmbd + 15u) & ~size_t(15u)) * sizeof(uint16_t); }
+    std::vector<float> tok_embed_fp16_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        for (int i = 0; i < kEmbd; ++i)
+            v[i] = static_cast<float>(static_cast<_Float16>(tok_table_[size_t(tok) * kEmbd + i]));
+        return v;
+    }
+
 protected:
     void on_end_capture() override {
         if (fail_after_first_chunk_) {
@@ -1083,12 +1404,33 @@ protected:
     }
     bool bells() const override { return true; }
     bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return guesses_ready_; }
     bool tail_by_rows() const override { return tail_by_rows_flag; }
     bool metal_bell_defer_ok() const override { return bell_defer_ok_flag; }
+    bool can_record(int n) const override {
+        last_can_record_n_ = n;
+        return true;
+    }
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "step cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
-    size_t recurrent_floats() const override { return 0; }
+    size_t recurrent_floats() const override { return guesses_ready_ ? kEmbd : 0; }
     size_t card_row_bytes() const override { return 0; }
     void save_card_rows(int64_t, int64_t, uint8_t*) override {}
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
@@ -1101,16 +1443,56 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 
     void layer_head(Layer& L, int il, int n) override {
+        if (il == 0) {
+            last_in_step_guesses_ = in_step_guesses_;
+            if (guesses_ready_ && rows_of_) {
+                for (int r = 0; r < n; ++r) {
+                    float* st_dst = seq_state(rows_of_[r].seq, state_);
+                    strata::poly::copy2(r_ + size_t(r) * kEmbd, st_dst, kEmbd, nullptr, nullptr, 0, st_);
+                    if (rows_of_[r].snap) {
+                        strata::poly::copy2(st_dst, rows_of_[r].snap, kEmbd, nullptr, nullptr, 0, st_);
+                    }
+                }
+            } else if (guesses_ready_ && !rows_of_ && snap_bits_ != 0 && snap_at_ != nullptr &&
+                       snap_dtype_ == strata::poly::SnapDtype::kFP16 && tok_fp16_dev_ && tok_) {
+                halves_snap_at_seen_.push_back(snap_at_);
+                size_t slot = 0;
+                for (int r = 0; r < n; ++r) {
+                    if ((snap_bits_ >> r) & 1u) {
+                        void* dst = snap_ptr(snap_at_, slot * snap_stride_);
+                        ck(g::memcpy_async(dst, tok_fp16_dev_ + size_t(tok_[r]) * kEmbd,
+                                           size_t(kEmbd) * sizeof(uint16_t), g::kDeviceToDevice,
+                                           static_cast<g::Stream>(st_)));
+                        ++slot;
+                    }
+                }
+            }
+        }
         if (!L.moe) {
             for (int r = 0; r < n; ++r)
                 strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
             return;
         }
-        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il], rl_, n * kExperts, st_);
+        const int r0 = (rows_of_ && n_rows_of_ > 0 && rows_of_[0].seq >= 0 && rows_of_[0].seq + n <= rows_)
+                           ? rows_of_[0].seq
+                           : 0;
+        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il] + size_t(r0) * kExperts, rl_, n * kExperts, st_);
         strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
         strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
     }
-    bool route_card(int, int n, int32_t* ids, float* w) override {
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
         strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
         return true;
     }
@@ -1139,16 +1521,105 @@ private:
     int throw_on_launch_ = 0;
     int launch_count_ = 0;
     bool saw_bell_pending_on_throw_ = false;
+    bool guesses_ready_ = false;
+    bool last_in_step_guesses_ = false;
+    mutable int last_can_record_n_ = 0;
+    uint16_t* tok_fp16_dev_ = nullptr;
+    std::vector<const void*> halves_snap_at_seen_;
     std::vector<float> tok_table_;
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
     std::vector<float*> route_logits_;
+    float* cache_b_ = nullptr;
 };
 
 // Minimal real-Engine fixture for Track R4-2: 1-slot Metal Doorbell in draft_step() for il = n_layer_
 // with partial VRAM cache (8/16 experts cached, n_used = 8), exercising 0 misses, partial misses, all 8 misses,
 // chained i = 0/1/2 draft steps, il = n_layer_ stats/use/recent bounds, metal_bell_ring_layer failure fallback,
 // and exception-safety bell_unwind() before bell_serve().
+class BatchMtpGateEngine final : public strata::poly::Engine {
+public:
+    struct Config {
+        bool can_batch_mtp = true;
+        bool enable_batch_mtp = true;
+        bool can_snap16 = false;
+        strata::poly::BatchMtpMode batch_mtp_mode = strata::poly::BatchMtpMode::kOff;
+        strata::poly::SnapDtype snap_dtype = strata::poly::SnapDtype::kF32;
+        int batch_mtp_max_seqs = 2;
+        float batch_mtp_min_hit = 0.60f;
+        int defer_rank = -1;
+        int window = 4;
+        int batch = 3;
+    };
+    Config cfg;
+    explicit BatchMtpGateEngine(const Config& c) : cfg(c) {
+        opt_.batch_mtp = cfg.enable_batch_mtp;
+        opt_.batch_mtp_mode = cfg.batch_mtp_mode;
+        opt_.batch_mtp_max_seqs = cfg.batch_mtp_max_seqs;
+        opt_.batch_mtp_min_hit = cfg.batch_mtp_min_hit;
+        opt_.snap_dtype = cfg.snap_dtype;
+        opt_.defer_rank = cfg.defer_rank;
+        opt_.batch = cfg.batch;
+        opt_.window = cfg.window;
+        opt_.max_context = 64;
+        opt_.prompt_batch = 32;
+        opt_.gpu_experts = false;
+        n_embd_ = 64;
+        n_ff_exp_ = 64;
+        n_expert_ = 4;
+        n_used_ = 1;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        draft_ = true;
+        block_layer_ = true;
+        layers_.resize(1);
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        alloc();
+    }
+    bool snap_is_shared() const { return snap_ != nullptr && step_snap_ != nullptr && snap_ == step_snap_; }
+    size_t snap_alloc_bytes() const { return snap_alloc_bytes_; }
+    strata::poly::SnapDtype actual_snap_dtype() const { return snap_dtype_; }
+    uint64_t snap_ovf_fallbacks() const { return snap_ovf_fallbacks_; }
+    bool has_snap_ovf_buf() const { return d_snap_ovf_ != nullptr && h_snap_ovf_ != nullptr; }
+    const void* snap_base_ptr() const { return step_snap_ ? step_snap_ : snap_; }
+    void simulate_snap_ovf_and_check() {
+        if (h_snap_ovf_) *h_snap_ovf_ = 1u;
+        check_snap_overflow_and_fallback();
+    }
+    uint32_t read_snap_ovf() const { return h_snap_ovf_ ? *h_snap_ovf_ : 0u; }
+    void set_all_cached_for_test(bool all) { cached_ = all ? (n_moe_ * n_expert_) : 0; }
+    void set_defer_rank_for_test(int r) { opt_.defer_rank = r; }
+    bool test_should_draft(int active_seqs) { return should_draft_step(active_seqs); }
+    void test_record_step(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms) {
+        record_gate_step_stats(d_gpu, d_cpu, d_cpu_ms, step_ms);
+    }
+    void test_record_accept(int offered, int accepted) { record_gate_accept(offered, accepted); }
+
+protected:
+    bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return cfg.can_batch_mtp; }
+    bool supports_snap16() const override { return cfg.can_snap16; }
+    size_t recurrent_floats() const override { return 128; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return n_embd_; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+};
+
 class DraftBellEngine final : public strata::poly::Engine {
 public:
     static constexpr int kEmbd = 64, kFf = 64, kExperts = 16, kUsed = 8, kTrunkLayers = 2, kDraftLayer = 2, kVocab = 16;
@@ -1536,9 +2007,13 @@ int main() {
         }
         {
             MemoryEngine e; e.policy_fixture();
-            e.host = (uint64_t(4) << 30) - (uint64_t(512) << 10);
-            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(512) << 10),
-                    "pressure did not immediately shrink by the host reserve deficit");
+            // Sub-512 MiB shrink deficit is absorbed by shrink hysteresis; >= 512 MiB (or target == 0) shrinks immediately.
+            e.set_cache_bytes(size_t(1024) << 20);
+            e.host = (uint64_t(4) << 30) - (uint64_t(256) << 20);
+            require(!e.mind() && e.resizes == 0, "sub-512 MiB deficit should not thrash cache");
+            e.host = (uint64_t(4) << 30) - (uint64_t(600) << 20);
+            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(424) << 20),
+                    "pressure >= 512 MiB did not immediately shrink by the host reserve deficit");
             e.host = (uint64_t(4) << 30) + (uint64_t(640) << 20);
             require(!e.mind() && !e.mind() && e.resizes == 1,
                     "growth margin ignored the refill cushion");
@@ -1594,31 +2069,58 @@ int main() {
             require(e.headroom() == cap16 - used_dense,
                     "16 GiB unknown host memory did not enforce 48% Metal working-set cap");
 
-            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink, 48%-cap shrink, and capped 2-sample growth
+            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink (with 512 MiB hysteresis), 48%-cap shrink,
+            // 2-sample hysteresis for small gaps (< 1 GiB), and 1-sample fast recovery for severe underfill (>= 1 GiB).
             MemoryEngine p16;
             p16.total_ram = 16 * kGiB;
             p16.policy_fixture();
-            p16.mock_metal_used = used_dense + (size_t(1) << 20);
-            p16.host = 1536 * kMiB - (uint64_t(512) << 10);
-            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(512) << 10),
-                    "16 GiB pressure did not shrink by 1.5 GiB host-reserve deficit");
+            p16.set_cache_bytes(size_t(1024) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(1024) * kMiB;
+            p16.host = 1536 * kMiB - 256 * kMiB;
+            require(!p16.mind() && p16.resizes == 0, "16 GiB sub-512 MiB dip should not thrash cache");
+            p16.host = 1536 * kMiB - 600 * kMiB;
+            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(424) * kMiB),
+                    "16 GiB pressure >= 512 MiB did not shrink by 1.5 GiB host-reserve deficit");
 
-            // Exceeding 48% cap shrinks cache immediately even when host memory looks plentiful
-            const size_t over_cache = size_t(5500) * kMiB;
+            // Exceeding 48% cap by >= 512 MiB shrinks cache immediately even when host memory looks plentiful
+            // (while small < 512 MiB overshoot stays quiet to avoid SSD reload ping-pong).
+            p16.set_cache_bytes(size_t(5500) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(5500) * kMiB;
+            p16.host = 6 * kGiB;
+            require(!p16.mind() && p16.resizes == 1, "16 GiB small (<512 MiB) cap overshoot should not thrash cache");
+            const size_t over_cache = size_t(5900) * kMiB;
             p16.set_cache_bytes(over_cache);
             p16.mock_metal_used = used_dense + over_cache;
-            p16.host = 6 * kGiB;
             require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
                     "16 GiB metal_mind_memory did not shrink cache to 48% cap");
 
-            // Growing from 1 GiB cache on quiet 16 GiB Mac respects 2-sample hysteresis and stops at 48% cap
-            const size_t small_cache = size_t(1) * kGiB;
-            p16.set_cache_bytes(small_cache);
-            p16.mock_metal_used = used_dense + small_cache;
+            // Small fluctuation (< 1 GiB gap, e.g. 850 MiB) on 16 GiB Mac still requires 2 consecutive samples
+            // (and resets on dip) so normal headroom jitter never causes cache thrashing.
+            const size_t small_gap_cache = (cap16 - used_dense) - size_t(850) * kMiB;
+            p16.set_cache_bytes(small_gap_cache);
+            p16.mock_metal_used = used_dense + small_gap_cache;
             p16.host = 8 * kGiB;
-            require(!p16.mind() && p16.resizes == 2, "16 GiB cache grew on first high-headroom sample");
+            require(!p16.mind() && p16.resizes == 2,
+                    "16 GiB cache grew on first sample for small (< 1 GiB) gap");
+            p16.host = 1536 * kMiB + 64 * kMiB; // dip below growth margin resets debounce
+            require(!p16.mind() && p16.resizes == 2, "16 GiB low headroom should not resize");
+            p16.host = 8 * kGiB;
+            require(!p16.mind() && p16.resizes == 2, "16 GiB dip did not reset 2-sample growth debounce");
             require(p16.mind() && p16.resizes == 3 && p16.resized_to == cap16 - used_dense,
-                    "16 GiB cache did not grow cleanly to 48% cap on second sample");
+                    "16 GiB cache did not grow cleanly to 48% cap on second consecutive sample");
+
+            // Severe under-fill (>= 1 GiB gap, e.g. 2.7 GiB held vs 5.26 GiB cap) recovers IMMEDIATELY on the
+            // 1st healthy sample so Request #1 does not stay stuck underfilled.
+            const size_t underfilled_cache = size_t(2700) * kMiB;
+            p16.set_cache_bytes(underfilled_cache);
+            p16.mock_metal_used = used_dense + underfilled_cache;
+            p16.host = 8 * kGiB;
+            require(p16.mind() && p16.resizes == 4 && p16.resized_to == cap16 - used_dense,
+                    "16 GiB severe under-fill (>= 1 GiB gap) did not recover on 1st healthy sample");
+            // Post-refill cushion (256 MiB below cap) stays quiet without thrashing.
+            p16.set_cache_bytes((cap16 - used_dense) - size_t(256) * kMiB);
+            p16.mock_metal_used = used_dense + ((cap16 - used_dense) - size_t(256) * kMiB);
+            require(!p16.mind() && p16.resizes == 4, "post-refill cushion triggered spurious resize");
 
             // 24 GiB Apple Silicon Mac: host reserve = 24 / 8 = 3 GiB, cap = 48% of 24 GiB (~11.52 GiB)
             const size_t cap24 = size_t((24 * kGiB / 100) * 48 + ((24 * kGiB % 100) * 48) / 100);
@@ -1699,10 +2201,13 @@ int main() {
             require(!m16.mind() && m16.resizes == 0,
                     "16 GiB metal_mind_memory() inconsistently shrank cache using conservative host_available()");
 
-            // If small-RAM availability drops (e.g. wired > 55% falls back to conservative 1,200 MiB), shrink immediately.
+            // Small-RAM dip < 512 MiB (336 MiB) stays quiet via shrink hysteresis; >= 512 MiB (636 MiB) shrinks immediately.
             m16.small_host = 1200 * kMiB;
-            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (1200 * kMiB + held - 1536 * kMiB),
-                    "16 GiB metal_mind_memory() did not shrink under small-RAM pressure");
+            require(!m16.mind() && m16.resizes == 0,
+                    "16 GiB metal_mind_memory() thrashed cache on 336 MiB (<512 MiB) dip");
+            m16.small_host = 900 * kMiB;
+            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (900 * kMiB + held - 1536 * kMiB),
+                    "16 GiB metal_mind_memory() did not shrink under >= 512 MiB small-RAM pressure");
 
             // > 24 GiB Macs stay 100% unchanged: ignore small_host and use metal_host_available() strictly.
             MemoryEngine big;
@@ -1729,6 +2234,161 @@ int main() {
             f32.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20);
             require(f32.cached_experts() == 0,
                     "> 24 GiB fill_expert_cache() did not preserve 512 MiB initial cushion");
+
+            // Fix 1: fill_expert_cache() must NOT double-count already-allocated scratch_ / state_ and must
+            // reserve kSwapPins (2) swap buffers instead of 64 * slot_max_. With 300 MiB headroom, 400 MiB
+            // already-allocated scratch_, 60 MiB already-allocated state_ (h_state_ already allocated), and
+            // default swaps (-1 -> 64), the old double-count subtracted > 1,000 MiB and cached 0 experts;
+            // fixed code reserves only 2 * 48 MiB + 128 MiB = 224 MiB -> fits 1 expert (48 MiB).
+            MemoryEngine f_nodbl;
+            f_nodbl.total_ram = total16;
+            f_nodbl.mock_metal_used = 2 * kGiB;
+            f_nodbl.host = 1000 * kMiB;
+            f_nodbl.small_host = (1536 + 300) * kMiB; // headroom = 300 MiB
+            f_nodbl.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20,
+                                             /*fake_scratch_floats=*/size_t(100) << 20, // 400 MiB already allocated
+                                             /*fake_state_floats=*/size_t(15) << 20,    // 60 MiB already allocated
+                                             /*alloc_h_state=*/true, /*swaps=*/-1);
+            require(f_nodbl.cached_experts() == 1,
+                    "fill_expert_cache() double-counted scratch_/state_ or over-reserved 64 swap pins");
+
+            // Fix 1b: default stage_mib caps at 128 MiB on <= 24 GiB balanced Metal, honors explicit --stage-mib,
+            // and leaves > 24 GiB and legacy Metal unchanged (2048 MiB).
+            {
+                MemoryEngine s16_d(true), s24_d(true), s32_d(true), s16_leg(false);
+                s16_d.total_ram = 16 * kGiB;
+                s24_d.total_ram = 24 * kGiB;
+                s32_d.total_ram = 32 * kGiB;
+                s16_leg.total_ram = 16 * kGiB;
+                require(s16_d.test_default_stage_mib(false) == 128,
+                        "16 GiB balanced Metal default stage_mib should be 128");
+                require(s24_d.test_default_stage_mib(false) == 128,
+                        "24 GiB balanced Metal default stage_mib should be 128");
+                require(s32_d.test_default_stage_mib(false) == 2048,
+                        "> 24 GiB balanced Metal default stage_mib must stay 2048");
+                require(s16_leg.test_default_stage_mib(false) == 2048,
+                        "legacy Metal default stage_mib must stay 2048");
+                s16_d.set_stage_mib(64);
+                require(s16_d.test_default_stage_mib(false) == 64,
+                        "explicit --stage-mib 64 must override balanced Metal default");
+                s16_d.set_stage_mib(256);
+                require(s16_d.test_default_stage_mib(false) == 256,
+                        "explicit --stage-mib 256 must override balanced Metal default");
+            }
+
+            // Fix 2: <= 24 GiB cap accounts for strata-poly's non-Metal host buffers (pool_ + PLE cache + cold_lut)
+            // and bounds auto ram_experts_mib so total process footprint stays <= 48% RAM.
+            {
+                const size_t cap16 = size_t((16 * kGiB / 100) * 48 + ((16 * kGiB % 100) * 48) / 100);
+                MemoryEngine h16;
+                h16.total_ram = 16 * kGiB;
+                h16.mock_metal_used = 2200 * kMiB;
+                h16.set_pool_bytes(128 * kMiB);
+                h16.mock_host_extra = 76 * kMiB; // Qwen4 PleReader row cache
+                h16.host = 9 * kGiB;
+                h16.small_host = 9 * kGiB;
+                require(h16.host_footprint() == 204 * kMiB, "metal_host_footprint_bytes mismatch");
+                require(h16.headroom() == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB headroom did not deduct pool_ + PLE host footprint from 48% cap");
+
+                // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap by >= 512 MiB.
+                h16.policy_fixture();
+                h16.set_cache_bytes(5600 * kMiB);
+                h16.mock_metal_used = 2200 * kMiB + 5600 * kMiB; // 140 MiB overshoot (<512 MiB deadband)
+                require(!h16.mind() && h16.resizes == 0, "140 MiB cap overshoot should be absorbed by shrink hysteresis");
+                const size_t big_cache = 6000 * kMiB;
+                h16.set_cache_bytes(big_cache);
+                h16.mock_metal_used = 2200 * kMiB + big_cache; // 540 MiB overshoot (>= 512 MiB)
+                require(h16.mind() && h16.resizes == 1 && h16.resized_to == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB metal_mind_memory() did not shrink to keep Metal + host footprint <= 48% cap");
+
+                // Auto ram_experts_mib bounds on <= 16 GiB, 24 GiB, and > 24 GiB.
+                require(h16.auto_ram_mib(0) == 512, "16 GiB default auto ram_experts_mib should be 512 MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(0) == 256, "16 GiB uncached auto ram_experts_mib should be 256 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 24 * kGiB;
+                require(h16.auto_ram_mib(0) == 512 && h16.auto_ram_mib(4 * kGiB) == 1024,
+                        "24 GiB auto ram_experts_mib should clamp to [512, 1024] MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(4 * kGiB) == 512,
+                        "24 GiB uncached auto ram_experts_mib should cap at 512 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 32 * kGiB;
+                require(h16.auto_ram_mib(0) == 1024 && h16.auto_ram_mib(4 * kGiB) == 4096,
+                        "> 24 GiB auto ram_experts_mib must remain unchanged");
+
+                // Mixed-quant multi-size-class pool_bytes_ must stay bounded near `want` (~128 MiB for
+                // ram_experts_mib=512) instead of multiplying 64 slots * 12 classes (~890 MiB), while
+                // keeping >= 1 slot per class so dynamic VRAM shrinks never leave a class with 0 pool slots.
+                {
+                    const size_t want_128 = 128 * kMiB;
+                    const std::vector<size_t> cls12 = {
+                        970 * 1024,  1024 * 1024, 1080 * 1024, 1120 * 1024, 1160 * 1024, 1200 * 1024,
+                        1240 * 1024, 1280 * 1024, 1340 * 1024, 1400 * 1024, 1460 * 1024, 1520 * 1024,
+                    };
+                    const std::vector<size_t> out12 = {0, 0, 2, 10, 400, 500, 600, 700, 800, 900, 1000, 1100};
+                    auto [slots12, bytes12] = h16.test_plan_pool_sizes(want_128, cls12, out12);
+                    require(bytes12 > 0 && bytes12 <= want_128,
+                            "12-class mixed-quant pool_bytes_ must stay <= 128 MiB (no 64*12=890 MiB overshoot)");
+                    require(bytes12 >= 100 * kMiB && slots12 >= 60,
+                            "12-class mixed-quant pool should still utilize its ~128 MiB budget");
+                    for (size_t c = 0; c < cls12.size(); ++c) {
+                        const auto& z = h16.test_pool_sizes()[c];
+                        require(z.n >= 4 && z.prot_max <= z.n,
+                                "each mixed-quant class must keep >= 4 shrink-safe slots with valid prot_max");
+                    }
+                    require(h16.test_pool_sizes()[0].n == 5 && h16.test_pool_sizes()[1].n == 5,
+                            "0-outside classes in 12-class model should receive only the shrink-safe floor");
+
+                    auto [slots1_tiny, bytes1_tiny] = h16.test_plan_pool_sizes(16 * kMiB, {1160 * 1024}, {500});
+                    require(slots1_tiny == 64 && bytes1_tiny == 64 * 1160 * 1024,
+                            "single-class pool must keep exact legacy 64-slot floor");
+                    auto [slots1_128, bytes1_128] = h16.test_plan_pool_sizes(want_128, {1160 * 1024}, {500});
+                    require(slots1_128 == want_128 / (1160 * 1024) && bytes1_128 <= want_128,
+                            "single-class pool with 128 MiB want must match want / slot_bytes");
+
+                    std::vector<size_t> cls32(32, 1500 * 1024);
+                    std::vector<size_t> out32(32, 200);
+                    auto [slots32, bytes32] = h16.test_plan_pool_sizes(want_128, cls32, out32);
+                    require(bytes32 <= want_128 && slots32 >= 32,
+                            "32-class mixed-quant pool must step down floor to stay <= 128 MiB");
+                    for (const auto& z : h16.test_pool_sizes())
+                        require(z.n >= 1 && z.prot_max <= z.n, "every class must retain >= 1 slot for shrink safety");
+                }
+            }
+
+            // Fix 4: 17..31 token prompt routing on Metal avoids the pure-CPU Engine::moe() cliff by entering
+            // batched() / moe_rows() for prefill while keeping 1..16 on GPU doorbell and decode/step/window/block at 32.
+            {
+                MemoryEngine b;
+                b.set_batched_fixture(/*enable_mmq=*/true, /*in_step=*/false, /*windowed=*/false, /*block_pass=*/false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kMetalBellMaxRows + 1,
+                        "Metal prefill moe_stage_min_rows() must be kMetalBellMaxRows + 1 (17)");
+                require(!b.test_batched(1) && !b.test_batched(8) && !b.test_batched(16),
+                        "1..16 tokens must stay on Metal doorbell / decode path");
+                require(b.test_batched(17) && b.test_batched(26) && b.test_batched(31) && b.test_batched(32),
+                        "17..32 prompt tokens must route to batched moe_rows() on Metal");
+
+                // in_step_, windowed_, block_pass_, and all_cached() must stay at kStageRows (32).
+                b.set_batched_fixture(true, /*in_step=*/true, false, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "in_step_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, /*windowed=*/true, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "windowed_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, /*block_pass=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "block_pass_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "all_cached() must keep kStageRows (32) threshold");
+                b.set_batched_fixture(/*enable_mmq=*/false, false, false, false);
+                require(!b.test_batched(26) && !b.test_batched(32),
+                        "disabled mmq_ must keep batched() false");
+            }
         }
         {
             MemoryEngine legacy(false), whole(true, true);
@@ -2745,6 +3405,79 @@ int main() {
                     "step() cache_bias fallback diverged from CPU route_cached()");
             eng.set_cache_bias(0.f);
 
+            // 4b) Rank-Gated --cache-bias-from-rank 1 + Two-Pass Batch-Consensus (--consensus-bias) + Contract S1!
+            eng.set_consensus_test_logits(true);
+            // Rank-gated: cache_bias=3.0 from_rank=1 keeps Row 0's cold Top-1 (e2=5.0) unbiased while shifting
+            // rows 1..3's tail slot from cold e3 (3.0) to VRAM e1 (0.5 + 3.0 = 3.5): 10 layers * (1 cold + 7 VRAM).
+            eng.invalidate();
+            eng.set_cache_bias(3.0f, /*from_rank=*/1, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto rg_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 70 && eng.stats().cpu_experts == 10,
+                    "step() CPU rank-gated cache_bias did not protect Row 0 cold Top-1");
+
+            // Like --cache-bias, --cache-bias-from-rank keeps step() off the Metal doorbell (bell_on()), so with the
+            // doorbell enabled the host route must give the same answer.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            const auto rg_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 70 &&
+                        eng.stats().cpu_experts == 10,
+                    "step() with rank-gated cache_bias did not stay off Metal doorbell");
+            require(vec_close(rg_fallback, rg_cpu, 1e-4f),
+                    "step() rank-gated cache_bias fallback diverged from CPU route_cached()");
+
+            // Pure batch-consensus: cache_bias=0.0, from_rank=1, consensus_bias=1.5 -> Row 0 forces e2 into C_forced,
+            // pulling rows 1..3's tail from e3 to e2 (proves exact expert-count convergence on both CPU & Metal GPU).
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/0, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_use();
+            const auto unb_cons_logits = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 10 && eng.total_use(3) == 30,
+                    "step() unbiased consensus baseline expert counts mismatch");
+
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/1, /*cons_bias=*/1.5f);
+            require(eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be true for in_step_ && !in_step_guesses_ && R>=2");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/true),
+                    "Contract S1 violated: consensus_routing_active must be false when in_step_guesses_ is true");
+            require(!eng.test_consensus_active(1, 1, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for R == 1");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/false, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false outside step()");
+            require(!eng.test_consensus_active(12, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for draft layer il >= n_layer_");
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 40 && eng.total_use(3) == 0 &&
+                        !vec_exact(cons_cpu, unb_cons_logits),
+                    "step() CPU batch-consensus routing did not redirect rows 1..3 onto C_forced");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() CPU batch-consensus stats mismatch");
+
+            // --consensus-bias also keeps step() off the Metal doorbell; the host route is the answer there too.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 40 &&
+                        eng.stats().cpu_experts == 40 && eng.total_use(0) == 40 && eng.total_use(2) == 40 &&
+                        eng.total_use(3) == 0,
+                    "step() with batch-consensus did not stay off Metal doorbell on C_forced");
+            require(vec_close(cons_fallback, cons_cpu, 1e-4f),
+                    "step() batch-consensus fallback diverged from CPU route_consensus()");
+
+            eng.set_consensus_test_logits(false);
+            eng.set_cache_bias(0.f, 0, 0.f);
+
             // 5) tail_by_rows() == true: bell_defer_ stays off, record_step()/step_used_ tracks chunks,
             //    trim_step_graphs() evicts chunk sets atomically + erases metal_bell_chunk_slots_,
             //    and partial eviction/missing slot metadata recovers cleanly without throwing or leaking.
@@ -2794,6 +3527,195 @@ int main() {
             eng.run_trim_step_graphs(0, /*all=*/true);
             require(eng.step_pass_count() == 0 && eng.step_used_count() == 0 && eng.chunk_slot_count() == 0,
                     "trim_step_graphs(0, true) left stale entries in step_passes_/step_used_/metal_bell_chunk_slots_");
+
+            // 6) step() with guesses != nullptr + --defer-rank 0 across recorded Metal Doorbell and STRATA_METAL_BELL=0
+            //    (moe_defer); Contract S1 (in_step_guesses_), rollback accept/reject equivalence, rsnap_slot graph key
+            //    safety, win_/step_seqs_ mutual exclusion, and window() halves FP16 snap_at_ byte stride.
+            eng.tail_by_rows_flag = false;
+            eng.invalidate();
+            eng.enable_batch_mtp_for_test();
+            const std::vector<int32_t> g_both = {7, 9};
+            const std::vector<int32_t> g_skip = {-1, -1};
+            const std::vector<int32_t> g_left = {7, -1};
+            const std::vector<int32_t> g_right = {-1, 9};
+
+            // Host moe_defer reference (STRATA_METAL_BELL=0)
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto g_ref = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) with --defer-rank 0 and STRATA_METAL_BELL=0 did not defer CPU misses");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "step(guesses) moe_defer reject (k=1) did not restore seq 0 t=0 state");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) moe_defer accept (k=2) did not preserve seq 1 t=1 state");
+
+            // Recorded chunked Metal Doorbell with guesses + --defer-rank 0
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.invalidate();
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2}); // rediscover L.card = 1
+            eng.reset_stats();
+            const auto g_bell_out = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) recorded Metal Doorbell with --defer-rank 0 did not defer CPU misses");
+            require(vec_close(g_bell_out, g_ref, 1e-4f),
+                    "step(guesses) recorded Metal Doorbell diverged from host moe_defer");
+            require(eng.last_in_step_guesses() && eng.last_can_record_n() == 2,
+                    "Contract S1: active guesses did not set in_step_guesses_=true / can_record(2)");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])) &&
+                        vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) recorded Metal Doorbell accept/reject rollback mismatch");
+
+            // Contract S1: all-skipped guesses {-1, -1} must keep in_step_guesses_=false and query can_record(1)
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_skip, /*defer_rank=*/0, {1, 1});
+            require(!eng.last_in_step_guesses() && eng.last_can_record_n() == 1,
+                    "Contract S1: all-skipped guesses={-1,-1} unexpectedly set in_step_guesses_=true or can_record(2)");
+
+            // rsnap_slot graph key safety: alternate {7, -1} and {-1, 9} with replay ON; both must restore cleanly
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key: {7,-1} rollback failed for seq 0");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_right, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(toks2[1])),
+                    "rsnap_slot graph key: {-1,9} rollback failed for seq 1");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key replay: {7,-1} rollback failed after {-1,9}");
+
+            // Mutual exclusion between window() (win_ > 0) and step() with guesses (!step_seqs_.empty())
+            eng.set_win_for_test(2);
+            bool threw_win = false;
+            try {
+                eng.step(seqs2.data(), toks2.data(), 2, g_both.data());
+            } catch (const std::logic_error&) {
+                threw_win = true;
+            }
+            eng.set_win_for_test(0);
+            require(threw_win, "step() did not throw while win_ > 0 (shared snap_ mutual exclusion)");
+
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, /*kept=*/{});
+            bool threw_step = false;
+            try {
+                eng.window(toks2.data(), 2);
+            } catch (const std::logic_error&) {
+                threw_step = true;
+            }
+            eng.clear_step_seqs_for_test();
+            require(threw_step, "window() did not throw while !step_seqs_.empty() (shared snap_ mutual exclusion)");
+
+            // Engine::run() halves with --snap-dtype fp16: second half (at=2) must advance snap_at_ by 2 * snap_stride_ * 2B
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto halves_restored = eng.test_window_halves_fp16(toks4, /*keep_n=*/3);
+            require(eng.halves_snap_at_seen().size() == 2,
+                    "window() halves test did not execute both halves on layer 0");
+            const ptrdiff_t half_delta = static_cast<const uint8_t*>(eng.halves_snap_at_seen()[1]) -
+                                         static_cast<const uint8_t*>(eng.halves_snap_at_seen()[0]);
+            require(half_delta == ptrdiff_t(2 * eng.fp16_snap_stride_bytes()),
+                    "Engine::run() halves snap_at_ did not use 16-bit snap_ptr/snap_stride_ byte stride");
+            require(vec_exact(halves_restored, eng.tok_embed_fp16_ref(toks4[2])),
+                    "window() halves FP16 keep(3) did not restore exact FP16 slot 2 state");
+            unsetenv("STRATA_METAL_BELL");
+        }
+        {
+            // Unified rollback snapshot, --snap-dtype fp16/bf16 + overflow fallback, and --batch-mtp auto gate hysteresis
+            BatchMtpGateEngine::Config c_f32;
+            c_f32.can_batch_mtp = true;
+            c_f32.enable_batch_mtp = true;
+            c_f32.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+            c_f32.can_snap16 = true;
+            c_f32.snap_dtype = strata::poly::SnapDtype::kF32;
+            BatchMtpGateEngine snap_f32(c_f32);
+            require(snap_f32.snap_is_shared(),
+                    "snap_ and step_snap_ did not share one unified rollback snapshot allocation");
+
+            BatchMtpGateEngine::Config c_fp16 = c_f32;
+            c_fp16.snap_dtype = strata::poly::SnapDtype::kFP16;
+            BatchMtpGateEngine snap_fp16(c_fp16);
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kFP16 &&
+                        snap_fp16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        snap_fp16.has_snap_ovf_buf(),
+                    "--snap-dtype fp16 did not halve snapshot allocation or allocate overflow detector");
+            const void* fp16_ptr_before = snap_fp16.snap_base_ptr();
+            snap_fp16.simulate_snap_ovf_and_check();
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_fp16.snap_base_ptr() == fp16_ptr_before &&
+                        snap_fp16.snap_ovf_fallbacks() == 1 && snap_fp16.read_snap_ovf() == 0u,
+                    "FP16 overflow did not lazily auto-switch to BF16 with zero reallocation");
+
+            BatchMtpGateEngine::Config c_bf16 = c_f32;
+            c_bf16.snap_dtype = strata::poly::SnapDtype::kBF16;
+            BatchMtpGateEngine snap_bf16(c_bf16);
+            require(snap_bf16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_bf16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        !snap_bf16.has_snap_ovf_buf(),
+                    "--snap-dtype bf16 did not halve snapshot allocation");
+
+            BatchMtpGateEngine::Config c_unsup16 = c_fp16;
+            c_unsup16.can_snap16 = false;
+            BatchMtpGateEngine snap_unsup16(c_unsup16);
+            require(snap_unsup16.actual_snap_dtype() == strata::poly::SnapDtype::kF32 &&
+                        snap_unsup16.snap_alloc_bytes() == snap_f32.snap_alloc_bytes(),
+                    "unsupported architecture did not fall back --snap-dtype fp16 to f32");
+
+            // Adaptive --batch-mtp auto gate: preconditions, hysteresis cooldown, 64-step re-probe, and CPU ratio
+            BatchMtpGateEngine::Config c_auto = c_f32;
+            c_auto.batch_mtp_mode = strata::poly::BatchMtpMode::kAuto;
+            c_auto.batch_mtp_max_seqs = 2;
+            c_auto.batch_mtp_min_hit = 0.60f;
+            c_auto.defer_rank = -1;
+            BatchMtpGateEngine gate(c_auto);
+            gate.set_all_cached_for_test(true);
+            require(gate.test_should_draft(4),
+                    "--batch-mtp auto with all_cached() did not allow drafting regardless of defer_rank/active_seqs");
+
+            gate.set_all_cached_for_test(false);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=-1 unexpectedly allowed drafting");
+            gate.set_defer_rank_for_test(0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=0 and active_seqs=2 should start ON");
+            require(!gate.test_should_draft(3),
+                    "--batch-mtp auto partial-cache with active_seqs=3 > max_seqs=2 did not skip drafting");
+            require(gate.test_should_draft(2),
+                    "transient active_seqs > max_seqs unexpectedly latched gate OFF when returning to active_seqs=2");
+
+            // Low VRAM hit rate trips gate OFF after warmup, holds 8 steps, then recovers when hit_ema >= 0.60
+            for (int i = 0; i < 12; ++i) gate.test_record_step(/*d_gpu=*/30, /*d_cpu=*/70, /*d_cpu_ms=*/20.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low VRAM hit rate (< 0.55)");
+            for (int i = 0; i < 20; ++i) gate.test_record_step(/*d_gpu=*/90, /*d_cpu=*/10, /*d_cpu_ms=*/5.0, 100.0);
+            for (int h = 0; h < 8; ++h)
+                require(!gate.test_should_draft(2), "--batch-mtp auto did not honor 8-step hysteresis cooldown");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON once hit_ema >= min_hit after cooldown");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown unexpectedly flipped OFF");
+
+            // Low acceptance rate trips gate OFF, triggers 1-step re-probe on step 64, and recovers on good probe
+            for (int i = 0; i < 12; ++i) gate.test_record_accept(2, 0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low acceptance (< 0.25)");
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "OFF cooldown did not hold");
+            for (int s_off = 0; s_off < 63; ++s_off)
+                require(!gate.test_should_draft(2), "re-probe fired too early before 64 skipped steps");
+            require(gate.test_should_draft(2), "--batch-mtp auto did not fire 1-step re-probe on step 64");
+            gate.test_record_accept(2, 2);
+            require(gate.test_should_draft(2), "--batch-mtp auto did not recover ON after successful re-probe");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown after re-probe failed");
+
+            // Healthy high-overlap CPU ratio (~0.88-0.91 under Metal bell_defer_) must NOT false-trip gate OFF.
+            for (int i = 0; i < 25; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/90.0, 100.0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto falsely tripped OFF on healthy 0.90 overlapped CPU ratio");
+
+            // Saturated CPU bottleneck ratio (> 0.94) trips gate OFF even with good hit/accept, recovers below 0.88
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/98.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF when cpu_ratio_ema > 0.94");
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/40.0, 100.0);
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "CPU-ratio OFF cooldown failed");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON when cpu_ratio_ema dropped below 0.88");
         }
         }
         if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {
@@ -2945,6 +3867,204 @@ int main() {
                     "draft doorbell did not recover cleanly after bell_unwind()");
             require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_after == tok_fb_ref,
                     "post-unwind draft doorbell output diverged from reference");
+        }
+        // Calm-swap 6.5 GiB ceiling, overflow-safe swap growth, rekeep/pool_reseed alignment,
+        // bounded pool_reseed fill budget, and opt-in --swap-adaptive trade throttling.
+        {
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            constexpr uint64_t total16 = 16 * kGiB;
+            constexpr uint64_t calm_ceil = (uint64_t(13) << 29);   // 6.5 GiB
+            const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+
+            // 1. metal_small_ram_avail_from_vm: calm swap < 6.5 GiB allows reclaimable; >= 6.5 GiB or wired+comp > 65% falls back.
+            const auto v_calm = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil - kMiB);
+            require(v_calm && *v_calm == 5 * kGiB, "calm swap < 6.5 GiB should use reclaimable host avail");
+            const auto v_ceil = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, calm_ceil);
+            require(v_ceil && *v_ceil == 800 * kMiB, "swap >= 6.5 GiB must fall back to conservative file-backed avail");
+            const auto v_comp = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 3 * kGiB, 5 * kGiB, 8 * kGiB, 0);
+            require(v_comp && *v_comp == 800 * kMiB, "wired + compressor > 65% must fall back to file-backed avail");
+
+            // 2. metal_small_ram_cap_for: calm static swap in [4, 6.5) GiB trims gently (<= 768 MiB); growing or >= 6.5 GiB trims aggressively.
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 3 * kGiB, false) == cap16, "swap < 4 GiB should keep 48% cap");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false) == cap16 - 512 * kMiB, "calm 5 GiB swap should trim 512 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, false) == cap16 - 768 * kMiB, "calm 6.5 GiB - 1 swap should cap trim at 768 MiB");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, false) == cap16 - 2 * kGiB, "swap == 6.5 GiB must enforce aggressive -2 GiB trim");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true) == cap16 - 2 * kGiB, "growing 5 GiB swap must enforce aggressive -2 GiB trim");
+
+            // 3. Overflow-safe metal_swap_is_growing().
+            const MemoryEngine::MetalVmStats vm_flat{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB, 5 * kGiB), "flat swap is not growing");
+            require(!MemoryEngine::eval_swap_is_growing(vm_flat, 5 * kGiB + 100 * kMiB, 5 * kGiB), "falling swap is not growing");
+            const MemoryEngine::MetalVmStats vm_jump{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 33 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_jump, 5 * kGiB, 5 * kGiB), "jump > 32 MiB must report growing");
+            const MemoryEngine::MetalVmStats vm_creep{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB + 129 * kMiB, true};
+            require(MemoryEngine::eval_swap_is_growing(vm_creep, 5 * kGiB + 120 * kMiB, 5 * kGiB), "creep > 128 MiB above low must report growing");
+            const MemoryEngine::MetalVmStats vm_ovf{2 * kGiB, 2 * kGiB, 5 * kGiB, UINT64_MAX - 16, true};
+            require(!MemoryEngine::eval_swap_is_growing(vm_ovf, UINT64_MAX - 8, UINT64_MAX - 8), "overflow-safe swap growth check must not wrap");
+
+            // 4. metal_pool_reseed_allowed() + rekeep()/pool_reseed() alignment & bounded fill budget.
+            const char* reason = nullptr;
+            require(MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) && !reason,
+                    "calm 5 GiB swap with healthy RAM must allow pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(true, 2 * kGiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "rekeep-shrunk") == 0, "rekeep-shrunk must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 900 * kMiB, 1280 * kMiB, total16, vm_flat, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "low-ram") == 0, "low-ram must deny pool_reseed");
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_jump, 5 * kGiB, 5 * kGiB, &reason) &&
+                    std::strcmp(reason, "swap-growing") == 0, "swap-growing must deny pool_reseed");
+            const MemoryEngine::MetalVmStats vm_ceil{2 * kGiB, 2 * kGiB, 5 * kGiB, calm_ceil, true};
+            require(!MemoryEngine::eval_pool_reseed_allowed(false, 2 * kGiB, 1280 * kMiB, total16, vm_ceil, calm_ceil, calm_ceil, &reason) &&
+                    std::strcmp(reason, "swap>=6.5GiB") == 0, "swap >= 6.5 GiB must deny pool_reseed");
+
+            // rekeep() + pool_reseed() end-to-end: calm 5.5 GiB swap allowed; wired+comp > 65% denied; backoff propagates; baseline untouched.
+            MemoryEngine rs;
+            rs.total_ram = total16;
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.set_swap_baseline(5500 * kMiB, 5500 * kMiB);
+            rs.small_host = 4000 * kMiB;
+            rs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            rs.call_rekeep();
+            require(!rs.rekeep_backed_off_flag(), "rekeep() must allow calm 5.5 GiB swap");
+            require(rs.swap_prev() == 5500 * kMiB && rs.swap_low() == 5500 * kMiB, "rekeep() must not mutate swap baseline");
+
+            rs.set_reseed_fixture(1280 * kMiB, 4096);
+            rs.mock_vm_stats = {2500 * kMiB, 8500 * kMiB, 5 * kGiB, 0, true};
+            rs.call_rekeep();
+            require(rs.rekeep_backed_off_flag(), "rekeep() must back off when wired + comp > 65%");
+            rs.call_pool_reseed();
+            require(rs.reseed_skips() == 1 && rs.current_prompt_rows() == 0, "pool_reseed() must skip after rekeep() backoff");
+
+            // Bounded fill budget: 4 slots x 1 MiB, floor = 1280 MiB, small_host = 1282 MiB -> fills == 2 (2 MiB).
+            MemoryEngine bf;
+            bf.total_ram = total16;
+            bf.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+            bf.host = 850 * kMiB;
+            bf.small_host = 1282 * kMiB;
+            bf.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+            bf.call_pool_reseed();
+            require(bf.reseed_skips() == 0, "bounded calm-swap pool_reseed() must not skip");
+            require(bf.last_reseed_fills() == 2 && bf.last_reseed_bytes() == (size_t(2) << 20),
+                    "pool_reseed() must cap fill bytes so avail - fill_bytes >= host_min_free_bytes_");
+
+            // 4b. metal_mind_memory(): blocks growth under growing swap, swap >= 6.5 GiB, or wired+comp > 65%;
+            //     allows calm static mid-swap [2, 6.5) GiB recovery on 2nd non-growing sample; allows clean (< 2 GiB)
+            //     severe-underfill recovery on 1st sample; applies severe-swap ceiling (>= 6.5 GiB); shrinks immediately at target == 0.
+            {
+                MemoryEngine sw;
+                sw.total_ram = total16;
+                sw.policy_fixture();
+                const size_t dense_b = 2200 * kMiB;
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.host = 8 * kGiB;
+                sw.small_host = 8 * kGiB;
+
+                // Actively growing swap (+64 MiB/sample in [2, 6.5) GiB): growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2048 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "1st mid-swap sample must wait for calm confirmation");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2112 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap jumped +64 MiB");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2240 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap crept upward");
+
+                // Heavy swap (>= 6.5 GiB) even when flat: growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, calm_ceil, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap >= 6.5 GiB");
+
+                // Under wired + compressor > 65% (even with 0 swap): growth MUST be blocked!
+                const uint64_t limit65 = (total16 / 100) * 65 + ((total16 % 100) * 65) / 100;
+                sw.mock_vm_stats = {3 * kGiB, (limit65 - 3 * kGiB) + 1, 8 * kGiB, 0, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while wired + compressor > 65% RAM");
+
+                // Calm static mid-swap (3.5 GiB flat, wired+comp <= 65%): recovers on 2nd consecutive non-growing sample.
+                sw.set_swap_baseline(3500 * kMiB, 3500 * kMiB);
+                sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "calm static mid-swap must require 2 consecutive samples before growing");
+                require(sw.mind() && sw.resizes == 1 && sw.resized_to == cap16 - dense_b,
+                        "calm static mid-swap did not recover on 2nd consecutive non-growing sample");
+
+                // Clean Mac (swap < 2 GiB, wired + compressor <= 65%): severe underfill recovers on 1st sample!
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 512 * kMiB, true};
+                require(sw.mind() && sw.resizes == 2 && sw.resized_to == cap16 - dense_b,
+                        "clean 16 GiB Mac did not recover expert cache on 1st sample after pressure cleared");
+
+                // Severe swap (7.5 GiB): trims cap by 2 GiB -> shrinks cleanly once, then stays stable.
+                sw.mock_metal_used = dense_b + sw.resized_to;
+                sw.mock_vm_stats = {2500 * kMiB, 6500 * kMiB, 8 * kGiB, 7500 * kMiB, true};
+                const size_t expect_sw_target = (cap16 - 2 * kGiB) - dense_b;
+                require(sw.mind() && sw.resizes == 3 && sw.resized_to == expect_sw_target,
+                        "severe 7.5 GiB swap did not trim working-set cap smoothly");
+
+                // Target == 0 always shrinks immediately even if held < 512 MiB!
+                sw.set_cache_bytes(100 * kMiB);
+                sw.mock_metal_used = dense_b + 100 * kMiB;
+                sw.small_host = 0;
+                sw.host = 0;
+                require(sw.mind() && sw.resizes == 4 && sw.resized_to == 0,
+                        "target == 0 must shrink immediately even when held < 512 MiB");
+            }
+
+            // 5. adaptive_swap_trade_cap (--swap-adaptive): tiers, in_flight subtraction, overflow safety.
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 800 * kMiB, 1024 * kMiB, 0) == 0, "below floor must halt swaps");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 0) == 2, "below soft_mid must cap at 2");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 1200 * kMiB, 1024 * kMiB, 1) == 1, "in_flight must subtract from cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 2000 * kMiB, 1024 * kMiB, 0) == 6, "below soft_hi must cap at 6");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
+            require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
+        }
+        {
+            // Metal partial-cache auto-window prediction and host-headroom clamping.
+            using strata::poly::Engine;
+            require(Engine::metal_auto_window(8, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 8 -> 2 (Qwen4/Qwen3.5)");
+            require(Engine::metal_auto_window(8, true, false, true) == 8,
+                    "metal_auto_window must keep 8 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 4 -> 2 (GLM5/Inkling2)");
+            require(Engine::metal_auto_window(4, true, false, true) == 4,
+                    "metal_auto_window must keep 4 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, false) == 4,
+                    "metal_auto_window must keep 4 when STRATA_AUTO_WINDOW=0");
+            require(Engine::metal_auto_window(8, false, true, true) == 8,
+                    "metal_auto_window must keep 8 when model has no recurrent state");
+            require(Engine::metal_auto_window(1, true, true, true) == 1,
+                    "metal_auto_window must never raise window 1");
+
+            MemoryEngine eng(true);
+            constexpr uint64_t GiB = uint64_t(1) << 30;
+            // Small-RAM 16 GiB balanced cap (48% = ~7.68 GiB): 6 GiB used + 4 GiB experts -> partial cache.
+            eng.total_ram = 16 * GiB;
+            eng.mock_metal_used = size_t(6) * GiB;
+            eng.configure_auto_window_fixture(4, size_t(350) << 20);  // ~4.1 GiB total experts > ~1.68 GiB room
+            require(eng.test_predict_partial_cache(),
+                    "16 GiB balanced Metal with 4 GiB experts > 1.68 GiB cap room should predict partial cache");
+            // Same experts with plenty of cap room on 64 GiB (no small_cap): tiny experts -> all cached.
+            eng.total_ram = 64 * GiB;
+            eng.host = 40 * GiB;
+            eng.mock_metal_used.reset();
+            eng.configure_auto_window_fixture(4, size_t(1) << 20);
+            require(!eng.test_predict_partial_cache(),
+                    "64 GiB Metal with 12 MiB experts and 40 GiB available should predict all-cached");
+            // > 24 GiB balanced Metal with tight live host headroom (4 GiB reserve leaves only 8 MiB < 12 MiB experts).
+            eng.host = 4 * GiB + (size_t(8) << 20);
+            require(eng.test_predict_partial_cache(),
+                    "64 GiB balanced Metal with tightened host headroom should predict partial cache");
+            eng.host = 40 * GiB;
+            // Explicit STRATA_GPU_EXPERTS cap below total experts -> partial cache; equal -> all cached.
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 2);
+            require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
+            require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

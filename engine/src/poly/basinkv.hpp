@@ -33,10 +33,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace strata::poly {
+
+/// Thrown when the paged shared cold-block pool (BasinKvBlockStore) cannot supply a block, even after
+/// evicting least-recently-used CoW prefix snapshots. Callers treat it like a full KV cache.
+struct BasinKvPoolExhausted : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// A GPU commit found the paged pool empty and dropped a sealed block: the rows of the sequences in
+/// `seqs` (the tags their pools were given with BasinKvPool::set_seq_tag()) are lost and those
+/// sequences must start again empty. Other sequences are intact. `before_change` is true when it was
+/// reported before the operation that saw it changed any state (a reservation).
+struct BasinKvBlockLost : public std::runtime_error {
+    std::vector<int32_t> seqs;
+    bool before_change = false;
+    explicit BasinKvBlockLost(std::vector<int32_t> lost, bool before = false)
+        : std::runtime_error("BasinKV paged cold pool lost a block of a sequence during GPU decode (a reservation "
+                             "was too small); that sequence starts again"),
+          seqs(std::move(lost)), before_change(before) {}
+};
 
 enum class BasinIndexMode : int32_t {
     kQuestInt8  = 0,  ///< Shrunk-Box INT8 Quest index (2*D + 8 B/block)
@@ -46,6 +66,11 @@ enum class BasinIndexMode : int32_t {
 enum class BasinHostQuant : int32_t {
     kInt8    = 0,  ///< Per-token symmetric INT8 host KV (D bytes + FP32 scale per vector)
     kWhtInt4 = 1,  ///< Per-token randomized WHT + symmetric INT4 host KV (D/2 bytes + FP32 scale)
+};
+
+enum class BasinHotQuant : int32_t {
+    kF16  = 0,  ///< Native FP16 GPU hot slab (default, byte-identical to baseline)
+    kQ8_0 = 1,  ///< Opt-in Q8_0 GPU hot slab (32-elem symmetric INT8 + FP16 scale, matches Kvq8)
 };
 
 enum class BasinGqaReduce : int32_t {
@@ -69,6 +94,7 @@ struct BasinKvConfig {
     float   sphere_beta    = 0.10f;    ///< SphereIndex subspace radius weight beta >= 0
     BasinIndexMode index_mode = BasinIndexMode::kQuestInt8;
     BasinHostQuant host_quant = BasinHostQuant::kInt8;
+    BasinHotQuant  hot_quant  = BasinHotQuant::kF16;
     BasinGqaReduce gqa_reduce = BasinGqaReduce::kMax;
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
@@ -80,6 +106,7 @@ struct BasinKvConfig {
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
 
+    bool hot_is_q8() const noexcept { return hot_quant == BasinHotQuant::kQ8_0; }
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
     int32_t tail_slot() const noexcept { return resident_blocks() - 1; }
@@ -94,6 +121,12 @@ struct BasinKvConfig {
     float   effective_alpha() const noexcept {
         if (quest_alpha >= 0.0f) return quest_alpha;
         return head_dim >= 256 ? 0.25f : 1.0f;
+    }
+    /// Bytes of one physical cold block in the paged pool: K and V codes plus FP32 scales for all KV heads.
+    size_t  phys_block_bytes() const noexcept {
+        if (n_head_kv <= 0 || head_dim <= 0 || block_size <= 0) return 0u;
+        return 2u * static_cast<size_t>(n_head_kv) * static_cast<size_t>(block_size) *
+               (static_cast<size_t>(host_kv_dim()) + sizeof(float));
     }
     int32_t effective_rope_dim() const noexcept {
         if (rope_dim < 0 || rope_dim > head_dim) return head_dim;
@@ -124,6 +157,21 @@ void basinkv_validate_config(const BasinKvConfig& cfg);
 
 /// Analytical GPU and pinned host memory footprint (usable before init()).
 BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept;
+
+/// Footprint of one pool. With `paged`, the cold tier lives in a shared BasinKvBlockStore, so
+/// `host_pinned_bytes` is 0 and the per-layer block table and flush staging block are added to GPU meta.
+BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg, bool paged) noexcept;
+
+/// Parse a `--basinkv-pool-mib` value: "0", "off" or "none" -> 0 (static, the default), "auto" -> -1,
+/// a positive integer -> that many MiB. Throws std::invalid_argument otherwise.
+int64_t basinkv_parse_pool_mib(const std::string& value);
+
+/// Physical block capacity of a paged shared cold-block pool for `n_seqs` sequences of geometry `cfg`.
+/// `pool_blocks > 0` sets it directly (tests); else `pool_mib` > 0 is a MiB cap, -1 is auto
+/// (1.5x one sequence's full cold tier, clamped to [256, 512] MiB). Never more than the static total.
+/// Throws std::invalid_argument when the cap is below the usable floor (L * min(M, W + 4) blocks).
+int32_t basinkv_resolve_pool_blocks(const BasinKvConfig& cfg, int32_t n_seqs, int64_t pool_mib,
+                                    int32_t pool_blocks = 0);
 
 /// True for head dimensions supported by SphereIndex INT4 / WHT-INT4 ({64, 128, 192, 256, 320, 512}).
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept;
@@ -158,11 +206,87 @@ BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 /// Parse host quant mode string ("int8" or "wht_int4"); throws std::invalid_argument on unknown value.
 BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 
+/// Parse GPU hot-slab quant mode string ("fp16" or "q8_0"); throws std::invalid_argument on unknown value.
+BasinHotQuant basinkv_parse_hot_quant(const std::string& name);
+
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
+const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept;
+
+/// CPU helpers for converting small open-tail slices between FP16 and Q8_0 (32-elem symmetric INT8 + FP16 scale).
+void basinkv_dequant_q8_rows_to_f16(const int8_t* codes, const uint16_t* scales, int32_t n_rows,
+                                    int32_t n_head_kv, int32_t head_dim, uint16_t* dst_f16) noexcept;
+void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, int32_t n_head_kv,
+                                     int32_t head_dim, int8_t* dst_codes, uint16_t* dst_scales) noexcept;
 
 /// True when this build includes the GPU implementation (CUDA, HIP, or Metal).
 bool basinkv_gpu_available() noexcept;
+
+class BasinKvPool;
+
+/// Opt-in paged shared cold-block pool (Metal only in this release). One store per model holds the
+/// cold host KV tier of every sequence as refcounted physical blocks; each per-sequence BasinKvPool
+/// attached to it keeps a per-layer logical-to-physical block table. Copying a sequence shares blocks
+/// (copy-on-write) and CoW prefix snapshots keep blocks alive without copying them. Engine thread only.
+class BasinKvBlockStore {
+public:
+    struct Accounting {
+        int32_t capacity      = 0;
+        int32_t free_blocks   = 0;
+        int32_t used_blocks   = 0;
+        int32_t total_refs    = 0;
+        int32_t seq_refs      = 0;
+        int32_t prefix_refs   = 0;
+        int32_t live_prefixes = 0;
+        bool    oom_flag      = false;
+        bool    consistent    = false;
+    };
+
+    /// `geom` gives the block geometry (n_layers, n_head_kv, head_dim, block_size, host_quant,
+    /// max_seq_len, resident window, device_id). Throws std::invalid_argument on a too-small pool and
+    /// std::runtime_error when this backend has no paged store.
+    static std::shared_ptr<BasinKvBlockStore> create(const BasinKvConfig& geom, int32_t n_seqs,
+                                                     int64_t pool_mib, int32_t pool_blocks = 0);
+    ~BasinKvBlockStore();
+    BasinKvBlockStore(const BasinKvBlockStore&) = delete;
+    BasinKvBlockStore& operator=(const BasinKvBlockStore&) = delete;
+
+    int32_t capacity_blocks() const noexcept;
+    /// Free physical blocks (synchronizes if a GPU allocation ran since the last sync).
+    int32_t free_blocks(void* stream = nullptr);
+    /// Host bytes of the physical block pool.
+    size_t  host_bytes() const noexcept;
+    /// Promise `blocks` free blocks to work about to be launched. Uses the free count from the last
+    /// sync minus earlier promises; only when that is short it syncs, then evicts LRU prefix
+    /// snapshots. Throws BasinKvPoolExhausted when still short (or when `allow_sync` is false and a
+    /// sync would be needed). Never changes sequence state.
+    void reserve(int32_t blocks, void* stream = nullptr, bool allow_sync = true);
+
+    bool   has_prefix(uint64_t id) const noexcept;
+    /// Host RAM held by a CoW snapshot (hot slab copy, index copy, page tables); 0 for an unknown id.
+    size_t prefix_bytes(uint64_t id) const noexcept;
+    /// Drop a CoW snapshot and its block references. No-op for an unknown id.
+    void   release_prefix(uint64_t id, void* stream = nullptr);
+    bool   evict_lru_prefix(void* stream = nullptr);
+    /// Test hook: the `n`-th eager decode commit from now that needs a fresh block finds the pool empty
+    /// (as an undersized reservation would), so its pool reports BasinKvBlockLost. 0 = off.
+    void   test_fail_commit_after(int32_t n, int32_t only_tag = -1) noexcept;
+    /// The sequences (tags) whose blocks were lost and not yet reported: the pools' flags as they stand
+    /// (no sync; a commit still in flight is reported later) plus those put aside with defer_lost().
+    /// Clears both.
+    std::vector<int32_t> take_lost() noexcept;
+    /// Put lost sequences aside for take_lost() (a BasinKvBlockLost that did not concern its caller).
+    void   defer_lost(const std::vector<int32_t>& seqs);
+    /// Refcounts recomputed from every attached pool's block tables and every snapshot.
+    Accounting verify(void* stream = nullptr);
+
+    struct Impl;
+    Impl* impl() const noexcept { return impl_.get(); }
+
+private:
+    BasinKvBlockStore();
+    std::unique_ptr<Impl> impl_;
+};
 
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.
 /// Hot slabs are FP16 row-major NHD `[W * B, H_kv, D]`, matching strata-poly's attend() and fdec_f16().
@@ -175,7 +299,31 @@ public:
     BasinKvPool& operator=(const BasinKvPool&) = delete;
 
     void init(const BasinKvConfig& cfg);
+    /// Paged init: the cold tier lives in `store` (nullptr = same as init(cfg)). Metal only.
+    void init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store);
     void destroy();
+
+    bool is_paged() const noexcept;
+    const std::shared_ptr<BasinKvBlockStore>& store() const noexcept;
+    /// Upper bound of new physical blocks this pool may take to append `tokens` more tokens on every
+    /// layer (exact from host lengths; L * ceil(tokens / B) + L when device lengths are not synced).
+    /// 0 when not paged.
+    int32_t blocks_needed(int32_t tokens) const noexcept;
+    /// Upper bound of new physical blocks this pool may take for every layer (including one that lags,
+    /// such as an MTP layer padded to the position) to reach `end_len` rows, plus a copy of a shared
+    /// open block per layer. 0 when not paged.
+    int32_t blocks_needed_to(int32_t end_len) const noexcept;
+    /// The tag BasinKvBlockLost reports for this pool (the model's sequence index).
+    void set_seq_tag(int32_t tag) noexcept;
+    int32_t seq_tag() const noexcept;
+    /// Paged only: snapshot this sequence's state (block references, hot slab, index, page tables)
+    /// as a CoW prefix of `prefix_len` tokens. Returns the snapshot id (0 when not paged).
+    uint64_t capture_prefix_cow(int32_t prefix_len, void* main_stream = nullptr);
+    /// Paged only: replace this sequence's state with snapshot `id`, truncated to
+    /// min(target_len, prefix_len) when target_len >= 0. False for an unknown id or a foreign store.
+    bool mount_prefix_cow(uint64_t id, int32_t target_len = -1, void* main_stream = nullptr);
+    /// Test helper: logical-to-physical block table of `layer` (all -1 when not paged).
+    void read_block_table(int32_t layer, std::vector<int32_t>& table, void* main_stream = nullptr);
 
     bool is_initialized() const noexcept;
     bool is_using_uva() const noexcept;
@@ -192,9 +340,17 @@ public:
     void truncate_all(int32_t new_seq_len, void* main_stream = nullptr);
     void truncate_layer(int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
 
-    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer`.
+    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer` (nullptr when `hot_quant() == kQ8_0`).
     uint16_t* hot_k(int32_t layer) const noexcept;
     uint16_t* hot_v(int32_t layer) const noexcept;
+
+    /// Q8_0 GPU hot-slab pointers for `layer` matching `Kvq8` (`[W * B, H_kv, D]` INT8 codes +
+    /// `[W * B, H_kv, D / 32]` FP16 scales; nullptr when `hot_quant() == kF16`).
+    BasinHotQuant hot_quant() const noexcept;
+    int8_t*   hot_k_q8(int32_t layer) const noexcept;
+    int8_t*   hot_v_q8(int32_t layer) const noexcept;
+    uint16_t* hot_k_scale(int32_t layer) const noexcept;
+    uint16_t* hot_v_scale(int32_t layer) const noexcept;
 
     /// Device-side effective position for attend()/fdec_f16() inside CUDA Graphs:
     /// `*d_eff_pos = (pos < W * B) ? pos : ((W - 1) * B + (pos % B))`.
@@ -309,6 +465,8 @@ public:
     uint64_t read_admitted_count(int32_t layer, void* stream = nullptr);
 
 private:
+    // Paged only: snapshot the whole current state, recorded as a prefix of `prefix_len` tokens.
+    uint64_t capture_raw_cow(int32_t prefix_len, void* main_stream);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

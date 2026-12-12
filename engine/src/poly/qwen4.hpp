@@ -12,6 +12,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #include "strata/ngram/ple_reader.hpp"
@@ -25,6 +26,7 @@
 #include <memory>
 #include <thread>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -52,7 +54,11 @@ protected:
     void load_drafter() override;
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr; }
+    bool df2_needs_seed() const override;
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
+    bool can_fuse_draft() const override;
+    bool fuse_draft_after_window(const int32_t* w, int t) override;
+    void on_fused_draft_synced() override;
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -60,9 +66,12 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void on_before_step(const int* seqs, int n) override;
+    void on_drop_recordings() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool can_direct_bell(int n) const override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -70,9 +79,11 @@ protected:
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
+    bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
+    bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool bells() const override {
@@ -87,15 +98,22 @@ protected:
     bool whole_pdl() const override { return true; }
     bool card_route_supported() const override { return true; }
     bool router_rows_to_host(int) const override {
-        return !(whole_rec_ && (bells_on_ || (full_graph_enabled() && !bell_)));
+#if defined(STRATA_GPU_METAL)
+        if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
+#endif
+        return !(whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_)));
     }
     bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
                                 int* extra_words) override;
+    bool window_full_graph_ready() const override {
+        return df2_row_off_ == 0 && (!df2_ || !df2_ring_dirty_);
+    }
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
     void router_scores(const Layer& L, int n) override;
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
+    size_t host_extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
@@ -107,13 +125,25 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    bool pick_guess(Likeliest* out) override;   // --draft-vocab-file: the curated rows' result mapped back to its token
+    void draft_head_indexed(int m, float* logits);   // m rows of xn_ through output_'s curated rows (mtp_dvocab_)
+#else
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    bool supports_cow_prefix() const override;
+    uint64_t capture_cow_prefix(int64_t len) override;
+    bool prepare_save_rows(int64_t end) override;
+    std::vector<int32_t> take_lost_blocks() override;
+    bool mount_cow_prefix(uint64_t id, int64_t len) override;
+    bool has_cow_prefix(uint64_t id) const override;
+    size_t cow_prefix_bytes(uint64_t id) const override;
+    void release_cow_prefix(uint64_t id) override;
+    void reserve_cold(const int* seqs, const int* tokens, int n) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     int next_layer(int il) override;
@@ -133,12 +163,18 @@ protected:
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
-        (void) n;
-        return false;
+        return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
+               whole_rec_ && !bell_ && all_cached() && !rows_of_ && !in_step_ && !opt_.dump && !basinkv_on() &&
+               snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
+               n >= 1 && n <= 8;
 #else
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
     }
+#if defined(STRATA_GPU_METAL)
+    bool allow_planar_q8_tensor(const std::string& name) const override;
+    bool moe_parallel_wave(Layer& L, int il, int n) override;
+#endif
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
@@ -303,9 +339,17 @@ private:
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                             float* out_mixed, void* out_xq, float* out_inj, int n);
+                             float* out_mixed, void* out_xq, float* out_inj, int n,
+                             const Q4GrMoeCombine* moe_combine = nullptr);
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                      float* out_mixed, void* out_xq, float* out_inj, int n);
+                      float* out_mixed, void* out_xq, float* out_inj, int n,
+                      const Q4GrMoeCombine* moe_combine = nullptr);
+#if defined(STRATA_GPU_METAL)
+    bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
+    bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
+    bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
+    bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
+#endif
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
@@ -326,7 +370,7 @@ private:
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
-    void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false);
+    void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
@@ -350,7 +394,15 @@ private:
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
+    void ensure_df2_owner_for_pos(int64_t pos0);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
+#if defined(STRATA_GPU_METAL)
+    static bool metal_gpu_ple_enabled() noexcept;
+    static bool metal_mtp_chain_enabled() noexcept;
+    static int metal_mtp_chain_k() noexcept;
+    static bool metal_df2_fuse_next_enabled() noexcept;
+    void drop_qwen4_metal_graphs();
+#endif
 
     std::vector<Block> blocks_;
     std::vector<CacheSlot> slots_;
@@ -442,6 +494,9 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
+    bool gr_deferred_moe_combine_ = false;
+    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
+    bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
     int prev_b6_rows_ = -1;
@@ -460,6 +515,10 @@ private:
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
+    void* sh_q8_ = nullptr;
+    float* sh_fo_ = nullptr;
+    const void** d_sh_tables_ = nullptr;
+    int32_t* d_sh_zero_ids_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
@@ -468,6 +527,7 @@ private:
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
+    float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;
@@ -493,6 +553,21 @@ private:
     void* h_qsa_vs_ = nullptr;
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::shared_ptr<BasinKvBlockStore> basin_store_;   ///< --basinkv-pool-mib: the shared cold-block pool, else null
+    // --basinkv-pool-mib + --basinkv-qsa: the trunk QSA pooled block keys of each CoW prefix snapshot, which live
+    // outside BasinKV (S.idx_pool), keyed by the store's snapshot id
+    struct QsaCowLayer {
+        size_t slot = 0;           ///< index into slots_
+        int idx_block = 0;
+        std::vector<uint8_t> keys; ///< blocks [0, prefix_len / idx_block) of S.idx_pool
+    };
+    struct QsaCowSnapshot {
+        int64_t prefix_len = 0;
+        std::vector<QsaCowLayer> layers;
+        size_t bytes = 0;
+    };
+    std::unordered_map<uint64_t, QsaCowSnapshot> qsa_cow_snaps_;
+    void prune_qsa_cow_orphans();   ///< drops the keys of snapshots the store no longer has
     std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
     BasinKvPool* basinkv_of(int seq) const noexcept {
         return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
@@ -511,6 +586,7 @@ private:
     std::unique_ptr<DFlash2Drafter> df2_;
     std::vector<int> df2_tap_slot_;
     float* h_df2_ring_ = nullptr;
+    float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
     void* ev_df2_tap_ = nullptr;
@@ -518,12 +594,38 @@ private:
     int df2_pending_n_ = 0;
     int64_t df2_early_pos0_ = 0;
     int df2_early_n_ = 0;
+    int64_t df2_fused_pos0_ = 0;
+    int df2_fused_n_ = 0;
     int df2_row_off_ = 0;
     bool df2_early_commit_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    int df2_owner_seq_ = -1;        ///< Hybrid DFlash2: seq owning df2_'s KV ring (-1 = unowned)
+    int64_t df2_synced_pos_ = -1;   ///< Hybrid DFlash2: pos through which owner seq's taps are synced (-1 = stale)
+    int64_t df2_warm_tokens_ = 0;   ///< Hybrid DFlash2: contiguous warm context tokens in df2_'s ring
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;
+
+#if defined(STRATA_GPU_METAL)
+    // Zero-copy GPU PLE (STRATA_METAL_GPU_PLE=1, >=32 GiB unified memory)
+    const void* d_ple_table_ = nullptr;
+    uint64_t* d_ple_mult_ = nullptr;
+    uint64_t* d_ple_offsets_ = nullptr;
+    uint64_t* d_ple_vocab_sizes_ = nullptr;
+    int32_t* d_ple_ctx_ = nullptr;
+    int32_t* h_ple_ctx_ = nullptr;
+
+    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1) + graph-captured draft_rows_of()
+    int32_t* d_mtp_tok_ = nullptr;
+    Likeliest* d_mtp_block_ = nullptr;
+    long long* d_mtp_at_ = nullptr;
+    std::map<std::vector<int>, void*> mtp_chain_graphs_;
+    std::map<std::vector<int>, void*> draft_rows_graphs_;
+    int mtp_chain_n_ = 0;
+    int64_t mtp_chain_pos_ = -1;
+    int mtp_chain_bound_ = -1;
+#endif
+    bool mtp_chain_rec_ = false;
 
     // Opt-in Looped Qwen4 state (--loop-adapter)
     std::unique_ptr<Qwen4LoopHostWeights> loop_host_;
