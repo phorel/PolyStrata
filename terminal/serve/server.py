@@ -102,6 +102,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOPBACK_NAMES,
     LOOP_CHECK_EVERY,
     LOOP_COVERAGE,
+    LOOP_HESITATION_THRESHOLD,
+    LOOP_WRAP_CHECK_EVERY,
     LOOP_HISTORY_WORDS,
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
@@ -127,6 +129,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
+    reasoning_hesitation_score,
     reasoning_repeat_coverage,
     rttime_limit_note,
     write_temporary,
@@ -9681,7 +9684,9 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_check_step = LOOP_WRAP_CHECK_EVERY if self.reasoning_loop_recovery == "wrap" else LOOP_CHECK_EVERY
+        looped, next_loop_check = False, loop_check_step        # #728: reasoning that repeats whole passages
+        loop_wrap, hesitation_score = False, 0.0
         loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
         degenerate_loop: str | None = None
         last_unread = 0
@@ -10098,9 +10103,24 @@ class Service:
                                     if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                             and n >= next_loop_check and not parser.buf and not parser.pending
                                             and not detok.pending()):
-                                        next_loop_check = n + LOOP_CHECK_EVERY
+                                        next_loop_check = n + loop_check_step
                                         repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                        if repeat_coverage >= LOOP_COVERAGE:
+                                        if self.reasoning_loop_recovery == "wrap":
+                                            hesitation_score = reasoning_hesitation_score(reasoning_text)
+                                            if ((repeat_coverage >= LOOP_COVERAGE
+                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD)
+                                                    and parser.clean and not detok.pending()):
+                                                recovery_count += 1
+                                                wrap = True
+                                                loop_wrap = True
+                                                with self.status_lock:
+                                                    st["reasoning_recoveries"] = recovery_count
+                                                if trace is not None:
+                                                    trace["reasoning_recoveries"] = recovery_count
+                                                    trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                                                    trace["reasoning_hesitation_score"] = round(hesitation_score, 3)
+                                                break
+                                        elif repeat_coverage >= LOOP_COVERAGE:
                                             if self.reasoning_loop_recovery == "stop":
                                                 looped = True        # #728: end the reply here, as for a repeated token
                                                 stop_gen = True
@@ -10319,7 +10339,12 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            if wrap_reason:
+                            if loop_wrap:
+                                print(f"[strata] reasoning loop detected at {n} tokens "
+                                      f"(ngram={repeat_coverage:.3f}, hesitation={hesitation_score:.3f}): "
+                                      "wrapping up thinking cleanly (reasoning_loop_recovery: \"wrap\")", flush=True)
+                                loop_wrap = False
+                            elif wrap_reason:
                                 print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
                                 wrap_reason = ""
                             else:
@@ -13221,11 +13246,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     )
     if max_cb is None:
         max_cb = 0
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
+    loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if loops is True:
         loops = "recover"
-    if loops is not False and loops not in ("stop", "recover"):
-        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not {loops!r}")
+    if loops is not False and loops not in ("stop", "recover", "wrap"):
+        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", not {loops!r}")
     try:
         timeout = float(cfg.get("before_load_timeout_s") or BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -14102,11 +14127,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true) | "wrap"
     if recovery is True:
         recovery = "recover"
-    if recovery is not False and recovery not in ("stop", "recover"):
-        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
+    if recovery is not False and recovery not in ("stop", "recover", "wrap"):
+        raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
