@@ -20115,7 +20115,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (g) full_window_passes_[key] = g;
     }
     if (g) {
-        on_graph_launch();
+        on_whole_window_graph_launch();
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full window graph");
     }
     std::copy(tokens, tokens + t, win_tok_);

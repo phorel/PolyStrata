@@ -993,6 +993,7 @@ protected:
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
+    virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
     virtual void on_loaded() {}
     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).

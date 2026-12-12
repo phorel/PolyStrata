@@ -2010,6 +2010,9 @@ void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
             cache.res.push_back(h_layers[i].past);    cache.modes.push_back(gpu::metal::Access::RW);
             cache.res.push_back(h_layers[i].state);   cache.modes.push_back(gpu::metal::Access::RW);
             cache.res.push_back(h_layers[i].raw_qkv); cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].qkv);     cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].alpha);   cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].beta);    cache.modes.push_back(gpu::metal::Access::R);
         }
         cache.src = d_layers;
         cache.n = n_layers;

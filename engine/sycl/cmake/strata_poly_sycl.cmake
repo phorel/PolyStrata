@@ -57,7 +57,7 @@ set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
                   ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp)
 add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp
-            ${_poly_dir}/src/poly/dflash2_unported.cpp ${_poly_kernels})
+            ${_poly_dir}/src/poly/dflash2_unported.cpp ${_poly_dir}/src/poly/dmtp_unported.cpp ${_poly_kernels})
 target_include_directories(strata_poly_sycl_kernels PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
 set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags}")
 # Inkling 2's kernels at -fp-model=precise: every operation as written, no reciprocal or approximate division and no
@@ -79,7 +79,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
             ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
-            ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
+            ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
             ${_poly_src}/platform/memory.cpp)
 # BasinKV (--basinkv) is CUDA's and HIP's (basinkv.cu): its host-only pool says so, and the engine refuses it at load

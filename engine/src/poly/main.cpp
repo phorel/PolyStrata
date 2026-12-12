@@ -16,7 +16,6 @@
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
-#include "suffix_tree.hpp"
 #include "wide_cap.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -1775,7 +1774,7 @@ struct Session {
                         aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
                     } else if (use.lookup && right < use.t - 1) {
                         aimd_win = std::max(most, aimd_win / 2);
-                    } else if (!use.lookup) {
+                    } else if (!use.lookup && !(omni_tree_on && sam_match >= 6)) {
                         aimd_win = most;
                     }
                 }

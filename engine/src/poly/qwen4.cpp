@@ -226,7 +226,7 @@ Qwen4::~Qwen4() {
     stop_ple_warmer();
     if (hk_scratch_.counters != nullptr) {
         unsigned long long missed = 0, bypassed = 0, calls = 0;
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         try {
             if (st_) cudaStreamSynchronize(cs(st_));
             q4_hk_totals(hk_scratch_, &missed, &bypassed, &calls);
@@ -1150,6 +1150,7 @@ bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
 }
 
 void Qwen4::ensure_mtp_leviathan_scratch() {
+#if !defined(STRATA_GPU_SYCL)
     if (!d_mtp_q_ids_) {
         d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP Leviathan q_ids");
         d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "MTP Leviathan q_p");
@@ -1159,6 +1160,7 @@ void Qwen4::ensure_mtp_leviathan_scratch() {
     if (!mtp_screen_active_ && !mtp_topk_scratch_) {
         mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "MTP Leviathan topk scratch");
     }
+#endif
 }
 bool Qwen4::pick_guess(Likeliest* out) {
     mtp_drew_stochastic_ = false;
@@ -2567,6 +2569,7 @@ void Qwen4::reset_call() {
     gr_deferred_moe_combine_ = false;
     sh_gu_mode_ = 0;
     df2_row_off_ = 0;
+    df2_l36_ev_ready_ = false;
     dmtp_row_off_ = 0;
     dmtp_in_window_out_ = false;
     pass_ = 0;
@@ -3555,9 +3558,9 @@ void Qwen4::ple(Block& B, int n) {
 
 void Qwen4::on_loaded() {
     fdec_xor_warmup(device_);
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
-#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
 #endif
     if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
@@ -3967,7 +3970,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Multi-sequence fused GDN decode for concurrent batch steps (STRATA_POLY_MULTI_SEG_ATTN=1):
     // replaces 2x q4_split_2d + conv4_silu_seqs + gdn_step_seqs_sigmoid + separate B.wo Q8_1 quant
     // (7 launches -> 3 launches across up to 32 concurrent sequences / 64 rows with --batch-mtp).
@@ -4005,7 +4008,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             return;
         }
     }
-#else
+#elif defined(STRATA_GPU_METAL)
     if (rows_of_ && opt_.metal_optimize && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
         SeqStates conv, delta;
         conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
@@ -5098,7 +5101,7 @@ int Qwen4::tail_key(int il, int) const {
 }
 
 void Qwen4::hk_clear_all() {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     for (const CacheSlot& S : slots_) {
         if (S.hk_ent == nullptr) continue;
         q4_hk_clear(S.hk_ent, hk_cache(), st_);
@@ -5148,9 +5151,9 @@ bool Qwen4::can_record(int n) const {
 
 void Qwen4::on_before_capture() {
     fdec_xor_warmup(device_);
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
-#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
 #endif
 #endif
@@ -5173,9 +5176,13 @@ void Qwen4::on_graph_launch() {
         p->join_all_pending(st_);
         p->mark_device_state_dirty();
     }
+}
+
+void Qwen4::on_whole_window_graph_launch() {
+    on_graph_launch();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ && !in_read_ && !df2_in_replay_ &&
-        !df2_ring_dirty_ && !split_ && df2_row_off_ == 0 && !rows_of_ && !in_step_) {
+    if (!halves_ && df2_ && df2_tap_block_input_ && df2_early_commit_ && !tree_verify_ && !in_read_ &&
+        !df2_in_replay_ && !df2_ring_dirty_ && !split_ && df2_row_off_ == 0 && !rows_of_ && !in_step_) {
         df2_l36_ev_ready_ = true;
     }
 #endif
@@ -5671,7 +5678,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             // (a recorded call's pieces after the first score from the card's position plus their offset)
             const long long* at_c = at;
             if (hk_rec && at && off > 0) {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
                 q4_hk_at_add(at, off, hk_at_off_ + piece, st_);
 #endif
                 at_c = hk_at_off_ + piece;
@@ -5798,7 +5805,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
     const bool use_qsa_sel = layer_uses_basinkv_qsa(S.il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
 
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Multi-segment single-launch concurrent batch path (STRATA_POLY_MULTI_SEG_ATTN=1, Basalt 9dab096b/de2a5a0b):
     // covers ALL 4 KV formats (nvfp4, q8_0, q4_0, fp16), single-token and multi-token --batch-mtp windows,
     // and both dense causal and mixed/sparse QSA batches in ONE attention launch + fused gate/Q8_1 quant.
@@ -6357,7 +6364,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 // Pillar 4A: all 5 block-input taps [20,24,28,32,36] are complete at Layer 36.
                 // Signal ev_df2_tap_ here (as an external graph event node when capturing) so Stream 2
                 // early_commit overlaps completely with Layer 36-39 + LM head (~1.6 ms window).
-                if (slot == nt - 1 && df2_early_commit_ && !df2_in_replay_ && !df2_ring_dirty_ &&
+                if (slot == nt - 1 && !halves_ && df2_early_commit_ && !df2_in_replay_ && !df2_ring_dirty_ &&
                     !tree_verify_ && !split_ && df2_row_off_ == 0) {
                     const unsigned ev_flags = recording_ ? cudaEventRecordExternal : cudaEventRecordDefault;
                     ck(cudaEventRecordWithFlags((cudaEvent_t) ev_df2_tap_, cs(st_), ev_flags), "ev_df2_tap l36");
@@ -6853,6 +6860,7 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_eval_done(int64_t pos0, int n) {
+    df2_l36_ev_ready_ = false;
     if (dmtp_ && n > 0) {
         dmtp_early_n_ = 0;
         dmtp_in_window_out_ = false;
@@ -7029,7 +7037,7 @@ void Qwen4::hk_planes(const CacheSlot& S, Q4HkLayer& L) const {
 }
 
 void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t pos, int n, const long long* at) {
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     (void) CS, (void) q, (void) out, (void) m, (void) pos, (void) n, (void) at;   // (CUDA and HIP only: hostkv_on() is false here)
     return;
 #else
@@ -7053,7 +7061,7 @@ void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
 }
 
 void Qwen4::store_hk(CacheSlot& S, int n) {
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     (void) S, (void) n;
     return;
 #else
@@ -7083,7 +7091,7 @@ void Qwen4::store_hk(CacheSlot& S, int n) {
 
 // The cache's entries and the counters start empty (a recorded graph cannot do it: it would repeat).
 void Qwen4::hk_init_state() {
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (hk_scratch_.counters != nullptr) q4_hk_reset_counters(hk_scratch_, st_);
     for (const CacheSlot& S : slots_)
         if (S.hk_ent != nullptr) ck(cudaMemsetAsync(S.hk_ent, 0, (size_t) hk_cache() * sizeof(uint64_t), cs(st_)), "host-KV entries");

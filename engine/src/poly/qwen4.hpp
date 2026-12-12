@@ -104,6 +104,7 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+    void on_whole_window_graph_launch() override;
     void on_loaded() override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
