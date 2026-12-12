@@ -39610,9 +39610,9 @@
    "since": null,
    "last_commit": "a964020c06",
    "last_date": "2026-12-08",
-   "status": "rollback",
+   "status": "opt-in",
    "owner": "poly",
-   "note": "0: roll back (or 1: force on) 2-launch fused Qwen4 Hyper-Connections / Gated Residual kernels eliminating standalone q4_gr_norm_kernel for n=1..2 decode (default ON on CUDA SM >= 64 such as 114-SM RTX 4090 D where measured +3.4-6.7% AR inside FULL_GRAPH and +12.9% DF2 32K; default OFF on SM < 64 such as 26-SM RTX 5060 Laptop where GR_FAST is used instead; engine/src/poly/qwen4_gr_fused.cu)",
+   "note": "1: opt in to 2-launch fused Qwen4 Hyper-Connections / Gated Residual kernels eliminating standalone q4_gr_norm_kernel for n=1..2 decode (default OFF so n=1..2 and n>=3 share bit-exact GR reduction order for --batch and DFlash2; engine/src/poly/qwen4_gr_fused.cu)",
    "retire_after": "",
    "retired_in": ""
   },

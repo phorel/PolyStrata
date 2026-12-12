@@ -2311,70 +2311,6 @@ __device__ __forceinline__ void row_dot(const Q80B* w, int r, const QB* xn_xq,
     }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-// High-occupancy 256-thread full-Q8_0-block GR down kernel (QUANT=false / GR_FAST):
-// 1 thread per 32-element Q8_0 block (zero loop for hc_dim=8192) -> 8 DP4A summed in int32 and 1 FP32 scale multiply
-// per Q8_0 block (4x fewer FP32 scale ops + 2x CTA occupancy vs 128-thread VDR=2 kernel).
-template <int MAX_T>
-__global__ void __launch_bounds__(256)
-q4_gr_down_q8_256_kernel(const Q80B* __restrict__ w, const QB* __restrict__ xn_xq,
-                         float* __restrict__ lo, float* __restrict__ inject,
-                         int hc_dim, int hc_lr, int hc, int rows) {
-    pdl_trigger();
-    pdl_wait();
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int nb = hc_dim >> 5;
-    const Q80B* wrow = w + (size_t) r * nb;
-
-    float acc[MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-
-    for (int b = tid; b < nb; b += 256) {
-        const Q80B* wb = wrow + b;
-        int v[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) v[k] = load_int_b2(wb->qs, k);
-        const float dw = __half2float(wb->d);
-#pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (t < rows) {
-                const QB* xb = xn_xq + (size_t) t * nb + b;
-                const int* xqs = reinterpret_cast<const int*>(xb->qs);
-                int sumi = 0;
-#pragma unroll
-                for (int k = 0; k < 8; ++k) sumi = STRATA_DP4A(v[k], xqs[k], sumi);
-                acc[t] += dw * __low2float(xb->ds) * float(sumi);
-            }
-        }
-    }
-
-    __shared__ float part[8][MAX_T];
-#pragma unroll
-    for (int t = 0; t < MAX_T; ++t) {
-        if (t < rows) {
-            const float s = warp_sum(acc[t]);
-            if (lane == 0) part[warp][t] = s;
-        }
-    }
-    __syncthreads();
-
-    if (tid < rows) {
-        float tot = part[0][tid] + part[1][tid] + part[2][tid] + part[3][tid] +
-                    part[4][tid] + part[5][tid] + part[6][tid] + part[7][tid];
-        if (r >= hc_lr) {
-            if (inject != nullptr) inject[(size_t) tid * hc + (r - hc_lr)] = tot;
-        } else {
-            const float v = tot * (1.0f / float(hc));
-            lo[(size_t) tid * hc_lr + r] = v * q4_sigmoid(v);
-        }
-    }
-}
-#endif
-
 template <int MAX_T, bool QUANT>
 __global__ void __launch_bounds__(128)
 q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
@@ -4267,13 +4203,6 @@ void launch_gr_down_q8(const void* w, const void* xn_xq, float* lo, void* lo_xq,
         launch_pdl(q4_gr_down_q8_kernel<MAX_T, true>, dim3(n_out), dim3(128), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) lo_xq, inject, q8_cnt, hc_dim, hc_lr, hc, rows);
     } else {
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-        if (hc_dim >= 4096) {
-            launch_pdl(q4_gr_down_q8_256_kernel<MAX_T>, dim3(n_out), dim3(256), 0, cs(stream),
-                       (const Q80B*) w, (const QB*) xn_xq, lo, inject, hc_dim, hc_lr, hc, rows);
-            return;
-        }
-#endif
         launch_pdl(q4_gr_down_q8_kernel<MAX_T, false>, dim3(n_out), dim3(128), 0, cs(stream),
                    (const Q80B*) w, (const QB*) xn_xq, lo, (QB*) nullptr, inject, (unsigned*) nullptr, hc_dim, hc_lr, hc, rows);
     }

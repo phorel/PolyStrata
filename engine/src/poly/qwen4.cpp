@@ -1251,6 +1251,10 @@ void Qwen4::repack_q8_planes() {
                 targets.push_back(&B.wq);
                 targets.push_back(&B.wk);
                 targets.push_back(&B.wv);
+                if (ok_mat(B.idx_q_proj) && ok_mat(B.idx_k_proj)) {
+                    targets.push_back(&B.idx_q_proj);
+                    targets.push_back(&B.idx_k_proj);
+                }
             }
             if (ok_mat(B.wo)) targets.push_back(&B.wo);
         }
@@ -3824,7 +3828,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
                 }
                 if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) return true;
             }
-            if (xq_ && count <= prefill_q8::kMaxDecodeMats) {
+            if (xq_ && (n < 32 || !dense_tc_ || recording_) && count <= prefill_q8::kMaxDecodeMats) {
                 prefill_q8::DecodeMat dm[prefill_q8::kMaxDecodeMats];
                 for (int i = 0; i < count; ++i) dm[i] = {ws[i]->p, ys[i], ws[i]->n_out, ws[i]->scale};
                 prefill_q8::mmvq_multi(dm, count, xq_, n_in, n, st_);

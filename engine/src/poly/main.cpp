@@ -1339,7 +1339,8 @@ struct Session {
                             continue;
                         }
                     }
-                    if (sam_k > 0 && (sam_match > match || (sam_match == match && sam_k > offered))) {
+                    if (sam_k > 0 && (look > 0 || sam_match >= 5) &&
+                        (sam_match > match || (sam_match == match && sam_k > offered))) {
                         const int take_k = std::min(sam_k, most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;
@@ -1543,8 +1544,9 @@ struct Session {
                     // - If SAM agrees with the neural prefix and extends further, extend the linear chain for free.
                     // - If SAM diverges from the neural chain, graft the SAM branch at the exact divergence node
                     //   into a single B<=8 Omni-Tree so ONE lossless target pass verifies both hypotheses.
+                    const int omni_min_match = engine.guesses_at_once() ? 5 : 4;
                     if (omni_tree_on && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
-                        active_tree == nullptr && sam_match >= 3 && sam_k >= 2 && use.t >= 2) {
+                        active_tree == nullptr && sam_match >= omni_min_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
