@@ -281,9 +281,13 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
     if (m5_decode && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
         !tail_renorm && bias_from_rank == 0 &&
         experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
-        const char* kname = experts <= 256 ? "poly_route_256_1" : "poly_route_256_2";
-        launch(kname, a, stream, {uint32_t(rows), 1, 1}, 256,
-               {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+        if (experts <= 256) {
+            launch("poly_route_32_8", a, stream, {uint32_t(rows), 1, 1}, 32,
+                   {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+        } else {
+            launch("poly_route_256_2", a, stream, {uint32_t(rows), 1, 1}, 256,
+                   {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+        }
     } else {
         launch("poly_route", a, stream, {uint32_t(rows), 1, 1}, 32,
                {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});

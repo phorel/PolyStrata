@@ -3858,7 +3858,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
     if (B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16
 #if defined(STRATA_GPU_METAL)
-        && !rows_of_
+        && (!rows_of_ || n <= 16)
 #else
         && (!rows_of_ || n <= SeqStates::kMax)
 #endif
@@ -3875,7 +3875,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
         }
         const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
-#if !defined(STRATA_GPU_METAL)
         if (rows_of_) {
             SeqStates conv, delta;
             conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
@@ -3899,7 +3898,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
-#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (tree_verify_ && d_gdn_ro_ && d_tree_ && S.gdn_ro_idx >= 0) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
@@ -7749,7 +7747,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
 
     static const int max_grp = [] {
         const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        return (v && std::string_view(v) == "1") ? 256 : 64;
+        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
+        return metal_is_apple10_q4() ? 256 : 64;
     }();
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred

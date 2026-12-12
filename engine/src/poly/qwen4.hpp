@@ -78,6 +78,7 @@ protected:
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
     bool tree_verify_supported() const override;
+    bool can_tree_verify(int t) const override { return tree_verify_active(t); }
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
     void prepare_tree_verify(const PolyTreeSpec& tree) override;

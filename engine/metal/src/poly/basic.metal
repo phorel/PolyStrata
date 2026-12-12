@@ -791,10 +791,22 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
             pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
         }
     }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < PER; ++k) {
+        const int e = int(tid) + 256 * k;
+        if (e < a.experts) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = a.gate == 4 ? -INFINITY : 0.0f;
+            } else if (a.gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < a.used; ++j) {
-        float best = -INFINITY, bp = 0.0f;
+        float best = -INFINITY, bp = a.gate == 4 ? -INFINITY : 0.0f;
         int at = a.experts;
 #pragma clang loop unroll(full)
         for (int k = 0; k < PER; ++k) {
@@ -820,7 +832,9 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
             }
         }
         if (g_at >= a.experts) {
-            g_at = a.experts;
+            g_at = j < a.experts ? j : 0;
+            g_pw = a.gate == 4 ? -INFINITY : 0.0f;
+        } else if (a.gate != 4 && !isfinite(g_pw)) {
             g_pw = 0.0f;
         }
 #pragma clang loop unroll(full)
@@ -855,6 +869,121 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
 }
 template [[host_name("poly_route_256_1")]] kernel decltype(poly_route_256_t<1>) poly_route_256_t<1>;
 template [[host_name("poly_route_256_2")]] kernel decltype(poly_route_256_t<2>) poly_route_256_t<2>;
+
+// Zero-barrier 1-warp (32-lane) top-K router for experts <= 256 (compile-time PER=8 in registers, 0 TG barriers).
+kernel void poly_route_32_8(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    float p[8], pick[8];
+    float mx = -INFINITY;
+    device const float* row_logits = a.logits + ulong(row) * ulong(a.experts);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int e = int(lane) + 32 * k;
+        p[k] = e < a.experts ? row_logits[e] * a.in_scale : -INFINITY;
+        mx = max(mx, p[k]);
+    }
+    if (a.gate == 0) {
+        mx = simd_max(mx);
+        float sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            p[k] = e < a.experts ? exp(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        const float inv = 1.0f / simd_sum(sum);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) p[k] *= inv;
+    } else if (a.gate == 3) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+            p[k] = e < a.experts ? 1.0f / (1.0f + exp(-p[k])) : -INFINITY;
+        }
+    } else if (a.gate == 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    } else {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const float x = p[k];
+            p[k] = a.gate == 1 ? 1.0f / (1.0f + exp(-x)) : sqrt(x > 20.0f ? x : log(1.0f + exp(x)));
+        }
+    }
+    if (a.gate != 3 && a.gate != 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int e = int(lane) + 32 * k;
+        if (e < a.experts) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = a.gate == 4 ? -INFINITY : 0.0f;
+            } else if (a.gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
+        }
+    }
+    float sum = 0.0f, mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < a.used; ++j) {
+        float best = -INFINITY, bp = a.gate == 4 ? -INFINITY : 0.0f;
+        int at = a.experts;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            if (pick[k] > best) {
+                best = pick[k];
+                at = int(lane) + 32 * k;
+                bp = p[k];
+            }
+        }
+        for (int o = 16; o; o >>= 1) {
+            const float b = simd_shuffle_xor(best, o);
+            const int id = simd_shuffle_xor(at, o);
+            const float wv = simd_shuffle_xor(bp, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; bp = wv; }
+        }
+        if (at >= a.experts) {
+            at = j < a.experts ? j : 0;
+            bp = a.gate == 4 ? -INFINITY : 0.0f;
+        } else if (a.gate != 4 && !isfinite(bp)) {
+            bp = 0.0f;
+        }
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            if (int(lane) + 32 * k == at) pick[k] = -INFINITY;
+        }
+        sum += bp;
+        if (int(lane) == j) { mine = bp; my_id = at; }
+    }
+    if (a.gate == 4) {
+        const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
+        const float mx_c = simd_max(ok ? mine : -INFINITY);
+        const float wc = (ok && isfinite(mx_c)) ? exp(mine - mx_c) : 0.0f;
+        mine = wc;
+        sum = simd_sum(wc);
+    }
+    if (int(lane) >= a.used) return;
+    if (my_id < 0 || my_id >= a.experts) {
+        a.ids[ulong(row) * ulong(a.used) + lane] = 0;
+        a.weights[ulong(row) * ulong(a.used) + lane] = 0.0f;
+        return;
+    }
+    if (a.norm) mine /= max(sum, 6.103515625e-5f);
+    if (a.escale) mine *= a.escale[my_id];
+    if (a.w_scale != 0.0f) mine *= a.w_scale;
+    a.ids[ulong(row) * ulong(a.used) + lane] = my_id;
+    a.weights[ulong(row) * ulong(a.used) + lane] = mine;
+}
 
 struct ScaledArgs { device const float* x[32]; device float* acc[32]; float w[32]; int count,n; };
 kernel void poly_scaled(constant ScaledArgs& a [[buffer(0)]],uint i [[thread_position_in_grid]]) {

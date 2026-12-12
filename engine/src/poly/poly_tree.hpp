@@ -54,4 +54,91 @@ inline void fill_linear_poly_tree(PolyTreeSpec& ts, int n) {
     }
 }
 
+/// Renumber any connected rooted tree of `n_nodes` (1..8, root 0 with `raw_par[0] == -1`, `0 <= raw_par[i] < i`)
+/// into canonical pre-order DFS order (highest-probability child first) and populate `out_tree`, `out_tok[0..n-2]`,
+/// and optional `out_prob[0..n-2]`. Used by MoE-Coherent Dynamic Tree D-cut pruning and Omni-Tree SAM fusion.
+inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int32_t* raw_tok, const float* raw_prob,
+                                  PolyTreeSpec& out_tree, int32_t* out_tok, float* out_prob = nullptr) {
+    if (n_nodes < 1) n_nodes = 1;
+    if (n_nodes > 8) n_nodes = 8;
+    int ch[8][8] = {};
+    int ch_cnt[8] = {};
+    for (int r = 1; r < n_nodes; ++r) {
+        const int p = (int) raw_par[r];
+        if (p >= 0 && p < n_nodes) ch[p][ch_cnt[p]++] = r;
+    }
+    // Order each parent's children by descending probability (stable on index)
+    if (raw_prob) {
+        for (int p = 0; p < n_nodes; ++p) {
+            for (int i = 1; i < ch_cnt[p]; ++i) {
+                const int key = ch[p][i];
+                const float kp = raw_prob[key];
+                int j = i - 1;
+                while (j >= 0 && raw_prob[ch[p][j]] < kp) {
+                    ch[p][j + 1] = ch[p][j];
+                    --j;
+                }
+                ch[p][j + 1] = key;
+            }
+        }
+    }
+    int stk[8] = {};
+    int dfs_to_raw[8] = {};
+    int raw_to_dfs[8] = {};
+    int top = 0, n_dfs = 0;
+    stk[top++] = 0;
+    while (top > 0) {
+        const int r = stk[--top];
+        raw_to_dfs[r] = n_dfs;
+        dfs_to_raw[n_dfs] = r;
+        ++n_dfs;
+        for (int i = ch_cnt[r] - 1; i >= 0; --i) stk[top++] = ch[r][i];
+    }
+
+    out_tree.n = (int8_t) n_dfs;
+    for (int i = 0; i < 6; ++i) out_tree._pad[i] = 0;
+    int next_bslot = 0;
+    int is_lin = 1;
+    for (int b = 0; b < 8; ++b) {
+        if (b >= n_dfs) {
+            out_tree.parent[b] = (int8_t) -1;
+            out_tree.depth[b] = (int8_t) 0;
+            out_tree.branch_slot[b] = (int8_t) -1;
+            out_tree.mask[b] = 0u;
+            for (int d = 0; d < 8; ++d) out_tree.anc[b][d] = 0;
+            for (int k = 0; k < 3; ++k) out_tree.gdn_anc[b][k] = (int8_t) -1;
+            for (int k = 0; k < 3; ++k) out_tree.ple_anc[b][k] = (int8_t) -1;
+            continue;
+        }
+        const int r = dfs_to_raw[b];
+        if (b > 0) {
+            if (out_tok) out_tok[b - 1] = raw_tok[r];
+            if (out_prob && raw_prob) out_prob[b - 1] = raw_prob[r];
+        }
+        const int8_t par = (b == 0) ? (int8_t) -1 : (int8_t) raw_to_dfs[(int) raw_par[r]];
+        const int8_t dep = (b == 0) ? (int8_t) 0 : (int8_t) (out_tree.depth[(int) par] + 1);
+        out_tree.parent[b] = par;
+        out_tree.depth[b] = dep;
+        if (b > 0 && par != b - 1) is_lin = 0;
+        out_tree.branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+        if (b == 0) {
+            out_tree.mask[0] = 1u;
+            out_tree.anc[0][0] = 0;
+            for (int d = 1; d < 8; ++d) out_tree.anc[0][d] = 0;
+        } else {
+            out_tree.mask[b] = (uint16_t) (out_tree.mask[(int) par] | (1u << b));
+            for (int d = 0; d < (int) dep; ++d) out_tree.anc[b][d] = out_tree.anc[(int) par][d];
+            out_tree.anc[b][(int) dep] = (int8_t) b;
+            for (int d = (int) dep + 1; d < 8; ++d) out_tree.anc[b][d] = 0;
+        }
+        out_tree.gdn_anc[b][0] = (dep >= 3) ? out_tree.anc[b][dep - 3] : (int8_t) (dep - 3);
+        out_tree.gdn_anc[b][1] = (dep >= 2) ? out_tree.anc[b][dep - 2] : (int8_t) (dep - 2);
+        out_tree.gdn_anc[b][2] = (dep >= 1) ? out_tree.anc[b][dep - 1] : (int8_t) (dep - 1);
+        out_tree.ple_anc[b][0] = (dep >= 9) ? out_tree.anc[b][dep - 9] : (int8_t) (dep - 9);
+        out_tree.ple_anc[b][1] = (dep >= 6) ? out_tree.anc[b][dep - 6] : (int8_t) (dep - 6);
+        out_tree.ple_anc[b][2] = (dep >= 3) ? out_tree.anc[b][dep - 3] : (int8_t) (dep - 3);
+    }
+    out_tree.is_linear = (int8_t) is_lin;
+}
+
 }  // namespace strata::poly
