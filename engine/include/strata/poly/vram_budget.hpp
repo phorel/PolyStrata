@@ -123,9 +123,14 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     const uint64_t dxgi_keep_with_slack = vram_saturating_add(dxgi_grow_margin, slack);
     const uint64_t cuda_keep_with_slack = vram_saturating_add(cuda_grow_margin, slack);
 
+    // Under Windows WDDM + --vram-pool, idle handles in vpool_ are already allocated via cuMemCreate and therefore
+    // already counted in dxgi_usage_bytes (just as they are already deducted from cuda_free_bytes).  Subtracting
+    // vpool_bytes avoids double-counting idle pool memory when sizing GrowCache headroom (#677); any new cuMemCreate
+    // beyond vpool_bytes is still strictly gated on raw dxgi_usage_bytes inside compute_vpool_claim_step().
+    const uint64_t dxgi_effective_grow_usage = vram_saturating_sub(snap.dxgi_usage_bytes, snap.vpool_bytes);
     const uint64_t dxgi_headroom =
         use_dxgi ? vram_saturating_sub(snap.dxgi_budget_bytes,
-                                       vram_saturating_add(snap.dxgi_usage_bytes, dxgi_keep_with_slack))
+                                       vram_saturating_add(dxgi_effective_grow_usage, dxgi_keep_with_slack))
                  : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
     const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, cuda_keep_with_slack);
@@ -167,6 +172,34 @@ inline uint64_t reclaimable_cache_headroom_bytes(const VramBudgetConfig& cfg,
         room = std::min(room, dxgi_room);
     }
     return room;
+}
+
+struct VpoolReclaimPlan {
+    uint64_t release_bytes = 0;  // idle vpool_ bytes to cuMemRelease first to satisfy a small ShrinkAndFree deficit
+    uint64_t reclaim_bytes = 0;  // idle vpool_ bytes safe to remap into arena_ after release_bytes is released
+};
+
+// Plan post-prompt expert cache loan return under --vram-pool (#677).
+// When free VRAM sits slightly below reserve_bytes while vpool_ holds gigabytes of idle handles returned by
+// end_read()/lend_prompt(), releasing just shrink_target_bytes from idle vpool_ clears the deficit so the remaining
+// pool handles can return to the expert cache without touching new VRAM.  Under severe external DXGI/CUDA pressure
+// exceeding idle vpool_ (e.g. #597), returns {0, 0} so mind_card_vram() handles the shrink cleanly.
+inline VpoolReclaimPlan plan_pool_reclaim_headroom(const VramBudgetConfig& cfg,
+                                                   const VramBudgetSnapshot& snap,
+                                                   size_t slack_bytes) {
+    VpoolReclaimPlan p{};
+    const uint64_t slack = static_cast<uint64_t>(slack_bytes);
+    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+    if (dec.action == VramPressureAction::ShrinkAndFree) {
+        if (snap.vpool_bytes < dec.shrink_target_bytes) return p;
+        const uint64_t remaining = snap.vpool_bytes - dec.shrink_target_bytes;
+        if (remaining <= slack) return p;
+        p.release_bytes = dec.shrink_target_bytes;
+        p.reclaim_bytes = remaining - slack;
+        return p;
+    }
+    p.reclaim_bytes = vram_saturating_sub(snap.vpool_bytes, slack);
+    return p;
 }
 
 struct VpoolClaimStepInput {

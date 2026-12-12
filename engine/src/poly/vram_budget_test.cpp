@@ -688,6 +688,92 @@ void test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi() {
     CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 64 * MiB) == 188 * MiB);
 }
 
+void test_vpool_post_prompt_expert_cache_recovery_677() {
+    // Issue #677 exact Windows RTX 4060 8 GB --vram-pool trace:
+    // After a 67K prompt unmaps prompt/stage/carry buffers into vpool_, vpool_ holds 3244 MiB idle while
+    // dxgi=6186/6303 MiB and cuda_free=117 MiB (11 MiB below 128 MiB shrink floor).
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 128 * MiB;
+    cfg.grow_reserve_bytes = 256 * MiB;
+    cfg.wddm_floor_bytes = 128 * MiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    VramBudgetSnapshot s_end_read{};
+    s_end_read.dxgi_valid = true;
+    s_end_read.dxgi_budget_bytes = 6303 * MiB;
+    s_end_read.dxgi_usage_bytes = 6186 * MiB;  // includes 3244 MiB idle vpool_
+    s_end_read.cuda_free_bytes = 117 * MiB;    // 11 MiB below 128 MiB reserve
+    s_end_read.vpool_bytes = 3244 * MiB;
+    s_end_read.kv_step_bytes = 16 * MiB;
+
+    // 1. plan_pool_reclaim_headroom() releases only the 11 MiB deficit from idle vpool_ and reclaims the rest.
+    const VpoolReclaimPlan p1 = plan_pool_reclaim_headroom(cfg, s_end_read, 64 * MiB);
+    CHECK(p1.release_bytes == 11 * MiB);
+    CHECK(p1.reclaim_bytes == 3169 * MiB);  // 3244 - 11 - 64
+
+    // 2. Once 12 MiB (2 MiB page-rounded) is released from vpool_, evaluate_vram_budget() must return GrowCache
+    //    (not Hold) without double-counting idle vpool_ in dxgi_usage_bytes.
+    VramBudgetSnapshot s_after_rel = s_end_read;
+    s_after_rel.dxgi_usage_bytes -= 12 * MiB;  // 6174 MiB
+    s_after_rel.cuda_free_bytes += 12 * MiB;   // 129 MiB
+    s_after_rel.vpool_bytes -= 12 * MiB;       // 3232 MiB
+    const VramPressureDecision d_grow = evaluate_vram_budget(cfg, s_after_rel);
+    CHECK(d_grow.action == VramPressureAction::GrowCache);
+    CHECK(d_grow.grow_budget_bytes == 3073 * MiB);  // (129 + 3232) - (256 + 32) = 3073 MiB
+
+    // 3. After trim_kv() returns another 1055 MiB to vpool_, dxgi_usage stays 6174 MiB but GrowCache sees it.
+    VramBudgetSnapshot s_after_trim = s_after_rel;
+    s_after_trim.vpool_bytes += 1055 * MiB;    // 4287 MiB
+    const VramPressureDecision d_trim = evaluate_vram_budget(cfg, s_after_trim);
+    CHECK(d_trim.action == VramPressureAction::GrowCache);
+    CHECK(d_trim.grow_budget_bytes == 4128 * MiB);  // (129 + 4287) - (256 + 32) = 4128 MiB
+
+    // 4. After grow_cache() remaps 3073 MiB out of vpool_ into arena_ (vpool=159 MiB, dxgi unchanged),
+    //    evaluate_vram_budget() settles at Hold (stable fixed point, zero oscillation).
+    VramBudgetSnapshot s_settled = s_after_rel;
+    s_settled.vpool_bytes -= 3073 * MiB;       // 159 MiB
+    const VramPressureDecision d_settled = evaluate_vram_budget(cfg, s_settled);
+    CHECK(d_settled.action == VramPressureAction::Hold);
+
+    // 5. #597 non-regression: severe external DXGI pressure exceeding idle vpool_ returns {0, 0} from
+    //    plan_pool_reclaim_headroom() and still triggers ShrinkAndFree in evaluate_vram_budget().
+    VramBudgetSnapshot s_severe{};
+    s_severe.dxgi_valid = true;
+    s_severe.dxgi_budget_bytes = 6303 * MiB;
+    s_severe.dxgi_usage_bytes = 6675 * MiB;    // 6675 + 128 - 6303 = 500 MiB over budget
+    s_severe.cuda_free_bytes = 200 * MiB;
+    s_severe.vpool_bytes = 100 * MiB;          // idle pool cannot cover 500 MiB deficit
+    const VpoolReclaimPlan p_severe = plan_pool_reclaim_headroom(cfg, s_severe, 64 * MiB);
+    CHECK(p_severe.release_bytes == 0);
+    CHECK(p_severe.reclaim_bytes == 0);
+    const VramPressureDecision d_severe = evaluate_vram_budget(cfg, s_severe);
+    CHECK(d_severe.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_severe.shrink_target_bytes == 500 * MiB);
+
+    // 6. Small pool where releasing deficit leaves <= slack avoids pointless release.
+    VramBudgetSnapshot s_tiny = s_end_read;
+    s_tiny.vpool_bytes = 50 * MiB;             // 50 - 11 = 39 <= 64 MiB slack
+    const VpoolReclaimPlan p_tiny = plan_pool_reclaim_headroom(cfg, s_tiny, 64 * MiB);
+    CHECK(p_tiny.release_bytes == 0);
+    CHECK(p_tiny.reclaim_bytes == 0);
+
+    // 7. Stale DXGI overrun (raw dxgi_usage > dxgi_budget, cleared only by pending_dxgi_reclaim_bytes) still
+    //    subtracts the raw overrun from dxgi_headroom instead of clamping it to 0.
+    VramBudgetSnapshot s_stale{};
+    s_stale.dxgi_valid = true;
+    s_stale.dxgi_budget_bytes = 7000 * MiB;
+    s_stale.dxgi_usage_bytes = 7050 * MiB;     // 50 MiB raw overrun
+    s_stale.pending_dxgi_reclaim_bytes = 200 * MiB;
+    s_stale.cuda_free_bytes = 500 * MiB;
+    s_stale.vpool_bytes = 500 * MiB;
+    s_stale.kv_step_bytes = 16 * MiB;          // keep_with_slack = 288 MiB
+    const VramPressureDecision d_stale = evaluate_vram_budget(cfg, s_stale);
+    CHECK(d_stale.action == VramPressureAction::GrowCache);
+    // dxgi_effective_grow_usage = 7050 - 500 = 6550; dxgi_headroom = 7000 - (6550 + 288) = 162 MiB.
+    CHECK(d_stale.grow_budget_bytes == 162 * MiB);
+}
+
 }  // namespace
 
 int main() {
@@ -707,6 +793,7 @@ int main() {
     test_wddm_margin_override_changes_vmm_decisions();
     test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
+    test_vpool_post_prompt_expert_cache_recovery_677();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

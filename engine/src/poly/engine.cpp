@@ -3743,6 +3743,7 @@ size_t Engine::trim_kv(int64_t end) {
     for (Engine* e = this; e; e = e->next_.get()) {
         const size_t f = e->trim_card_kv(end);
         freed += f;
+        if (f > 0) e->vram_limiter_.reset();
         if (f > 0 && e->split_ && e->split_elastic_ && e->exp_ && !e->freeze_experts_ && !e->swaps_in_flight()) {
             OnCard here(e->device_, e->split_);
             e->grow_cache(f, /*later=*/false);
@@ -6369,6 +6370,13 @@ bool Engine::mind_card_vram(bool allow_grow) {
             pool_on_ ? released : (had_arena_before > arena_.mapped ? had_arena_before - arena_.mapped : 0);
         dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, freed_from_vram);
         held_is_budget();
+        const auto credit_loans = [&](size_t gained) {
+            for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
+                const size_t take = std::min(*cut, gained);
+                *cut -= take;
+                gained -= take;
+            }
+        };
         if (released > 0 || need_arena > 0) {
             std::fprintf(stderr,
                          "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB %s=%llu MiB -> "
@@ -6379,11 +6387,38 @@ bool Engine::mind_card_vram(bool allow_grow) {
                          (unsigned long long) (snap.cuda_free_bytes >> 20),
                          arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
         }
+        // Under --vram-pool, a small shortfall cleared purely from idle vpool_ can still leave gigabytes of idle
+        // handles waiting to return to the expert cache (#677).  Remap existing vpool_ handles right away (never
+        // claiming new handles in the same pass) once the re-queried budget confirms GrowCache.
+        if (pool_on_ && allow_grow && !first_call && need_arena == 0 && released >= target &&
+            !(split_ && split_elastic_ && swaps_in_flight())) {
+            const VramBudgetSnapshot snap2 = query_vram_snapshot(0, /*force=*/true);
+            const VramPressureDecision dec2 = evaluate_vram_budget(cfg, snap2);
+            if (dec2.action == VramPressureAction::GrowCache) {
+                const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
+                if (have >= slack + (16u << 20)) {
+                    const size_t want = std::min(have - slack, (size_t) dec2.grow_budget_bytes);
+                    if (want >= (16u << 20)) {
+                        const size_t before_grow = arena_.mapped;
+                        if (grow_cache(want) > 0 && arena_.mapped > before_grow) {
+                            credit_loans(arena_.mapped - before_grow);
+                        }
+                    }
+                }
+            }
+        }
         return true;
     }
     if (first_call || !allow_grow) return false;   // nothing is recorded before the first request; never grow mid-decode
     if (dec.action == VramPressureAction::GrowCache) {
         if (split_ && split_elastic_ && swaps_in_flight()) return false;
+        const auto credit_loans = [&](size_t gained) {
+            for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
+                const size_t take = std::min(*cut, gained);
+                *cut -= take;
+                gained -= take;
+            }
+        };
         if (pool_on_) {
             if (vpool_bytes() < (size_t) dec.grow_budget_bytes && pool_bytes_total() < pool_cap_bytes_) {
                 size_t claimed = 0;
@@ -6397,13 +6432,22 @@ bool Engine::mind_card_vram(bool allow_grow) {
             const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
             if (have >= slack + (16u << 20)) {
                 const size_t want = std::min(have - slack, (size_t) dec.grow_budget_bytes);
-                if (want >= (16u << 20)) return grow_cache(want) > 0;
+                if (want >= (16u << 20)) {
+                    const size_t before_grow = arena_.mapped;
+                    const bool grew = grow_cache(want) > 0;
+                    if (arena_.mapped > before_grow) credit_loans(arena_.mapped - before_grow);
+                    return grew;
+                }
             }
             return false;
         }
         const size_t before_grow = arena_.mapped;
         const bool grew = grow_cache((size_t) dec.grow_budget_bytes) > 0;
-        if (arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
+        if (arena_.mapped > before_grow) {
+            const size_t gained = arena_.mapped - before_grow;
+            dxgi_reclaim_.note_alloc(gained);
+            credit_loans(gained);
+        }
         return grew;
     }
     return false;
@@ -6478,8 +6522,14 @@ size_t Engine::reclaimable_cache_headroom() {
     const VramBudgetConfig cfg = vram_budget_config();
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     if (pool_on_) {
-        const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
-        if (dec.action == VramPressureAction::ShrinkAndFree) return 0;
+        const VpoolReclaimPlan plan = plan_pool_reclaim_headroom(cfg, snap, slack);
+        if (plan.reclaim_bytes == 0) return 0;
+        if (plan.release_bytes > 0) {
+            size_t released = 0;
+            vpool_release((size_t) plan.release_bytes, &released);
+            dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, released);
+            if (released < plan.release_bytes) return 0;
+        }
         const size_t have = vpool_bytes();
         return have > slack ? have - slack : 0;
     }
@@ -6581,7 +6631,6 @@ void Engine::lend_prompt() {
         work_lent_ = true;
     }
     size_t want_grow = prompt_cut_;
-    prompt_cut_ = 0;
     work_over_ = 0;
     if (std::exchange(prompt_init_mapped_, false)) {
         want_grow = std::max(want_grow, unmapped_prompt + unmapped_work);
@@ -6593,7 +6642,10 @@ void Engine::lend_prompt() {
             grow_cache(grow, true);
             if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
+        prompt_cut_ = want_grow > grow ? want_grow - grow : 0;
+        if (prompt_cut_ > 0) vram_limiter_.reset();
     } else {
+        prompt_cut_ = 0;
         held_is_budget();
     }
 }
@@ -6690,8 +6742,11 @@ void Engine::narrow_stage() {
             grow_cache(grow, true);
             if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
+        stage_cut_ -= grow;
+        if (stage_cut_ > 0) vram_limiter_.reset();
+    } else {
+        stage_cut_ = 0;
     }
-    stage_cut_ = 0;
 }
 
 void Engine::end_read() {
@@ -6769,6 +6824,10 @@ void Engine::end_read() {
                 grow_cache(grow, true);
                 if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
             } else held_is_budget();
+            if (reclaim > grow) {
+                stage_cut_ += reclaim - grow;
+                vram_limiter_.reset();
+            }
         } else if (exp_ && unmapped_any) {
             held_is_budget();
         }
@@ -20924,8 +20983,11 @@ void Engine::carry_give() {
             grow_cache(grow, true);
             if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_grow) dxgi_reclaim_.note_alloc(arena_.mapped - before_grow);
         } else held_is_budget();
+        carry_cut_ -= grow;
+        if (carry_cut_ > 0) vram_limiter_.reset();
+    } else {
+        carry_cut_ = 0;
     }
-    carry_cut_ = 0;
 }
 
 // The tokens of a window of t that leave the recurrent state as it is after them: each but the last when there
