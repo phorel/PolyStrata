@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 231 folders and 3 loose files, 4613 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 232 folders and 3 loose files, 5022 files in all.
 
 
 ## 2026-09
@@ -257,6 +257,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs](2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark on AMD Radeon RX 6900 XT | 3 |
 | [2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs-standard](2026-12-10-community-rx-6900-xt-qwen4-35b-a3b-ista-iq3-xxs-standard/) | Strata standard benchmark: AMD Radeon RX 6900 XT | 9 |
 | [2026-12-12-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs-standard](2026-12-12-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs-standard/) | Strata standard benchmark: AMD Radeon RX 7900 XTX | 11 |
+| [2026-12-12-rx6700xt-poly13-official](2026-12-12-rx6700xt-poly13-official/) | Community benchmark on AMD Radeon RX 6700 XT: poly.13 at setup defaults | 409 |
 
 ## Loose files
 
