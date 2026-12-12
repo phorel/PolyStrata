@@ -1339,7 +1339,9 @@ struct Session {
                             continue;
                         }
                     }
-                    if (sam_k > 0 && sam_match >= 6 && (sam_match > match || (sam_match == match && sam_k > offered))) {
+                    const int sam_min_override = engine.drafts() ? 8 : 6;
+                    if (sam_k > 0 && sam_match >= sam_min_override &&
+                        (sam_match > match || (sam_match == match && sam_k > offered))) {
                         const int take_k = std::min(sam_k, most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;

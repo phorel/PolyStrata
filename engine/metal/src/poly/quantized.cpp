@@ -411,12 +411,18 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
     uint32_t threads = 32;
     if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
        nr==1 && a.ni>=2048 && (a.ni%2048)==0 && total_outputs<=1024 && is_apple10() && gpu::metal::optimize()) {
-        // On high-core-count Apple10 (64-core M5 Ultra), small Q8_0 matrices (e.g. beta_alpha=64, sh_gu=1024, GR down=256)
-        // saturate DRAM bandwidth with 4-SG split-K _k4 (~645 GB/s vs ~281 GB/s for 1-SG _fast1).
+        // On high-core-count Apple10 (64-core M5 Ultra), small Q8_0 matrices (<= 1024 outputs, e.g. sh_gate/sh_up,
+        // beta_alpha, GR down) saturate DRAM bandwidth with 4-SG split-K _k4.
         kernel="poly_mul_q8_0_k4";
         threads=128;
+    } else if(metal_m5_decode_enabled() && name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 &&
+       groups.y==1 && groups.z==1 && total_outputs>=1024ULL && total_outputs<=2048ULL && a.ni>=512 && gpu::metal::optimize()) {
+        // 1-SG x 2-row zero-barrier fast2 (512..1024 TGs, 2x X reuse + 2x ILP).
+        kernel = "poly_mul_q8_0_fast2";
+        groups.x = fast_grid_x(a,2u,1u);
+        threads = 32u;
     } else if(metal_m5_decode_enabled() && (name=="poly_mul_q8_0" || name=="poly_mul_q6_K") && (a.kind==0 || a.kind==9) && a.rows==1 &&
-       groups.y==1 && groups.z==1 && total_outputs<=2048ULL && a.ni>=1024 && gpu::metal::optimize()) {
+       groups.y==1 && groups.z==1 && total_outputs<=2048ULL && (name=="poly_mul_q8_0" ? a.ni>=512 : a.ni>=1024) && gpu::metal::optimize()) {
         // 1-SG/row (bit-exact with _fast and _fast4 -> preserves native_mmvq_many bit-exact parity) with 1 row/TG
         // to saturate all 64 Apple10 cores on medium projections (wo=2048) with 0 barriers.
         kernel = name + "_fast1";
@@ -514,6 +520,11 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
         if(nt) {
             const std::string kname = std::string("poly_mulr2_") + quant_name(type) + (nt==1 ? "_mma256_32" : "_mma256");
             dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,uint32_t(nt*8),4u),1,1},128u,
+                     {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+            return;
+        }
+        if(m5 && type==8 && uint32_t(a.no)==2048u && (a.ni%256)==0 && a.rows>=5 && a.rows<=8) {
+            dispatch("poly_quantized",source,"poly_mulr2_q8_0_mma256_16",a,s,{fast_grid_x(a,8u,2u),1,1},64u,
                      {a.p,6,true,nullptr,modes,sizes,true},0,fm);
             return;
         }
@@ -693,7 +704,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),0,0};
         const char* kname = (t==13) ? "poly_mul_q5_K_k1_fast" : "poly_mul_q6_K_k1_fast";
         dispatch("poly_quantized",source,kname,q,s,
-                 {uint32_t((uint32_t(no)+15u)/16u),uint32_t(count),1},128u,
+                 {uint32_t((uint32_t(no)+7u)/8u),uint32_t(count),1},128u,
                  {q.p,6,true,q.p[0],modes,sizes,true},0,poly::metal_fast_math_enabled());
         return true;
     }
@@ -853,6 +864,10 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         kernel = std::string("poly_mulr2_") + quant_name(t) + (mma_nt==1 ? "_mma256_32" : "_mma256");
         threads = 128u;
         gx = fast_grid_x(q,uint32_t(mma_nt*8),4u);
+    } else if(m5 && gpu::metal::optimize() && same_x && t==8 && total==2048u && (ni%256)==0 && rows>=5 && rows<=8) {
+        kernel = "poly_mulr2_q8_0_mma256_16";
+        threads = 64u;
+        gx = fast_grid_x(q,8u,2u);
     } else if(m5 && gpu::metal::optimize() && t==8 && total<=2048u && ni>=1024 && rows>=2 && rows<=8) {
         kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
         threads = 128u;
@@ -941,8 +956,8 @@ bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int n
         } else if(grouped && (t==8 || t==12 || t==13 || t==14) && (ni%256)==0) {
             k += "_mma";
             threads = 128u;
-        } else if(!grouped && (t==17 || t==22)) {
-            k = std::string("poly_mul_") + quant_name(t) + "_k1c_gu_swiglu_q8";
+        } else if(t==17 || t==22) {
+            k = std::string("poly_mul_") + quant_name(t) + (grouped ? "_k1gc_gu_swiglu_q8" : "_k1c_gu_swiglu_q8");
         }
     }
     dispatch("poly_quantized",source,k.c_str(),g,s,{uint32_t(n_ff/32),uint32_t(count),1},threads,

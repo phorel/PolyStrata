@@ -70,13 +70,15 @@ protected:
     bool can_fuse_draft() const override;
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    void finish_fused_draft() override;
-    void clear_fused_draft() override;
+#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void finish_fused_draft() override;
+    void clear_fused_draft() override;
     bool tree_verify_supported() const override;
     bool can_tree_verify(int t) const override { return tree_verify_active(t); }
     const PolyTreeSpec* block_tree() const override;
@@ -825,13 +827,6 @@ private:
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
 #if !defined(STRATA_GPU_SYCL)
-    bool ro_verify_en_ = true;
-    int gdn_ro_count_ = 0;
-    int gdn_ro_max_rows_ = 0;
-    float* gdn_ro_buf_ = nullptr;
-    Q4GdnRoLayer* d_gdn_ro_ = nullptr;
-    std::vector<Q4GdnRoLayer> h_gdn_ro_;
-    float* ple_ro_in_ = nullptr;
     bool tree_en_ = false;
     bool tree_force_ = false;
     float tree_temp_ = 1.0f;
@@ -845,6 +840,15 @@ private:
     float* qsa_ro_kraw_ = nullptr;
     int qsa_ro_count_ = 0;
 #endif
+#endif
+#if !defined(STRATA_GPU_SYCL)
+    bool ro_verify_en_ = true;
+    int gdn_ro_count_ = 0;
+    int gdn_ro_max_rows_ = 0;
+    float* gdn_ro_buf_ = nullptr;
+    Q4GdnRoLayer* d_gdn_ro_ = nullptr;
+    std::vector<Q4GdnRoLayer> h_gdn_ro_;
+    float* ple_ro_in_ = nullptr;
 #endif
     bool bells_on_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
     bool full_snaps_ = false;

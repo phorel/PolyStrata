@@ -735,12 +735,22 @@ void Qwen4::load_geometry() {
 #else
     bells_on_ = false;
 #endif
+#if !defined(STRATA_GPU_SYCL)
+    {
+        const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+#if defined(STRATA_GPU_METAL)
+        // On Apple Silicon UMA, inline bf16/f16 state snapshots avoid extra 15 MiB stash write+commit traffic;
+        // keep Metal RO-GDN opt-in via STRATA_POLY_GDN_RO_VERIFY=1.
+        ro_verify_en_ = (rv && rv[0] == '1');
+#else
+        ro_verify_en_ = !(rv && rv[0] == '0');
+#endif
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     {
         const char* mv = std::getenv("STRATA_POLY_MEGA_GRAPH");
         mega_graph_ = mv && mv[0] == '1';
-        const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
-        ro_verify_en_ = !(rv && rv[0] == '0');
 #if !defined(STRATA_USE_HIP)
         const char* tv = std::getenv("STRATA_POLY_TREE");
         tree_force_ = (tv && tv[0] == '1');
@@ -3526,6 +3536,8 @@ void Qwen4::ple(Block& B, int n) {
                                     d_tree_, hc_dim_, ple_conv_k_, ple_dil_, n, st_);
             return;
         }
+#endif
+#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && ple_ro_in_) {
             q4_ple_conv_res_ro(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, ple_ro_in_, r_,
                                hc_dim_, ple_conv_k_, ple_dil_, n, st_);
@@ -3908,6 +3920,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
+#endif
+#if !defined(STRATA_GPU_SYCL)
         if (ro_verify_ && d_gdn_ro_ && S.gdn_ro_idx >= 0) {
             const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
             q4_gdn_decode_fused_ro(qkv_gate_, beta_alpha_, fp(B.conv), S.past,
@@ -7110,7 +7124,7 @@ void Qwen4::on_burst_rollback() {
     dmtp_in_window_out_ = false;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
 bool Qwen4::ro_verify_supported() const {
     if (!ro_verify_en_ || s_dim_ != 128 || n_gdn_slots_ <= 0 || opt_.window <= 1 || opt_.window > 16) return false;
     if (split_ || next_ || pass_ || opt_.batch != 0 || loop_on()) return false;
@@ -7178,6 +7192,7 @@ void Qwen4::alloc_ro_verify() {
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
                  (double) old_snaps / 1048576.0);
 
+#if !defined(STRATA_GPU_METAL)
     // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
     if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
@@ -7237,6 +7252,7 @@ void Qwen4::alloc_ro_verify() {
                          tree_force_ ? ", forced" : ", all-cached");
         }
     }
+#endif
 }
 
 void Qwen4::commit_ro_verify(int n) {
@@ -7247,7 +7263,9 @@ void Qwen4::commit_ro_verify(int n) {
                            nullptr, st_);
     }
 }
+#endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 bool Qwen4::tree_verify_supported() const {
     const bool has_drafter = (df2_ != nullptr && df2_->block_size() >= 3) ||
                              (dmtp_ != nullptr && dmtp_->block_size() >= 4);
