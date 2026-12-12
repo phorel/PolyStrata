@@ -199,6 +199,58 @@ __global__ void gemv_rows_kernel(const W* __restrict__ w1, const W* __restrict__
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// Vectorized 128-bit BF16 multi-row GEMV (8 BF16 weights per thread via uint4 + two float4 x loads).
+__global__ void __launch_bounds__(256)
+gemv_rows_bf16_vec8_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                           const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                           int n_in, int n_out1, int n_out2, int rows) {
+    __shared__ float part[8][GEMV_ROWS];
+    const bool second = int(blockIdx.x) >= n_out1;
+    const int o = second ? int(blockIdx.x) - n_out1 : int(blockIdx.x);
+    const int n_out = second ? n_out2 : n_out1;
+    const int n8 = n_in >> 3;
+    const int tid = int(threadIdx.x);
+    float w0 = 0.f, w1v = 0.f, w2v = 0.f, w3 = 0.f, w4 = 0.f, w5 = 0.f, w6 = 0.f, w7 = 0.f;
+    if (tid < n8) {
+        const uint4 raw = reinterpret_cast<const uint4*>((second ? w2 : w1) + size_t(o) * n_in)[tid];
+        w0 = __uint_as_float(raw.x << 16);
+        w1v = __uint_as_float(raw.x & 0xffff0000u);
+        w2v = __uint_as_float(raw.y << 16);
+        w3 = __uint_as_float(raw.y & 0xffff0000u);
+        w4 = __uint_as_float(raw.z << 16);
+        w5 = __uint_as_float(raw.z & 0xffff0000u);
+        w6 = __uint_as_float(raw.w << 16);
+        w7 = __uint_as_float(raw.w & 0xffff0000u);
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int t = 0; t < rows; ++t) {
+        float acc = 0.0f;
+        if (tid < n8) {
+            const float4* xr = reinterpret_cast<const float4*>(x + size_t(t) * n_in) + (tid << 1);
+            const float4 a = xr[0], b = xr[1];
+            acc = fmaf(w0, a.x, fmaf(w1v, a.y, fmaf(w2v, a.z, fmaf(w3, a.w,
+                  fmaf(w4, b.x, fmaf(w5, b.y, fmaf(w6, b.z, w7 * b.w)))))));
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[warp][t] = acc;
+    }
+    __syncthreads();
+    if (tid < rows) {
+        float s = 0.0f;
+        const int nw = int(blockDim.x) >> 5;
+        for (int k = 0; k < nw; ++k) s += part[k][tid];
+        (second ? y2 : y1)[size_t(tid) * n_out + o] = s;
+    }
+}
+
+inline bool gemv_rows_bf16_vec8_fit(const void* w1, const void* w2, const float* x, int n_in, int rows) {
+    return rows >= 2 && rows <= GEMV_ROWS && n_in >= 256 && n_in <= 2048 && (n_in & 7) == 0 &&
+           (((reinterpret_cast<uintptr_t>(w1) | reinterpret_cast<uintptr_t>(w2) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u);
+}
+#endif
+
 }  // namespace
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
@@ -223,6 +275,16 @@ template<typename W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (gemv_rows_bf16_vec8_fit(w, w, x, n_in, rows)) {
+                const int t8 = ((n_in >> 3) + 31) & ~31;
+                gemv_rows_bf16_vec8_kernel<<<n_out, t8, 0, (cudaStream_t) stream>>>(
+                    w, w, x, y, y, n_in, n_out, 0, rows);
+                return;
+            }
+        }
+#endif
         gemv_rows_kernel<W><<<n_out, threads, 0, (cudaStream_t) stream>>>(w, w, x, y, y, n_in, n_out, 0, rows);
         return;
     }
@@ -3663,10 +3725,17 @@ void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* 
                int n_out2, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     if (gemv_rows_fit(n_in, threads, rows)) {
-        if (type == 1)
+        if (type == 1) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (gemv_rows_bf16_vec8_fit(w1, w2, x, n_in, rows)) {
+                const int t8 = ((n_in >> 3) + 31) & ~31;
+                gemv_rows_bf16_vec8_kernel<<<n_out1 + n_out2, t8, 0, cs(stream)>>>(
+                    (const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+            } else
+#endif
             gemv_rows_kernel<uint16_t><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
                 (const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        else
+        } else
             gemv_rows_kernel<float><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
                 (const float*) w1, (const float*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
