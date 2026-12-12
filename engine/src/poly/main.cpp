@@ -863,14 +863,15 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         if (max_new > 0) {
             const int sam_burst_cap =
-                (omni_tree_on && engine.can_burst_window()) ? std::min(32, engine.max_burst_window()) : most;
+                (omni_tree_on && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
             const int aimd_cap =
                 (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
                 (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
-            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 32}));
+            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 48}));
+            int32_t sam2_buf[8] = {};
             int32_t* const w = w_buf.data();
             int32_t d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
@@ -970,12 +971,16 @@ struct Session {
                 int match = repeats.last_match();
                 int sam_k = 0;
                 int sam_match = 0;
+                int sam2_k = 0;
+                int sam2_match = 0;
                 if (omni_tree_on && room) {
                     const int max_sam = std::max(most - 1, aimd_cap - 1);
-                    sam_k = sam.propose(max_sam, sam_buf.data(), &sam_match);
-                    // High-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition):
-                    // verify up to 16..32 tokens in 1 lossless pass when a >=6-token exact suffix streak holds.
-                    if (sam_match >= 6 && sam_streak >= 1 && aimd_win > most && engine.can_burst_window()) {
+                    sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
+                    // Omni-Tree v2: high-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition).
+                    // Require >=2 full-window streaks when MEGA_GRAPH is active so short coincidental copies stay
+                    // inside captured CUDA Graphs, then ramp 15 (zero-replay RO) -> 32 -> 48 on real copy blocks.
+                    const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
+                    if (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
                         const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
@@ -1031,7 +1036,10 @@ struct Session {
                             r.guessed_right += right + (more ? 0 : 1);
                             if (right == bt - 1 && more) {
                                 ++sam_streak;
-                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? std::max(bt, aimd_win) * 2 : aimd_win + 16);
+                            } else if (right >= most) {
+                                // Partial RO burst still accepted > most tokens: keep streak alive at modest cap
+                                aimd_win = std::max(std::min(15, aimd_cap), std::min(aimd_win, right + 4));
                             } else {
                                 sam_streak = 0;
                                 aimd_win = std::max(most, aimd_win / 2);
@@ -1235,13 +1243,16 @@ struct Session {
                             }
                         }
                     }
-                    // Pillar 2: Omni-Tree Hybrid SAM + Neural Verification (100% lossless).
+                    // Pillar 2 (Omni-Tree v2): Hybrid Multi-Branch SAM1 + SAM2 + Neural Verification (100% lossless).
                     // When ContextSuffixAutomaton has a strong match (sam_match >= 3) alongside a neural draft:
-                    // - If SAM agrees with the neural prefix and extends further, extend the linear chain for free.
-                    // - If SAM diverges from the neural chain, graft the SAM branch at the exact divergence node
-                    //   into a single B<=8 Omni-Tree so ONE lossless target pass verifies both hypotheses.
+                    // - If SAM1 agrees with the neural prefix and extends further, extend the linear chain for free.
+                    // - If SAM1 diverges from the neural chain, graft SAM1 (and optional distinct SAM2) into a single
+                    //   B<=8 Omni-Tree so ONE lossless target pass verifies up to 3 competing hypotheses.
+                    // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
+                    // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
+                    const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
                     if (omni_tree_on && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
-                        active_tree == nullptr && sam_match >= 3 && sam_k >= 2 && use.t >= 2) {
+                        active_tree == nullptr && sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
@@ -1253,10 +1264,15 @@ struct Session {
                             const int cap = std::min(8, most);
                             const int rem_slots = cap - 1 - div;
                             if (rem_slots >= 2) {
-                                // Give SAM branch 2..4 slots (more when match length is longer), rest to neural branch
-                                const int want_sam = std::min({sam_k - div, sam_match >= 5 ? 4 : 3, rem_slots - 1});
-                                const int take_neu = std::min(n_neu - div, rem_slots - want_sam);
-                                const int take_sam = std::min(sam_k - div, rem_slots - take_neu);
+                                // Check if distinct 2nd historical continuation (SAM2) can also be grafted at root (div==0)
+                                const bool can_sam2 = (div == 0 && sam2_match >= 3 && sam2_k >= 2 && rem_slots >= 5 &&
+                                                       sam2_buf[0] != d[0] && sam2_buf[0] != sam_buf[0]);
+                                const int take_sam2 = can_sam2 ? std::min(2, sam2_k) : 0;
+                                const int rem_for_2 = rem_slots - take_sam2;
+                                // Give SAM1 branch 2..4 slots (more when match length is longer), rest to neural branch
+                                const int want_sam = std::min({sam_k - div, sam_match >= 5 ? 4 : 3, rem_for_2 - 1});
+                                const int take_neu = std::min(n_neu - div, rem_for_2 - want_sam);
+                                const int take_sam = std::min(sam_k - div, rem_for_2 - take_neu);
                                 if (take_neu >= 1 && take_sam >= 1) {
                                     int8_t r_par[8] = {};
                                     int32_t r_tok[8] = {};
@@ -1283,6 +1299,13 @@ struct Session {
                                         r_tok[cnt] = sam_buf[(size_t) (div + i)];
                                         r_prob[cnt] = (sam_match >= 5 ? 0.85f : 0.65f) - 0.04f * (float) i;
                                         prev_s = cnt++;
+                                    }
+                                    int prev_s2 = fork_node;
+                                    for (int i = 0; i < take_sam2; ++i) {
+                                        r_par[cnt] = (int8_t) prev_s2;
+                                        r_tok[cnt] = sam2_buf[i];
+                                        r_prob[cnt] = 0.55f - 0.05f * (float) i;
+                                        prev_s2 = cnt++;
                                     }
                                     strata::poly::rebuild_poly_tree_dfs(cnt, r_par, r_tok, r_prob, omni_tree, d, dp);
                                     if (!omni_tree.is_linear && engine.can_tree_verify((int) omni_tree.n)) {
@@ -1311,7 +1334,7 @@ struct Session {
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
                 if (card_picks) {
                     engine.eval_picks();
-                    if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && k == 0 &&
+                    if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
@@ -1429,7 +1452,9 @@ struct Session {
                 if (omni_tree_on && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
-                        aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                        aimd_win = (aimd_win <= most)
+                                       ? std::min(15, aimd_cap)
+                                       : std::min(aimd_cap, aimd_win < 32 ? 32 : aimd_win + 16);
                     } else if (sam_match >= 6 && right < most - 1) {
                         sam_streak = 0;
                         aimd_win = std::max(most, aimd_win / 2);

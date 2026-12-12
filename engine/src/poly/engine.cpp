@@ -4379,7 +4379,7 @@ void Engine::fill_expert_cache() {
             }
             return 320;
         }();
-        reserve_mib_ = std::max(reserve_mib_, wddm_floor);
+        reserve_mib_ = wddm_floor;
     }
 #endif
     size_t reserve = size_t(reserve_mib_) << 20;
@@ -16569,18 +16569,33 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
 
     burst_tok_.assign(tokens, tokens + t);
     burst_n_ = t;
-    if (rec_n_ > 0) {
-        ck(cudaMemcpyAsync(snap_, state_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "burst snap");
-    }
-    const size_t eb = extra_bytes();
-    if (eb > 0) {
-        burst_extra_.resize(eb);
-        save_extra_only(burst_extra_.data());
-    } else {
+    // Zero-replay read-only GDN burst verify when t < kStageRows and ro_verify_active(t) (no snap_ copy or full re-run!).
+    const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
+    burst_ro_verify_ = use_ro_burst;
+    if (use_ro_burst) {
         burst_extra_.clear();
+        ro_verify_ = true;
+    } else {
+        if (rec_n_ > 0) {
+            ck(cudaMemcpyAsync(snap_, state_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "burst snap");
+        }
+        const size_t eb = extra_bytes();
+        if (eb > 0) {
+            burst_extra_.resize(eb);
+            save_extra_only(burst_extra_.data());
+        } else {
+            burst_extra_.clear();
+        }
     }
 
-    run(tokens, t);
+    try {
+        run(tokens, t);
+    } catch (...) {
+        ro_verify_ = false;
+        burst_ro_verify_ = false;
+        throw;
+    }
+    ro_verify_ = false;
 
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
@@ -16620,7 +16635,11 @@ void Engine::burst_keep(int n) {
     full_graph_synced_ = false;
     if (n < 1 || n > burst_n_) throw std::logic_error("burst_keep: n out of range");
     OnCard here(device_, split_);
-    if (n < burst_n_) {
+    if (burst_ro_verify_) {
+        burst_ro_verify_ = false;
+        commit_ro_verify(n);
+        if (n < burst_n_) on_keep_truncate(pos_ + n, n, burst_n_);
+    } else if (n < burst_n_) {
         if (rec_n_ > 0) {
             ck(cudaMemcpyAsync(state_, snap_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "burst restore");

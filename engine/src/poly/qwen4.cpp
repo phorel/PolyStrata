@@ -5554,7 +5554,8 @@ bool Qwen4::ro_verify_active(int t) const {
 
 void Qwen4::alloc_ro_verify() {
     if (!ro_verify_supported() || d_gdn_ro_ != nullptr) return;
-    gdn_ro_max_rows_ = std::min(opt_.window, 16);
+    // Support up to 15 rows (< kStageRows=16) for zero-replay Omni-Tree RO burst verification (+13.4 MiB stash).
+    gdn_ro_max_rows_ = std::max(std::min(opt_.window, 16), 15);
     h_gdn_ro_.clear();
     h_gdn_ro_.reserve((size_t) n_gdn_slots_);
 
