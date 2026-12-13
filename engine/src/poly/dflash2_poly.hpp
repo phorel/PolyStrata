@@ -18,6 +18,8 @@
 // without duplicating the LM head unless an explicit draft vocabulary shortlist is supplied.
 #pragma once
 
+#include "poly_tree.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -44,6 +46,7 @@ public:
         WeightQuant quant = WeightQuant::kAuto;
         bool codebook_q4 = false;     ///< quantize selector codebooks to Q4_0 rows (~183 MiB VRAM saved)
         bool head_q4 = false;         ///< opt-in 4-bit (Q4_0) draft LM head copy (CUDA & HIP; target head untouched)
+        bool head_screen = false;     ///< opt-in universal 2-bit shortlist + exact rescoring head (STRATA_POLY_DRAFT_SCREEN=1)
         int target_n_layer = 0;       ///< if > 0, enforces 0 <= tap < target_n_layer for every tap layer
         int target_n_embd = 0;        ///< if > 0, enforces hidden_size == target_n_embd
         int target_n_vocab = 0;       ///< if > 0, enforces draft vocab <= target_n_vocab
@@ -108,6 +111,14 @@ public:
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
+    /// allocating a duplicate 151.6 MiB table when shared across drafters.
+    void set_shared_screen_table(const void* tbl);
+#else
+    void set_shared_screen_table(const void*) {}
+#endif
+
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 
@@ -169,9 +180,38 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// Opt-in STRATA_POLY_MEGA_GRAPH=1 API: device metadata already written on GPU by verify-tail kernel;
+    /// waits on `verify_ev` + any in-flight early commit on `stream()` and launches the captured mega draft graph
+    /// with zero host round-trip. Call `draft_finish()` (or `draft_discard_inflight()`) afterwards.
+    bool draft_launch_mega(void* verify_ev, std::string& err);
+    void draft_discard_inflight();
+    int32_t* device_meta() const;
+    int32_t epoch_value() const;
+    bool uses_device_embed() const;
+#else
+    bool draft_launch_mega(void*, std::string&) { return false; }
+    void draft_discard_inflight() {}
+    int32_t* device_meta() const { return nullptr; }
+    int32_t epoch_value() const { return 0; }
+    bool uses_device_embed() const { return false; }
+#endif
+
     /// Limit candidate rows evaluated by the LM head / selector (`1..block_size-1`). Drops captured graphs if changed.
     void set_max_drafts(int n);
     int max_drafts() const;
+
+#if !defined(STRATA_GPU_SYCL)
+    /// Opt-in B<=8 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
+    void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4);
+    bool tree_mode() const;
+    /// Mapped pinned PolyTreeSpec populated by the last completed draft() / draft_finish() when tree_mode() is on.
+    const PolyTreeSpec* last_tree() const;
+#else
+    void set_tree_mode(bool, float = 1.0f, float = 0.96f, int = 4) {}
+    bool tree_mode() const { return false; }
+    const PolyTreeSpec* last_tree() const { return nullptr; }
+#endif
 
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);
@@ -183,6 +223,11 @@ public:
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
     bool codebook_q4() const;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool head_screen() const;
+#else
+    bool head_screen() const { return false; }
+#endif
     int device() const;
     uint64_t vram_bytes() const;
     float* landing() const;   ///< fixed device buffer [kMaxRows][n_taps * N] for target layer taps
@@ -212,11 +257,46 @@ public:
     double ms_gpu = 0.0;
     double ms_ctx = 0.0;
     double ms_capture = 0.0;
+    double ms_head = 0.0;
     int64_t rounds = 0;
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Thread-local Leviathan stochastic draw bridge between Session (`main.cpp`) and `DFlash2Drafter` (`dflash2_poly.cu`).
+/// Header-only (`inline`) so Metal/SYCL builds link cleanly without changing `Engine` or `Qwen4` signatures.
+/// When `temperature <= 0.0f` (default), `DFlash2Drafter` takes the 100% byte-identical greedy path.
+struct DFlash2DrawContext {
+    // Request inputs (written by caller before Engine::draft):
+    float temperature = 0.0f;   ///< 0 = greedy argmax; > 0 = sample drafts from top-16 at this draw temperature
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    // Draft outputs (populated by DFlash2Drafter::draft_finish when temperature > 0):
+    bool valid = false;
+    int64_t pos = -1;
+    int32_t anchor = -1;
+    int n_drafts = 0;
+    int top_k = DFlash2Drafter::kTopK;
+    int32_t q_ids[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
+    float q_p[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
+
+    void clear() noexcept {
+        temperature = 0.0f;
+        seed = 0;
+        counter = 0;
+        valid = false;
+        pos = -1;
+        anchor = -1;
+        n_drafts = 0;
+        top_k = DFlash2Drafter::kTopK;
+    }
+};
+
+inline DFlash2DrawContext& dflash2_draw_context() noexcept {
+    thread_local DFlash2DrawContext ctx;
+    return ctx;
+}
 
 }  // namespace strata::poly

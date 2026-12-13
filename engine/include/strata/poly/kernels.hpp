@@ -317,6 +317,10 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#if defined(STRATA_GPU_SYCL)
+/// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
+void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read

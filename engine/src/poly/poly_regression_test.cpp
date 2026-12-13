@@ -12,15 +12,26 @@
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "fattn.hpp"
+#include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,7 +44,47 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace strata::poly {
+struct DraftHeadTestAccess {
+    static bool indexed(const Qwen4& engine) {
+        return engine.mtp_dvocab_ && !engine.mtp_head_sub_ && !engine.mtp_head_q4_;
+    }
+};
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+namespace strata::poly {
+struct WarmPinTestAccess {
+    static bool packed(Engine& engine, int expected) {
+        // The fixed expert cap gives the fixture a deterministic partial placement and disables its follower.
+        // Exercise the production packing and RAM selection for that placement without moving any live slots.
+        if (!engine.warm_pin_.empty() || engine.opt_.expert_swaps != 0) return false;
+        engine.opt_.expert_swaps = 1;
+        engine.init_warm_swaps();
+        engine.opt_.expert_swaps = 0;
+        const auto keep = engine.ram_keep();
+        size_t count = 0, bytes = 0;
+        for (size_t i = 0; i < engine.warm_pin_.size(); ++i) {
+            const uint8_t* p = engine.warm_pin_[i];
+            if (!p) continue;
+            const Layer& L = engine.layers_[i / engine.n_expert_];
+            const size_t e = i % engine.n_expert_;
+            if (L.slot[e] || keep[i] ||
+                std::memcmp(p, L.exp_gate + e * L.gu_stride, L.gu_bytes) ||
+                std::memcmp(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes) ||
+                std::memcmp(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes)) return false;
+            ++count;
+            bytes += (L.gu2() + L.d_bytes + 63) & ~size_t(63);
+        }
+        return count == size_t(expected) && bytes == engine.warm_pin_bytes_ &&
+               (!bytes || bytes + engine.pool_bytes_ <= (size_t(engine.opt_.ram_experts_mib) << 20));
+    }
+};
+}
+#endif
 
 namespace {
 
@@ -532,13 +583,13 @@ void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path) {
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16) {
     constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
     constexpr uint32_t kSDim = 64, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
     constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
-    constexpr uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = 16;
+    const uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
 
     GgufBuilder m;
     m.add_str("general.architecture", "qwen4exp");
@@ -917,7 +968,113 @@ struct TempDir {
 }  // namespace
 
 namespace strata::poly {
+struct ColdLutTestAccess {
+    static bool trim_with_locks(Engine& eng) {
+        if (!eng.cold_lut_file_backed() || !eng.bounded_pinned_) return false;
+        if (eng.pinned_host_ranges_.empty() && !eng.pool_) {
+            // On a low-memory test machine the automatic headroom clamp may select zero.
+            // Exercise the same pin and trim paths with a single tiny synthetic expert.
+            eng.cold_lut_preferred_[0] = 1;
+            eng.pin_cold_buffers();
+        }
+        std::vector<uint8_t> locked;
+        for (int il = 0; il < (int) eng.layers_.size(); ++il) {
+            for (int e = 0; e < eng.n_expert_; ++e) {
+                CpuExpert expert{};
+                if (!eng.attach_cold_lut(il, e, expert)) return false;
+                const uintptr_t p = (uintptr_t) expert.tmac_gate;
+                locked.push_back(std::any_of(eng.pinned_host_ranges_.begin(), eng.pinned_host_ranges_.end(),
+                    [p](const auto& r) { return p >= (uintptr_t) r.first && p - (uintptr_t) r.first < r.second; }));
+            }
+        }
+        std::fprintf(stderr, "cold LUT fixture: %zu experts locked by the OS\n",
+                     (size_t) std::count(locked.begin(), locked.end(), uint8_t(1)));
+        eng.shrink_host_ram();
+        return eng.cold_lut_touched_ == locked;
+    }
+
+    static bool swap_cpu_and_gpu(Engine& eng) {
+        // STRATA_GPU_EXPERTS gives the fixture two slots and normally freezes them.
+        // Re-enable production swaps, and force exactly one cold expert above the threshold.
+        eng.opt_.expert_swaps = 16;
+        eng.freeze_experts_ = false;
+        eng.start_swaps();
+        if (!eng.n_swap_) return false;
+        std::vector<std::pair<int, int>> resident;
+        int incoming_layer = -1, incoming = -1;
+        for (int il = 0; il < (int) eng.layers_.size(); ++il) {
+            const auto& l = eng.layers_[(size_t) il];
+            if (l.trade < 0) continue;
+            for (int e = 0; e < eng.n_expert_; ++e) {
+                if (l.slot[(size_t) e]) {
+                    if (eng.has_cold_lut(il, e)) return false;
+                    resident.emplace_back(il, e);
+                } else if (incoming < 0 && eng.has_cold_lut(il, e)) {
+                    incoming_layer = il;
+                    incoming = e;
+                }
+            }
+        }
+        if (resident.size() != 2 || incoming < 0) return false;
+        eng.recent_[(size_t) incoming_layer * eng.n_expert_ + incoming] = 100.f;
+        eng.follow(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!eng.stats_.swapped_experts && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            eng.follow(0);
+        }
+        if (!eng.stats_.swapped_experts || eng.has_cold_lut(incoming_layer, incoming)) return false;
+        for (auto [il, e] : resident) {
+            CpuExpert expert{};
+            if (eng.attach_cold_lut(il, e, expert)) return expert.tmac_gate && expert.tmac_up && expert.tmac_down;
+        }
+        return false;
+    }
+};
+
 struct StageNextTestAccess {
+    static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
+#ifdef _WIN32
+    static bool check_soft_budget(Engine& e) {
+        if (!e.soft_mmap_ || e.pool_ || e.pool_bytes_ || !e.pool_threads_.empty()) return false;
+        if (e.mapper_.joinable()) e.mapper_.join();
+        // Pick an interior page in a hot and a cold expert. QueryWorkingSetEx only inspects residency.
+        SYSTEM_INFO sys{};
+        GetSystemInfo(&sys);
+        const size_t page = sys.dwPageSize;
+        const uint8_t* pages[2]{};
+        for (size_t il = 0; il < e.layers_.size(); ++il) {
+            const Layer& l = e.layers_[il];
+            if (!l.moe || l.d_bytes < 2 * page) continue;
+            for (size_t ex = 0; ex < (size_t) e.n_expert_; ++ex) {
+                if (l.slot[ex]) continue;
+                if (!e.mapped_expert((int) il, ex)) return false;
+                pages[e.kept_[il * (size_t) e.n_expert_ + ex]] = l.exp_down + ex * l.d_bytes + page;
+            }
+        }
+        if (!pages[0] || !pages[1]) return false;
+        auto resident = [](const uint8_t* p) {
+            PSAPI_WORKING_SET_EX_INFORMATION info{};
+            info.VirtualAddress = (void*) p;
+            return QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)) && info.VirtualAttributes.Valid;
+        };
+        for (const uint8_t* p : pages) (void) *static_cast<const volatile uint8_t*>(p);
+        e.trim();
+        if (resident(pages[0]) || !resident(pages[1])) return false;
+        (void) *static_cast<const volatile uint8_t*>(pages[0]);
+        e.set_host_min_free_bytes(1);
+        e.trim_soft_budget(UINT64_MAX);   // prefill wants more room, but the floor itself is satisfied
+        if (resident(pages[0]) || !resident(pages[1])) return false;
+        const auto kept = e.kept_;
+        e.set_host_min_free_bytes(UINT64_MAX);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const uint8_t* p : pages) (void) *static_cast<const volatile uint8_t*>(p);
+            e.shrink_host_ram();
+            if (resident(pages[0]) || resident(pages[1]) || e.kept_ != kept) return false;
+        }
+        return true;
+    }
+#endif
     static size_t next_pin_bytes(const Engine& e) { return e.next_pin_bytes_; }
     static bool pin_freed(const Engine& e) {
         return e.next_pin_bytes_ == 0 && e.next_pin_[0] == nullptr && e.next_pin_[1] == nullptr;
@@ -961,8 +1118,9 @@ int main() {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
         Options o;
-        expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv,
-               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false");
+        expect(o.batch == 0 && o.kv_format == KvFmt::kFp16 && o.draft && !o.basinkv &&
+               o.dmtp_dir.empty() && o.dmtp_weights.empty() && o.dmtp_full_window == -1 && o.dmtp_conf_cut < 0.f,
+               "Options defaults: batch=0, kv=fp16, draft=true, basinkv=false, dmtp=off");
         bool ok = true;
         try {
             check_options_abi(o, "poly_regression_test");
@@ -1642,6 +1800,27 @@ int main() {
     {
         const fs::path qwen4_path = tmp.path / "qwen4.gguf";
         write_synthetic_qwen4_nvfp4(qwen4_path);
+        const fs::path qwen4_wide_path = tmp.path / "qwen4_wide.gguf";
+        write_synthetic_qwen4_nvfp4(qwen4_wide_path, 512);   // every block of the context is read a step: a rewound conversation's cached blocks are read again
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+        {
+            ScopedEnv cap("STRATA_GPU_EXPERTS", "1"), pin("STRATA_POLY_WARM_PIN_MIB", "1");
+            Options o;
+            o.model = qwen4_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.batch = 2;
+            o.threads = 2;
+            for (int mib : {0, 16}) {
+                o.ram_experts_mib = mib;
+                auto eng = Engine::open(o);
+                expect(WarmPinTestAccess::packed(*eng, mib ? 7 : 0),
+                       mib ? "warm promotions: all packed gate/up/down bytes match the mapped source"
+                           : "warm promotions: a zero host budget disables the pinned subset");
+            }
+        }
+#endif
 
         // Fail-fast: non-Qwen4 models must reject --kv nvfp4 clearly.
         for (const auto& [label, path] : std::vector<std::pair<const char*, fs::path>>{
@@ -1883,6 +2062,64 @@ int main() {
                 }
                 expect(stream_ok, "NVFP4 KV: Qwen4 --kv-resident 24 ring streaming matches resident logits");
 
+                // --kv-resident 24, each KV format: the cells gathered on the card (a read's gather once a layer and call, a token's
+                // gather into rows of its own, the cache of older cells) match the resident cache, also after a rewind
+                // (load_state + load_rows) that rewrites cells the cache of older cells held, continued through eval()
+                // rather than read().
+                {
+                    // 20 tokens decoded past 70 put cells from 40 on behind the ring (90 - 24) into the cache of older
+                    // cells; alt runs past the ring from the rewind (40 + 40 > 40 + 24), so those cells, rewritten,
+                    // are behind it again: a cache the rewind left in place would give the old ones
+                    std::vector<int32_t> long_p(70), alt(40), dec2(20);
+                    for (int i = 0; i < 70; ++i) long_p[(size_t) i] = (i * 11 + 5) % 64;
+                    for (int i = 0; i < 40; ++i) alt[(size_t) i] = (i * 13 + 7) % 64;
+                    for (int i = 0; i < 20; ++i) dec2[(size_t) i] = (i * 17 + 3) % 64;
+                    const int n_after = 6;
+                    auto scenario = [&](KvFmt fmt, int resident, std::vector<float>& mid, std::vector<float>& end) {
+                        Options o = make_q4_opts(fmt, 0, resident, false);
+                        o.kv_grow = true;   // --kv-resident streams only a growing cache (Engine drops it otherwise)
+                        auto eng = Engine::open(o);
+                        if (!eng->read(long_p.data(), 40)) return false;
+                        std::vector<uint8_t> rows((size_t) 40 * eng->row_bytes()), st(eng->state_bytes());
+                        eng->save_rows(0, 40, rows.data());
+                        eng->save_state(st.data());
+                        if (!eng->read(long_p.data() + 40, 30)) return false;
+                        for (int32_t tok : dec2) eng->eval(&tok, 1, true);
+                        mid.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                        eng->load_state(st.data(), 40);
+                        eng->load_rows(rows.data(), 0, 40, 0, 40);
+                        eng->eval(alt.data(), (int) alt.size(), false);
+                        for (int i = 0; i < n_after; ++i) eng->eval(&dec2[(size_t) i], 1, true);
+                        end.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                        return eng->pos() == 40 + (int64_t) alt.size() + n_after;
+                    };
+                    auto maxdiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+                        double md = a.size() == b.size() && !a.empty() ? 0.0 : INFINITY;
+                        for (size_t v = 0; v < a.size() && v < b.size(); ++v)
+                            md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                        return md;
+                    };
+                    const std::pair<KvFmt, const char*> fmts[] = {
+                        {KvFmt::kQ8_0, "Q8_0"}, {KvFmt::kQ4_0, "Q4_0"}, {KvFmt::kFp16, "FP16"}, {KvFmt::kNvfp4, "NVFP4"}};
+                    for (const auto& [fmt, name] : fmts) {
+                        std::vector<float> rm, re, gm, ge;
+                        bool ran = false;
+                        double d_m = INFINITY, d_e = INFINITY;
+                        try {
+                            ran = scenario(fmt, 0, rm, re) && scenario(fmt, 24, gm, ge);
+                            d_m = maxdiff(rm, gm), d_e = maxdiff(re, ge);
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "  Qwen4 %s --kv-resident 24 QSA gather failed: %s\n", name, e.what());
+                        }
+                        std::fprintf(stderr, "  %s QSA gather vs resident: %.3e / %.3e\n", name, d_m, d_e);
+                        // the gathered cells are the resident cache's bytes in the same order, through the same
+                        // attend kernel: bit-exact
+                        const std::string what = std::string(name) + " KV: Qwen4 --kv-resident 24 QSA gather on the "
+                                                 "card matches resident logits bit-exact, also after a rewind through eval()";
+                        expect(ran && d_m == 0.0 && d_e == 0.0, what.c_str());
+                    }
+                }
+
                 // Default-off (--kv fp16) path remains deterministic and unaffected
                 bool fp16_ok = false;
                 try {
@@ -1899,6 +2136,229 @@ int main() {
                     std::fprintf(stderr, "  Qwen4 default FP16 check failed: %s\n", e.what());
                 }
                 expect(fp16_ok, "NVFP4 KV: default-off (--kv fp16) path stays bit-exact deterministic");
+            }
+
+            // 8c. Synthetic Qwen4 with the attention cache in RAM (--kv-resident --kv-block-cache [--kv-block-stage-above]) against the
+            //     resident q8_0 cache.  Staged: the logits are the resident cache's bit for bit before and after the cut, across a
+            //     promote and across a reset.  Not staged (the prompt is read through the cut cache): the usual tolerance.
+            {
+                constexpr int kRing = 128, kCache = 32, kBypass = 16;
+                struct HkFmt { KvFmt fmt; const char* name; };
+                auto make_hk_opts = [&](bool cache, int stage_above, KvFmt fmt) {
+                    Options o;
+                    o.model = qwen4_path.string();
+                    o.max_context = 512;
+                    o.prompt_batch = 64;
+                    o.graphs = true;
+                    o.kv_grow = true;
+                    o.kv_format = fmt;
+                    if (cache) {
+                        o.kv_resident = kRing + 4 * (kCache + kBypass);
+                        o.kv_block_cache = kCache;
+                        o.kv_block_bypass = kBypass;
+                        o.kv_stage_above = stage_above;
+                    }
+                    return o;
+                };
+                // (a call takes at most prompt_batch tokens: a prompt goes in in pieces, the last one asking for the logits)
+                const auto feed = [](Engine& e, const int32_t* ids, int n) {
+                    for (int off = 0; off < n; off += 64) e.eval(ids + off, std::min(64, n - off), off + 64 >= n);
+                };
+                std::vector<int32_t> long_prompt(300);
+                for (int i = 0; i < 300; ++i) long_prompt[(size_t) i] = (i * 7 + 3) % 64;
+                std::vector<int32_t> dec(12);
+                for (int i = 0; i < 12; ++i) dec[(size_t) i] = (i * 13 + 5) % 64;
+                const auto maxdiff = [](const float* a, const std::vector<float>& b) {
+                    double md = 0.0;
+                    for (size_t v = 0; v < b.size(); ++v) md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                    return md;
+                };
+                // Bit for bit is checked with the default-on fused attention kernel (STRATA_QSA_V3) off, the way the other parity
+                // checks roll the default-on switches back: the plain path's fused gate and quantize epilogue rounds differently
+                // from the cut path's (separate) gate, which is a property of that switch, not of the cache (qwen4_test's
+                // hk_translate_bits checks the cache's kernels against the same kernels with the switch on).
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                q4_qsa_v3_override(0);
+#endif
+                for (const HkFmt& F : {HkFmt{KvFmt::kQ8_0, "q8_0"}, HkFmt{KvFmt::kFp16, "fp16"}, HkFmt{KvFmt::kNvfp4, "nvfp4"}, HkFmt{KvFmt::kQ4_0, "q4_0"}}) {
+                const std::string P = std::string("Host-KV cache (") + F.name + "): ";
+                std::vector<float> ref_prompt, ref_5, ref_12;
+                bool ref_ok = false;
+                try {
+                    auto eng = Engine::open(make_hk_opts(false, 0, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    ref_prompt.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    for (int i = 0; i < 12; ++i) {
+                        eng->eval(&dec[(size_t) i], 1, true);
+                        if (i == 4) ref_5.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    }
+                    ref_12.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    ref_ok = !ref_12.empty() && std::isfinite(ref_12[0]) && std::isfinite(ref_prompt[0]);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 resident reference failed: %s\n", e.what());
+                }
+                expect(ref_ok, (P + "Qwen4 resident reference runs (300-token prompt past 19 tokens of QSA, 12 decodes)").c_str());
+
+                bool whole_ok = false, cut_ok = false, ring_ok = false, promote_ok = false, reset_ok = false, recut_ok = false;
+                double d_whole = -1, d_ring = -1, d_promote = -1, d_reset = -1, d_recut = -1;
+                try {
+                    auto eng = Engine::open(make_hk_opts(true, 100, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    d_whole = maxdiff(eng->logits(), ref_prompt);
+                    whole_ok = d_whole <= 1e-6 && !eng->kv_demoted();   // below the cut the plain path: the same logits
+                    eng->demote_kv();
+                    cut_ok = eng->kv_demoted();                          // 300 tokens >= 100: cut (the ring is 128: cold cells exist)
+                    for (int i = 0; i < 5; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_ring = maxdiff(eng->logits(), ref_5);
+                    ring_ok = d_ring <= 1e-6;                            // decoding through the ring and the block cache, in graphs
+                    eng->promote_kv();
+                    promote_ok = !eng->kv_demoted();
+                    for (int i = 5; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_promote = maxdiff(eng->logits(), ref_12);
+                    promote_ok = promote_ok && d_promote <= 1e-6;        // the cache whole again from the pinned rows
+                    eng->reset();                                        // a new conversation
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    d_reset = maxdiff(eng->logits(), ref_prompt);
+                    reset_ok = d_reset <= 1e-6 && !eng->kv_demoted();
+                    eng->demote_kv();
+                    for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_recut = maxdiff(eng->logits(), ref_12);
+                    recut_ok = eng->kv_demoted() && d_recut <= 1e-6;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above failed: %s\n", e.what());
+                }
+                expect(whole_ok, (P + "--kv-block-stage-above reads a prompt with the cache whole: the resident cache's logits").c_str());
+                expect(cut_ok, (P + "--kv-block-stage-above cuts the cache once the prompt has ended at N tokens or more").c_str());
+                expect(ring_ok, (P + "decoding on the ring and the block cache (graphs) gives the resident cache's logits bit for bit").c_str());
+                expect(promote_ok, (P + "promote_kv() maps the cache whole again from the pinned rows: the same logits").c_str());
+                expect(reset_ok, (P + "a new conversation reads its prompt with the cache whole again").c_str());
+                expect(recut_ok, (P + "cut again after a reset: the same logits as the resident cache").c_str());
+                if (!(whole_ok && ring_ok && promote_ok && reset_ok && recut_ok))
+                    std::fprintf(stderr, "  max |dlogit|: prompt %g, ring %g, promote %g, reset %g, recut %g\n", d_whole, d_ring, d_promote, d_reset, d_recut);
+
+                // Not staged: the prompt is read through the cut cache (the gather path), so the arithmetic of its attention differs a
+                // little; the decodes that follow run on the block cache.
+                bool cold_ok = false;
+                double d_cold = -1;
+                try {
+                    auto eng = Engine::open(make_hk_opts(true, 0, F.fmt));
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                    d_cold = maxdiff(eng->logits(), ref_12);
+                    cold_ok = std::isfinite(d_cold) && d_cold < 1e-3;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-cache (not staged) failed: %s\n", e.what());
+                }
+                expect(cold_ok, (P + "--kv-block-cache without staging matches the resident cache's logits within 1e-3").c_str());
+                if (!cold_ok) std::fprintf(stderr, "  max |dlogit| %g\n", d_cold);
+
+                if (F.fmt == KvFmt::kQ8_0) {
+                // Refused combinations
+                bool fmt_refused = false, nocache_stage_ok = false;
+                try {
+                    Engine::open(make_hk_opts(true, 100, KvFmt::kInt8));
+                } catch (const std::exception&) { fmt_refused = true; }
+                try {   // --kv-block-stage-above without a block cache is a plain run
+                    Options o = make_hk_opts(false, 0, F.fmt);
+                    o.kv_stage_above = 100;
+                    auto eng = Engine::open(o);
+                    feed(*eng, long_prompt.data(), (int) long_prompt.size());
+                    eng->demote_kv();
+                    nocache_stage_ok = !eng->kv_demoted() && maxdiff(eng->logits(), ref_prompt) <= 1e-6;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above without a cache failed: %s\n", e.what());
+                }
+                expect(fmt_refused, (P + "--kv-block-cache with --kv int8 is refused").c_str());
+                expect(nocache_stage_ok, (P + "--kv-block-stage-above without --kv-block-cache changes nothing").c_str());
+
+                }
+
+                // A ring rebuilt at the cut in several chunks: 3,000 tokens in a 2,048-row ring leave the position off the ring's
+                // start, so the rows of the pinned cache come back in two pieces (1,096 and 952 rows) through the one Q4_0 stage
+                // buffer of a Q4_0 cache.  (Found with real weights: a 6K prompt in a 4,096-row ring gave other tokens than the
+                // resident cache because the second copy overwrote the stage before the first piece was converted.)
+                {
+                    bool chunks_ok = false;
+                    double d_chunks = -1;
+                    try {
+                        constexpr int kBigRing = 2048, kBigPrompt = 3000;
+                        std::vector<int32_t> big(kBigPrompt);
+                        for (int i = 0; i < kBigPrompt; ++i) big[(size_t) i] = (i * 7 + 3) % 64;
+                        const auto big_opts = [&](bool cache) {
+                            Options o = make_hk_opts(cache, 100, F.fmt);
+                            o.max_context = 4096;
+                            if (cache) o.kv_resident = kBigRing + 4 * (kCache + kBypass);
+                            return o;
+                        };
+                        std::vector<float> want;
+                        {
+                            auto ref = Engine::open(big_opts(false));
+                            feed(*ref, big.data(), kBigPrompt);
+                            for (int i = 0; i < 12; ++i) ref->eval(&dec[(size_t) i], 1, true);
+                            want.assign(ref->logits(), ref->logits() + ref->n_vocab());
+                        }
+                        auto eng = Engine::open(big_opts(true));
+                        feed(*eng, big.data(), kBigPrompt);
+                        eng->demote_kv();
+                        for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                        d_chunks = maxdiff(eng->logits(), want);
+                        chunks_ok = eng->kv_demoted() && d_chunks <= 1e-6;
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  Qwen4 host-KV multi-chunk ring rebuild failed: %s\n", e.what());
+                    }
+                    expect(chunks_ok, (P + "a ring rebuilt at the cut in several chunks (3,000 tokens, 2,048-row ring) gives the resident cache's logits").c_str());
+                    if (!chunks_ok) std::fprintf(stderr, "  multi-chunk ring: max |dlogit| %g\n", d_chunks);
+                }
+
+                // A conversation rewound with load_state() (no rows loaded: the new tokens overwrite the cells) must not read a block that
+                // was cached before the rewind.  Both engines do the same: read 24 tokens, decode 280 (cells 24..239 go cold and blocks of
+                // them are cached), rewind to 24, decode 280 other tokens (every cell after 24 changes), decode 60 more (the rewritten
+                // cells are cold again and are read through the cache).
+                const auto rewind_run = [&](bool cache) {
+                    Options ro = make_hk_opts(cache, 10, F.fmt);
+                    ro.model = qwen4_wide_path.string();
+                    ro.max_context = 1024;
+                    if (cache) {   // room for the blocks of a whole step (up to ~90 cold ones) in the cache and its bypass
+                        ro.kv_block_cache = 128;
+                        ro.kv_block_bypass = 32;
+                        ro.kv_resident = kRing + 4 * (128 + 32);
+                    }
+                    auto eng = Engine::open(ro);
+                    feed(*eng, long_prompt.data(), 24);
+                    if (cache) eng->demote_kv();
+                    std::vector<uint8_t> snap(eng->state_bytes());
+                    eng->save_state(snap.data());
+                    for (int i = 0; i < 280; ++i) {
+                        const int32_t t = (i * 13 + 5) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    eng->load_state(snap.data(), 24);
+                    for (int i = 0; i < 280; ++i) {
+                        const int32_t t = (i * 17 + 9 + i / 7) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    for (int i = 0; i < 60; ++i) {
+                        const int32_t t = (i * 11 + 2) % 64;
+                        eng->eval(&t, 1, true);
+                    }
+                    return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
+                };
+                bool rewind_ok = false;
+                double d_rewind = -1;
+                try {
+                    const std::vector<float> a = rewind_run(false);
+                    const std::vector<float> b = rewind_run(true);
+                    d_rewind = maxdiff(b.data(), a);
+                    rewind_ok = !a.empty() && std::isfinite(a[0]) && d_rewind <= 1e-4;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  Qwen4 host-KV rewind failed: %s\n", e.what());
+                }
+                expect(rewind_ok, (P + "a conversation rewound with load_state() gives the resident cache's logits").c_str());
+                if (!rewind_ok) std::fprintf(stderr, "  rewind: max |dlogit| %g\n", d_rewind);
+                }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                q4_qsa_v3_override(-1);
+#endif
             }
         }
     }
@@ -1937,6 +2397,73 @@ int main() {
         ScopedEnv e_h2("STRATA_QWEN4_DRAFT_HEAD2", nullptr);
         ScopedEnv e_dv("STRATA_POLY_DF2_VOCAB", nullptr);
 
+        // Exercise the real load and CPU dispatch with a zero, unlocked RAM budget and embedded MTP.
+        {
+            Options o = base_q4_opts();
+            o.gpu_experts = false;
+            o.expert_swaps = 16;
+            o.batch = 2;
+            o.batch_mtp = true;
+            o.cold_q2_lut = true;
+            o.ram_experts_mib = 0;
+            o.cold_lut_cache = "off";
+            expect(!Engine::open(o)->cold_lut_active(), "zero unlocked budget allocates no heap LUT");
+            o.cold_lut_cache = q4_path.string(); // cannot replace a GGUF, exercise automatic heap fallback
+            expect(!Engine::open(o)->cold_lut_active(), "cache failure also observes the zero unlocked heap budget");
+
+            o.cold_lut_cache = (tmp.path / "q4.tmaclut").string();
+            std::vector<float> expected;
+            for (int run = 0; run < 3; ++run) {
+                if (run == 1) o.ram_experts_mib = 1;
+                if (run == 2) o.cold_lut_cache = "off";
+                auto eng = Engine::open(o);
+                expect(eng->cold_lut_active() && eng->cold_lut_experts() == eng->total_experts(),
+                       "all trunk and MTP CPU experts have a LUT");
+                expect(eng->cold_lut_file_backed() == (run != 2), "requested LUT backing");
+                if (run == 1) expect(eng->cold_lut_repack_s() == 0., "changed working-set budget hits same cache");
+                const int32_t toks[] = {1, 2};
+                eng->eval(toks, 2, true);
+                std::vector<float> result(eng->logits(), eng->logits() + eng->n_vocab());
+                const int seqs[] = {1, 2};
+                const int32_t feed[] = {2, 3};
+                for (int seq : seqs) {
+                    eng->bind(seq);
+                    eng->eval(toks, 1, false);
+                }
+                eng->bind(0);
+                expect(eng->steps_guesses(), "batch MTP is active with cold LUTs");
+                int32_t guesses[2];
+                eng->draft_many(seqs, feed, 2, guesses);
+                eng->step(seqs, feed, 2, guesses);
+                for (int row : {0, 2})
+                    result.insert(result.end(), eng->logits_of(row), eng->logits_of(row) + eng->n_vocab());
+                const int accepted[] = {2, 1};
+                eng->keep_step(accepted);
+                if (!run) expected = result;
+                else expect(result == expected, "mapped, reloaded and heap LUTs produce identical logits");
+                expect(eng->stats().tmac_cpu_experts > 0, "CPU dispatch used packed weights");
+                if (!run) {
+                    eng->shrink_host_ram(); // also retire any staging buffers
+                    expect(eng->shrink_host_ram(1) == 0, "idle mapped experts are advised only once");
+                    eng->eval(toks, 1, true);
+                    expect(eng->shrink_host_ram(1) > 0, "used unlocked mapped LUT pages can be released again");
+                }
+            }
+            o.cold_lut_cache = (tmp.path / "q4.tmaclut").string();
+            o.lock_experts = true;
+            expect(ColdLutTestAccess::trim_with_locks(*Engine::open(o)),
+                   "pressure preserves the mapped experts actually locked by the OS");
+            o.lock_experts = false;
+            ScopedEnv two_slots("STRATA_GPU_EXPERTS", "2");
+            o.gpu_experts = true;
+            o.draft = false;
+            o.ram_experts_mib = 0;
+            auto eng = Engine::open(o);
+            expect(eng->cold_lut_file_backed() && eng->cold_lut_repack_s() == 0.,
+                   "changing GPU placement and disabling embedded MTP reuses the full cache");
+            expect(ColdLutTestAccess::swap_cpu_and_gpu(*eng), "a completed swap moves the outgoing expert onto its mapped LUT");
+        }
+
         // Baseline: --no-draft and default-OFF MTP must produce bit-exact identical target eval logits
         std::vector<float> base_logits;
         int32_t base_pick = -1;
@@ -1969,6 +2496,10 @@ int main() {
             Options o = base_q4_opts();
             o.draft_vocab_file = vocab_cur.string();
             auto eng = Engine::open(o);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            expect(DraftHeadTestAccess::indexed(static_cast<const Qwen4&>(*eng)),
+                   "CUDA curated MTP allocates only the vocabulary index");
+#endif
             const int32_t toks[2] = {1, 2};
             eng->eval(toks, 2, true);
             const bool exact = std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0;
@@ -2493,6 +3024,254 @@ int main() {
                           "#496: reject --ple-gguf on non-qwen4exp model");
     }
 
+    // ---- Qwen4 --batch-mtp: full GDN + PLE + QSA + 4-stream MTP multi-slot speculative decoding ----
+    {
+        constexpr uint32_t kTrunk = 2, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 256, kFfSh = 256;
+        constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+        constexpr uint32_t kSDim = 128, kKHeads = 1, kVHeads = 2, kDInner = 256, kConv = 4;
+        constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner;
+        constexpr uint32_t kIdxHeads = 2, kIdxDim = 128, kIdxTopK = 8;
+        constexpr uint32_t kPleNgram = 3, kPlePerGram = 2, kPleConvK = 4, kPleHeadDim = 64, kPleRows = 64;
+
+        const fs::path q4_bmtp_path = tmp.path / "qwen4_full_batch_mtp.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 4u, 0u});
+            m.add_u32("qwen4exp.attention.indexer.head_count", kIdxHeads);
+            m.add_u32("qwen4exp.attention.indexer.key_length", kIdxDim);
+            m.add_u32("qwen4exp.attention.indexer.top_k", kIdxTopK);
+            m.add_u32_arr("qwen4exp.ple.layers", {1u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 9100;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 1) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.2f);
+                    m.add_q8_0_tensor(p + "indexer.q_proj.weight", {kEmbd, kIdxHeads * kIdxDim}, ++seed);
+                    m.add_q8_0_tensor(p + "indexer.k_proj.weight", {kEmbd, kIdxDim}, ++seed);
+                    m.add_f32_tensor(p + "indexer.q_norm.weight", {kIdxDim}, 1.0f);
+                    m.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
+                }
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.15f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.4f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.02f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.02f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            m.add_q8_0_tensor(mp + "nextn.eh_proj.weight", {2 * kEmbd, kEmbd}, ++seed);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hc_head_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.write(q4_bmtp_path);
+        }
+
+        // Gating: default OFF, --no-draft OFF, --batch > 0 + --batch-mtp ON
+        {
+            Options o;
+            o.model = q4_bmtp_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.batch = 2;
+            auto e_off = Engine::open(o);
+            expect(!e_off->steps_guesses(), "qwen4 batch-mtp: steps_guesses() is false when --batch-mtp is off");
+            o.batch_mtp = true;
+            o.draft = false;
+            auto e_nodraft = Engine::open(o);
+            expect(!e_nodraft->steps_guesses(), "qwen4 batch-mtp: steps_guesses() is false with --no-draft");
+        }
+
+        const std::vector<int32_t> prompt_a = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43};         // 11 > idx_top_k=8
+        const std::vector<int32_t> prompt_b = {5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53}; // 13 > idx_top_k=8
+        constexpr int kWant = 8;
+
+        for (KvFmt kv_fmt : {KvFmt::kFp16, KvFmt::kQ8_0}) {
+            auto solo_run = [&](const std::vector<int32_t>& pr, std::vector<int32_t>& out_toks,
+                                std::vector<int32_t>& out_drafts) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.kv_format = kv_fmt;
+                auto eng = Engine::open(o);
+                eng->eval(pr.data(), (int) pr.size(), true);
+                out_toks.clear();
+                out_drafts.clear();
+                int32_t next = most_likely(eng->logits(), eng->n_vocab());
+                out_toks.push_back(next);
+                for (int i = 1; i < kWant; ++i) {
+                    float prob = 0.f;
+                    out_drafts.push_back(eng->draft(next, 0, &prob));
+                    eng->eval(&next, 1, true);
+                    next = most_likely(eng->logits(), eng->n_vocab());
+                    out_toks.push_back(next);
+                }
+            };
+
+            std::vector<int32_t> ref_a, ref_b, draft_a, draft_b;
+            solo_run(prompt_a, ref_a, draft_a);
+            solo_run(prompt_b, ref_b, draft_b);
+
+            for (bool use_graphs : {false, true}) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = use_graphs;
+                o.kv_grow = false;
+                o.kv_format = kv_fmt;
+                o.batch = 2;
+                o.batch_mtp = true;
+                auto eng = Engine::open(o);
+                expect(eng->steps_guesses(), "qwen4 batch-mtp: steps_guesses() active");
+
+                std::vector<int32_t> got_a, got_b;
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                got_a.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 1);
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                got_b.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 2);
+
+                int round = 0;
+                bool first_draft_exact = false;
+                bool post_mixed_draft_exact = false;
+                while ((int) got_a.size() < kWant || (int) got_b.size() < kWant) {
+                    const int seqs[2] = {1, 2};
+                    const int32_t feed[2] = {got_a.back(), got_b.back()};
+                    int32_t g[2] = {-1, -1};
+                    eng->draft_many(seqs, feed, 2, g);
+                    if (round == 0) {
+                        first_draft_exact = (g[0] == draft_a[0] && g[1] == draft_b[0]);
+                    }
+                    // Exercise natural draft_many guesses, forced mixed accept/reject ({2,1}, {1,2}), and {1,1}/{2,2}.
+                    if (round == 1) {
+                        g[0] = ((int) got_a.size() < kWant) ? ref_a[got_a.size()] : g[0];
+                        g[1] = (ref_b[std::min<size_t>(got_b.size(), ref_b.size() - 1)] + 1) % (int32_t) kVocab;
+                    } else if (round == 2) {
+                        g[0] = (ref_a[std::min<size_t>(got_a.size(), ref_a.size() - 1)] + 1) % (int32_t) kVocab;
+                        g[1] = ((int) got_b.size() < kWant) ? ref_b[got_b.size()] : g[1];
+                    } else if (round == 3 && (int) got_a.size() - 1 < (int) draft_a.size() &&
+                               (int) got_b.size() - 1 < (int) draft_b.size()) {
+                        post_mixed_draft_exact =
+                            (g[0] == draft_a[got_a.size() - 1] && g[1] == draft_b[got_b.size() - 1]);
+                    }
+                    if (use_graphs) eng->step_picks();
+                    eng->step(seqs, feed, 2, g);
+                    int kept[2] = {1, 1};
+                    int row = 0;
+                    for (int s = 0; s < 2; ++s) {
+                        std::vector<int32_t>& got = (s == 0) ? got_a : got_b;
+                        const int32_t p0 = eng->picked(row);
+                        if ((int) got.size() < kWant) got.push_back(p0);
+                        if (g[s] >= 0 && p0 == g[s] && (int) got.size() < kWant) {
+                            const int32_t p1 = eng->picked(row + 1);
+                            got.push_back(p1);
+                            kept[s] = 2;
+                        }
+                        row += (g[s] >= 0) ? 2 : 1;
+                    }
+                    eng->keep_step(kept);
+                    ++round;
+                }
+                got_a.resize(kWant);
+                got_b.resize(kWant);
+                const std::string tag = std::string("qwen4 batch-mtp (") +
+                                        (kv_fmt == KvFmt::kQ8_0 ? "q8_0" : "fp16") +
+                                        (use_graphs ? ", graphs" : ", eager") + ")";
+                expect(first_draft_exact, (tag + ": initial draft_many matches solo draft()").c_str());
+                expect(post_mixed_draft_exact,
+                       (tag + ": draft_many after mixed accept/reject rollbacks matches solo draft()").c_str());
+                expect(got_a == ref_a && got_b == ref_b,
+                       (tag + ": both concurrent slots match solo greedy generation bit-for-bit").c_str());
+            }
+        }
+    }
+
     // 11. PR #557: opt-in --basinkv-qsa (multi-layer QSA trunk selection, blk.40 MTP draft guard,
     //     short-context parity, long-context multi-layer async decode, and conversation-cache save/load roundtrip).
 #if !defined(STRATA_GPU_METAL)
@@ -2990,11 +3769,29 @@ int main() {
                 expect(d8 < 1e-4f,
                        "P2-B bell: Qwen4 n=8 multi-row doorbell matches baseline across graph replay");
             }
-            // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (pool_ wait) exact parity
+            // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (soft-mmap on Windows + pool_ fallback)
             {
+#ifdef _WIN32
+                {
+                    ScopedEnv mapped("STRATA_COLD_POOL", nullptr);
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    auto soft = Engine::open(make_bell_opts(1, -1, true));
+                    expect(StageNextTestAccess::check_soft_budget(*soft),
+                           "Windows mapped cold tail trims before hot pages and can trim refaulted pages again");
+                    std::vector<float> s1, s2, s8;
+                    run_suite(*soft, s1, s2, s8);
+                    expect(max_abs_diff(ref1, s1) < 1e-4f && max_abs_diff(ref2, s2) < 1e-4f &&
+                               max_abs_diff(ref8, s8) < 1e-4f,
+                           "Windows soft-mmap (--ram-experts-mib 1) matches baseline");
+                }
+#endif
+                ScopedEnv pool("STRATA_COLD_POOL", "1");
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
                 auto e = Engine::open(make_bell_opts(1, -1, true));
+                const size_t readers = StageNextTestAccess::cold_pool_readers(*e);
+                expect(readers >= 2 && readers <= 4, "bounded cold read pool starts two to four readers");
                 std::vector<float> p1, p2, p8;
                 run_suite(*e, p1, p2, p8);
                 expect(max_abs_diff(ref1, p1) < 1e-4f && max_abs_diff(ref2, p2) < 1e-4f &&
@@ -3003,6 +3800,7 @@ int main() {
             }
             // 13c. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 + --defer-rank 1 vs non-bell defer
             {
+                ScopedEnv pool("STRATA_COLD_POOL", "1");
                 std::vector<float> dref1, dref2, dref8;
                 {
                     ScopedEnv e1("STRATA_QWEN4_BELL", "0");
@@ -3018,6 +3816,26 @@ int main() {
                 expect(max_abs_diff(dref1, dp1) < 1e-4f && max_abs_diff(dref2, dp2) < 1e-4f &&
                            max_abs_diff(dref8, dp8) < 1e-4f,
                        "P2-B bell: Qwen4 doorbell + pool_ + --defer-rank 1 matches non-bell defer baseline");
+            }
+            // 13d. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --defer-rank 0 vs non-bell --defer-rank 0
+            {
+                std::vector<float> d0ref1, d0ref2, d0ref8;
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "0");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
+                    auto e = Engine::open(make_bell_opts(-1, 0, true));
+                    run_suite(*e, d0ref1, d0ref2, d0ref8);
+                }
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                auto e = Engine::open(make_bell_opts(1, 0, true));
+                std::vector<float> d0p1, d0p2, d0p8;
+                run_suite(*e, d0p1, d0p2, d0p8);
+                expect(max_abs_diff(d0ref1, d0p1) < 1e-4f && max_abs_diff(d0ref2, d0p2) < 1e-4f &&
+                           max_abs_diff(d0ref8, d0p8) < 1e-4f &&
+                           argmax(d0ref1) == argmax(d0p1) && argmax(d0ref2) == argmax(d0p2) &&
+                           argmax(d0ref8) == argmax(d0p8),
+                       "P2-B bell: Qwen4 doorbell + pool_ + --defer-rank 0 (gr_inj_def_) matches non-bell defer");
             }
             // 13d. STRATA_POLY_TRIM_STACK=1 + STRATA_POLY_PASS_GRAPHS=2 + STRATA_POLY_ASYNC_RETURN=1
             {
@@ -4288,6 +5106,98 @@ int main() {
                 std::fprintf(stderr, "  Inkling2 right-sized prompt lending test threw: %s\n", e.what());
             }
             expect(ok, "Inkling 2 right-sized prompt_map_ bucket lending (256 -> 512 rows + lend_prompt) succeeds");
+        }
+        // 14e. PR #611 / --vram-pool resize_cache(): raising reserve physically releases pool handles and lowering
+        //      reserve back to -1 reclaims them; and #614 vram_physical_reader() does not leak across engines.
+        {
+            bool pool_resize_ok = false;
+            bool phys_no_leak_ok = false;
+            try {
+                // Part A: --vram-pool physical release + reclaim via resize_cache().
+                {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 256;
+                    o.prompt_batch = 256;
+                    o.graphs = false;
+                    o.kv_grow = true;
+                    o.vram_pool = true;
+                    o.vram_reserve_mib = 256;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+
+                    auto eng = Engine::open(o);
+                    const size_t pool_init = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                    const int64_t free_init = eng->vram_free_mib();
+                    if (pool_init >= (size_t(256) << 20)) {
+                        // Ask for 256 MiB more free VRAM than currently free -> must physically release handles.
+                        eng->resize_cache((int) (free_init + 256));
+                        const size_t pool_shrunk = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                        // Restore startup reserve -> must reclaim handles back into the pool.
+                        eng->resize_cache(-1);
+                        const size_t pool_restored = eng->stage_vpool_bytes(0) + eng->stage_arena_bytes(0);
+                        pool_resize_ok = (pool_shrunk + (size_t(128) << 20) <= pool_init) &&
+                                         (pool_restored >= pool_shrunk + (size_t(128) << 20)) &&
+                                         cudaGetLastError() == cudaSuccess;
+                        if (!pool_resize_ok)
+                            std::fprintf(stderr, "  pool resize failed: init=%zu MiB shrunk=%zu MiB restored=%zu MiB\n",
+                                         pool_init >> 20, pool_shrunk >> 20, pool_restored >> 20);
+                    } else {
+                        // VMM unavailable or tiny free VRAM: skip shrinking assertion cleanly if no pool claimed.
+                        pool_resize_ok = (cudaGetLastError() == cudaSuccess);
+                    }
+                }
+                // Part B: vram_physical=true followed by vram_physical=false (and a pre-populated stale reader)
+                // must never leak vram_physical_reader() into a non-physical engine.
+                {
+                    auto dummy_reader = +[](size_t& f) -> bool {
+                        f = size_t(1234) << 20;
+                        return true;
+                    };
+                    vram_physical_reader().store(dummy_reader, std::memory_order_relaxed);
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = false;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_non_phys = Engine::open(o);
+                        phys_no_leak_ok = !vram_physical_on();
+                    }
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = true;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_phys = Engine::open(o);
+                    }
+                    // After eng_phys is destroyed, process-global reader must be cleared.
+                    phys_no_leak_ok = phys_no_leak_ok && !vram_physical_on();
+                    {
+                        Options o;
+                        o.model = ink_iq3s_path.string();
+                        o.max_context = 128;
+                        o.prompt_batch = 128;
+                        o.graphs = false;
+                        o.vram_physical = false;
+                        o.threads = 2;
+                        o.kv_format = default_kv;
+                        auto eng_after = Engine::open(o);
+                        phys_no_leak_ok = phys_no_leak_ok && !vram_physical_on() && cudaGetLastError() == cudaSuccess;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  pool resize / vram_physical test threw: %s\n", e.what());
+            }
+            expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
+            expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
         }
     }
 

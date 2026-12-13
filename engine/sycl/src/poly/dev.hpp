@@ -6,6 +6,8 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+// grf_size (blas.cpp, inkling_attend.cpp): sycl.hpp brings it in from oneAPI 2026.2, not in 2026.1 (backends.yml's)
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
 #include <cstring>
@@ -115,5 +117,19 @@ struct Cu {   // blockIdx / threadIdx / blockDim / gridDim of a grid() item, CUD
     int gx() const { return (int) it.get_group_range(2); }
     int gy() const { return (int) it.get_group_range(1); }
 };
+
+// A kernel with 256 registers a thread and sub-groups of 16:
+//   q.parallel_for(range, grf256_sg16<sycl::nd_item<N>>(body))
+// The kernel properties come from the functor's get(properties_tag); a properties argument to parallel_for is
+// deprecated, and next to [[sycl::reqd_sub_group_size]] it warns (-Wignored-attributes).  The body is unchanged.
+template <class It, class F> struct Grf256Sg16 {
+    F f;
+    void operator()(It it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<256>, ex::sub_group_size<16>};
+    }
+};
+template <class It, class F> inline Grf256Sg16<It, F> grf256_sg16(F f) { return {f}; }
 
 }  // namespace strata::sycl_dev

@@ -42,6 +42,7 @@ const char* const kUsage =
     "  --route-top N            drop routed experts from rank N onward (requires --chunk-size < 32)\n"
     "  --tail-renorm            renormalize remaining experts' weights after pruning (STRATA_TAIL_RENORM=1)\n"
     "  --no-tail-renorm         disable tail renormalization (default)\n"
+    "  --cold-lut-cache MODE    auto (beside GGUF), off (heap), or a cache file path\n"
     "  --cold-lut               repack RAM-resident cold experts to T-MAC LUT\n"
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
@@ -277,6 +278,7 @@ int main(int argc, char** argv) {
             else if (a == "--tail-renorm") o.tail_renorm = true;
             else if (a == "--no-tail-renorm") o.tail_renorm = false;
             else if (a == "--cold-lut") o.cold_lut = true;
+            else if (a == "--cold-lut-cache") o.cold_lut_cache = val();
             else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
             else if (a == "--defer-rank") {
                 const std::string v = val();
@@ -383,11 +385,6 @@ int main(int argc, char** argv) {
                      "unpadded_vocab=%d, n_vocab=%d\n",
                      (long long) e->vram_free_mib(), cached, total, all_cached ? "true" : "false", e->cached_gib(),
                      nv_unpadded, nv_full);
-        if (e->cold_lut_active()) {
-            std::fprintf(stderr, "cold T-MAC LUT (%s): %d experts repacked in %.2f s (%.2f GiB -> %.2f GiB)\n",
-                         e->cold_lut_q2() ? "q2" : "native", e->cold_lut_experts(), e->cold_lut_repack_s(),
-                         e->cold_lut_orig_gib(), e->cold_lut_gib());
-        }
         if (all_cached && (o.tail_skip > 0 || o.skip_weight > 0.f || o.cold_lut || o.cold_q2_lut || o.defer_rank >= 0)) {
             std::fprintf(stderr,
                          "[WARNING] all_cached=true (%d/%d experts in VRAM): cold-expert/offload flags have 0 cold "
