@@ -1038,30 +1038,34 @@ PrefaultPool::~PrefaultPool() {
 
 void PrefaultPool::worker() {
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] {
-                return stop_ || (target_bytes_ > 0 && cached_bytes_ + target_bytes_ <= budget_bytes_);
-            });
-            if (stop_) return;
+        std::shared_ptr<DiskHostBuffer> buf;
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return stop_ || can_cache_locked(); });
+        if (stop_) return;
+
+        // A drain followed by an acquire can unpause the pool during either unlocked step.
+        // Keep cancellation latched for this attempt across both of them.
+        cancel_refill_ = false;
+        const auto cancelled = [&] { return stop_ || cancel_refill_; };
+        bool allowed = true;
+        if (admit_) {
+            lk.unlock();
+            allowed = admit_(target_bytes_);
+            lk.lock();
+            if (cancelled() || !can_cache_locked()) continue;
         }
-        if (admit_ && !admit_(target_bytes_)) {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return stop_; });
-            if (stop_) return;
+        if (allowed) {
+            lk.unlock();
+            buf = std::make_shared<DiskHostBuffer>(target_bytes_, true);
+            lk.lock();
+            if (cancelled() || !can_cache_locked()) continue;
+        }
+        if (!buf || !buf->ptr) {
+            cv_.wait_for(lk, std::chrono::milliseconds(200), cancelled);
             continue;
         }
-        auto buf = std::make_shared<DiskHostBuffer>(target_bytes_, true);
-        if (!buf->ptr) {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return stop_; });
-            if (stop_) return;
-            continue;
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (stop_ || cached_bytes_ + target_bytes_ > budget_bytes_) continue;
-        cached_bytes_ += target_bytes_;
         ready_.push_back(std::move(buf));
+        cached_bytes_ += target_bytes_;
     }
 }
 
@@ -1071,6 +1075,7 @@ std::shared_ptr<DiskHostBuffer> PrefaultPool::acquire(size_t bytes) {
         std::shared_ptr<DiskHostBuffer> out;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            paused_ = false;
             if (!ready_.empty()) {
                 out = std::move(ready_.front());
                 ready_.pop_front();
@@ -1091,18 +1096,21 @@ std::shared_ptr<DiskHostBuffer> PrefaultPool::acquire(size_t bytes) {
 void PrefaultPool::recycle(std::shared_ptr<DiskHostBuffer> buf) {
     if (!buf || !buf->ptr || budget_bytes_ == 0 || buf->size != target_bytes_) return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (stop_ || cached_bytes_ + buf->size > budget_bytes_) return;
-    cached_bytes_ += buf->size;
+    if (stop_ || !can_cache_locked()) return;
     ready_.push_back(std::move(buf));
+    cached_bytes_ += target_bytes_;
 }
 
 void PrefaultPool::drain() {
     std::deque<std::shared_ptr<DiskHostBuffer>> drop;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        paused_ = true;
+        cancel_refill_ = true;
         drop.swap(ready_);
         cached_bytes_ = 0;
     }
+    cv_.notify_one();
 }
 
 uint64_t PrefaultPool::cached_bytes() const {
@@ -2749,6 +2757,14 @@ void DiskConversationStore::flush(const std::function<void()>& waiting) {
         waiting();
         lk.lock();
     }
+}
+
+bool DiskConversationStore::flush_for(std::chrono::milliseconds timeout) {
+    if (!open_.load(std::memory_order_acquire)) return true;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (queue_.empty() && !busy_) return true;
+    if (timeout.count() <= 0) return false;
+    return idle_.wait_for(lk, timeout, [&] { return queue_.empty() && !busy_; });
 }
 
 DiskStoreStats DiskConversationStore::stats() const {

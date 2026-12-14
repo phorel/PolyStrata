@@ -944,11 +944,12 @@ class Qwen4GsqTable(unittest.TestCase):
         no_feed(self)
 
     def _install(self, root: Path, stack, download_effect=None):
-        """setup_poly for the GSQ-RCO family with every outside call patched; returns (rc, download mock)."""
+        """Mock the GSQ-RCO install dependencies and return the download mock and Mac info."""
         def patch(obj, name, **kw):
             return stack.enter_context(mock.patch.object(obj, name, **kw))
         args = {"ram_gb": 64, "perf_cores": 8, "chip": "M4"}
-        patch(M, "ROOT", new=root); patch(setup, "_CONTROL_HOME", new=root)
+        # Keep M.ROOT at engine/ so setup reads the shipped profile from terminal/data.
+        patch(setup, "_CONTROL_HOME", new=root)
         patch(setup, "feed_models_setup"); patch(M, "mac_configs", return_value=[])
         patch(setup, "data_folder", return_value=(root, [])); patch(setup, "free_gb", return_value=1000)
         patch(setup, "pip_install"); patch(setup, "llama_override", return_value=root / "llama")
@@ -1016,6 +1017,31 @@ class Qwen4GsqTable(unittest.TestCase):
             url, path = download.call_args.args
             self.assertTrue(url.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"), url)
             self.assertEqual(Path(path).name, setup.model_file(fam, "IQ3_XXS", 2))
+
+    def test_new_pack_gets_shipped_profile_and_rerun_keeps_learned_counts(self):
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            _, info = self._install(root, stack)
+            stack.enter_context(mock.patch.object(M, "mac_info", return_value={
+                **info, "macos": "26.0", "arm64": True, "clt": True}))
+            for i in (1, 2):
+                shard = root / setup.model_file(fam, "IQ3_XXS", i)
+                shard.write_bytes(b"fixture")
+                setup.mark(shard)
+            argv = ["--family", "qwen4-gsq", "--model", "IQ3_XXS", "--gguf-dir", tmp,
+                    "--no-download-models", "--vision", "no", "--yes", "--no-start"]
+            self.assertEqual(M.main(argv), 0)
+            args = setup.write_setup_config.call_args.args[1]["args"]
+            profile = Path(args[args.index("--expert-profile") + 1])
+            shipped = ROOT / "data" / "expert-profile-qwen4.txt"
+            self.assertEqual(profile, root / "packs" / "qwen4-gsq-iq3_xxs" / "expert-profile.txt")
+            self.assertFalse(profile.samefile(shipped))
+            self.assertEqual(profile.read_bytes(), shipped.read_bytes())
+            profile.write_text("0 1 42\n")
+            self.assertEqual(M.main(argv), 0)
+            self.assertEqual(profile.read_text(), "0 1 42\n")
 
 
 class FullCatalog(unittest.TestCase):

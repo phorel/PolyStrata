@@ -329,6 +329,32 @@ are opt-in on NVIDIA cards and Apple Silicon Macs (up to 16 slots), not with the
 `--tail-skip` (setup's small-card flags) a chat's answer can then depend on the other chats writing at the same time. Its
 license is Apache 2.0.
 
+**Testing the multi-row doorbell.** By default the host schedules missing experts for parallel Inkling 2
+requests. Leave this setting alone for normal use. To test GPU scheduling, set
+`STRATA_POLY_INKLING_BELL_MULTI=1` before loading the model. It applies to independent decode rows
+with some experts outside GPU memory. Prompts and draft checks keep their existing paths.
+The single-token doorbell keeps its own settings.
+
+* On NVIDIA all picks must fit both the device scratch space and the doorbell.
+  With `--defer-rank` they must fit one mailbox (128 picks).
+  The multi-row path still needs checks on NVIDIA hardware.
+* On a Mac, use Metal optimization. The usual limits are at least 12 workers and at least 10% of
+  experts cached. The regression test uses `STRATA_METAL_BELL_FORCE=1` to exercise the path on smaller
+  Macs. With `--defer-rank`, Metal keeps the host scheduler so each sequence gets its own
+  convolution update from the previous pass.
+* Use FP16 or FP8 KV and unpruned routing without cache or consensus bias. Draft models, secondary
+  expert cards, split layers, AMD and Intel Arc are outside this test. With a bounded read pool, `STRATA_POLY_BELL=nopool`
+  turns off the doorbell for both single and parallel requests. `STRATA_POLY_BELL_MULTI=0` turns off
+  the multi-row test with or without a pool. `STRATA_POLY_BELL=0` turns off the doorbell for all requests.
+
+On a 16 GB Apple M4 with macOS 15.7.4, `poly_inkling2_bell_test` ran a small generated looped
+model (IQ3_S and IQ4_NL experts, FP16 KV, 8 or 10 of 24 experts cached). With four workers and
+the doorbell forced on, two and three rows matched solo and host decode. The largest logit
+difference was 0 (limit 0.00001) and all six greedy tokens matched per slot. With 10 experts
+cached, two rows and no deferral or read pool, those six steps took 30.85 ms with the doorbell
+and 28.56 ms with the default scheduler (medians of three runs, including graph recording).
+This small test gives no reason to turn the doorbell on by default.
+
 **DFlash2 and DSpark drafters (`--draft-model`).** `strata-poly` runs DFlash2 drafters on both CUDA and Metal from either
 SafeTensors (`Inkling-2-Mini-DFlash2-mix.safetensors` with mixed I8/NVFP4 weights, or raw BF16 `model.safetensors`) or GGUF
 (with `selector_hidden.weight`), and stays compatible with both Unsloth's original DSpark GGUF (`dspark-Inkling-2-Mini-Q8_0.gguf`)

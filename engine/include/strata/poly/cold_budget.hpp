@@ -25,6 +25,23 @@ inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
 
+// An explicit uncached request still selects the read pool when direct I/O is unavailable.
+inline bool use_windows_soft_mmap(int64_t ram_experts_mib, bool pool_uncached, bool uncached_requested,
+                                  bool bounded_pinned, bool force_pool) {
+    return ram_experts_mib >= 0 && !pool_uncached && !uncached_requested && !bounded_pinned && !force_pool;
+}
+
+// The LUT reservation includes preferred pages for a mapping or the entire aligned allocation for a heap LUT.
+inline size_t remaining_expert_ram(size_t budget, size_t pool_bytes, size_t lut_reserved, size_t warm_pin_bytes = 0) {
+    budget -= std::min(budget, pool_bytes);
+    budget -= std::min(budget, lut_reserved);
+    return budget - std::min(budget, warm_pin_bytes);
+}
+
+inline size_t warm_pin_budget(size_t requested, size_t budget, size_t pool_bytes, size_t lut_reserved) {
+    return std::min(requested, remaining_expert_ram(budget, pool_bytes, lut_reserved));
+}
+
 // Returns true iff background-warming Qwen4's mmap'd PLE table fits comfortably alongside
 // pending (not-yet-resident) cold routed expert RAM demand and OS headroom.
 // Buffers already allocated synchronously before on_loaded() (e.g., cold_lut_buf_, pinned mirror,
@@ -403,12 +420,15 @@ inline void plan_unbounded_cold_pool(size_t ram_experts_mib, bool pool_uncached,
                                      size_t turn_cap,
                                      std::vector<PoolClassPlan>& out_classes,
                                      size_t& out_slots, size_t& out_bytes,
-                                     bool bound_multi_class = false) {
+                                     bool bound_multi_class = false, size_t max_bytes = SIZE_MAX) {
     // Under a cgroup's limit (pool_uncached) the whole budget, so that kept_ has none of it.
     // Elsewhere a quarter, and kept_ the rest.
     size_t want = saturating_mul_sz(ram_experts_mib, size_t(1) << 20);
     if (!pool_uncached) want /= 4;
     plan_unbounded_cold_pool_bytes(want, classes, turn_cap, out_classes, out_slots, out_bytes, bound_multi_class);
+    // The 64-slot floor can exceed the entire remaining budget. Keep as many whole slots as fit.
+    if (out_bytes > max_bytes)
+        detail::plan_pool_classes(max_bytes, classes, turn_cap, out_classes, out_slots, out_bytes);
 }
 
 }  // namespace strata::poly

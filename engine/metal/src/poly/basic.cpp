@@ -242,7 +242,7 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                 const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,
                 int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt, int bias_from_rank) {
     if (rows <= 0) return;
-    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4 ||
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 5 ||
         bias_from_rank < 0 || bias_from_rank > used)
         throw std::invalid_argument("invalid Metal expert routing shape");
     if (gpu_route_top < 0 || !(std::isfinite(gpu_skip_weight) && gpu_skip_weight >= 0.0f && gpu_skip_weight < 1.0f) ||
@@ -278,7 +278,7 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
         gpu::DeviceProp p{};
         return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
     }();
-    if (m5_decode && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
+    if (m5_decode && gate != 5 && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
         !tail_renorm && bias_from_rank == 0 &&
         experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
         if (experts <= 256) {

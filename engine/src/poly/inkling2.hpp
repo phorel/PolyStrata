@@ -371,6 +371,7 @@ private:
     enum class DeferScope { kSamePass = 0, kBlock = 1, kPost = 2, kNoLoop = 3, kAll = 4 };
     DeferScope defer_scope_ = DeferScope::kSamePass;
     bool defer_inject_fo_ = false;
+    bool inkling_bell_multi_ = false;
     float* defer_target(int cur_il, int cur_pass) const;
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
     bool basinkv_on() const noexcept { return opt_.basinkv; }

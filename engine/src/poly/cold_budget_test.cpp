@@ -20,6 +20,53 @@ int failed = 0;
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = size_t(1) << 30;
 
+void test_windows_soft_mmap() {
+    CHECK(use_windows_soft_mmap(0, false, false, false, false));
+    CHECK(use_windows_soft_mmap(1, false, false, false, false));
+    // Windows cannot enable direct I/O here. The request alone must select the cached pool.
+    CHECK(!use_windows_soft_mmap(1, false, true, false, false));
+    CHECK(!use_windows_soft_mmap(1, true, false, false, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, true, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, false, true));
+    CHECK(!use_windows_soft_mmap(-1, false, false, false, false));
+}
+
+void test_warm_pin_budget() {
+    const size_t budget = 512 * MiB, pool = 64 * MiB, preferred = 256 * MiB;
+    // A mapped LUT only reserves its preferred pages. The heap also reserves its alignment padding.
+    const size_t heap = preferred + kColdLutAlignBytes;
+    CHECK(warm_pin_budget(GiB, budget, pool, preferred) == 192 * MiB);
+    CHECK(warm_pin_budget(GiB, budget, pool, heap) == 192 * MiB - kColdLutAlignBytes);
+    CHECK(warm_pin_budget(64 * MiB, budget, 0, preferred) == 64 * MiB);
+    CHECK(warm_pin_budget(0, budget, pool, preferred) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool + 1) == 0);
+    CHECK(warm_pin_budget(GiB, budget, SIZE_MAX, SIZE_MAX) == 0);
+    CHECK(warm_pin_budget(GiB, 0, 0, 0) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, 0) == budget - pool);
+
+    // ram_keep() charges only the copies actually pinned. Lazy pool activation must leave them intact.
+    const size_t pinned = 128 * MiB;
+    CHECK(remaining_expert_ram(budget, pool, preferred, pinned) == 64 * MiB);
+    CHECK(remaining_expert_ram(budget, pool, preferred, SIZE_MAX) == 0);
+    const size_t room = remaining_expert_ram(budget, 0, preferred, pinned);
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0, bytes = 0;
+    plan_unbounded_cold_pool(room >> 20, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, room);
+    CHECK(slots == 42 && bytes == slots * 3 * MiB);
+    CHECK(bytes + preferred + pinned <= budget);
+    plan_unbounded_cold_pool(0, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, 0);
+    CHECK(slots == 0 && bytes == 0);
+
+    // The Windows cached fallback must still get readers on a small budget, without allocating 64 slots.
+    const size_t raw = 104448;  // Q8_0 gate, up and down matrices, 256 by 128 each
+    plan_unbounded_cold_pool(1, false, {{raw, 28}}, 32, planned, slots, bytes, false, MiB);
+    CHECK(slots == 10 && bytes == slots * raw && bytes <= MiB);
+    CHECK(planned[0].prot_max == 0);
+    plan_unbounded_cold_pool(0, false, {{raw, 28}}, 32, planned, slots, bytes, false, raw - 1);
+    CHECK(slots == 0 && bytes == 0);
+}
+
 void test_bounded_pinned_coexistence_no_quarter_split() {
     // 20 GiB free on Windows with 0 cached_file_bytes -> safe_avail = 17 GiB; asked 4096 MiB -> 4096 MiB budget.
     const PinnedRamBudget rb = compute_pinned_ram_budget(4096 * MiB, 20 * GiB, 0, true);
@@ -448,6 +495,8 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
 }  // namespace
 
 int main() {
+    test_windows_soft_mmap();
+    test_warm_pin_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();
     test_cold_lut_full_fit_skips_pool();

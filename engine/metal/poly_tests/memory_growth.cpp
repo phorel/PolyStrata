@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "cold_lut_cache.hpp"
 #include "gguf_types.hpp"
 #include "inkling2.hpp"
 #include "mmq.hpp"
@@ -82,7 +83,11 @@ public:
     int test_moe_stage_min_rows() const { return moe_stage_min_rows(); }
     bool test_batched(int n) const { return batched(layers_[0], n); }
     void set_pool_bytes(size_t b) { pool_bytes_ = b; }
-    void set_cold_lut_bytes(size_t b) { cold_lut_bytes_ = b; }
+    void set_cold_lut(size_t bytes, size_t reserved, bool mapped) {
+        cold_lut_bytes_ = bytes;
+        cold_lut_reserved_ = reserved;
+        cold_lut_mapped_ = mapped ? std::make_unique<strata::poly::ColdLutMapping>() : nullptr;
+    }
     void set_ram_experts_mib(int64_t m) { opt_.ram_experts_mib = m; }
     void set_pool_uncached(bool v) { opt_.pool_uncached = v; pool_uncached_ = v; }
     void set_stage_mib(int m) { opt_.stage_mib = m; }
@@ -2290,6 +2295,18 @@ int main() {
                 require(h16.host_footprint() == 204 * kMiB, "metal_host_footprint_bytes mismatch");
                 require(h16.headroom() == cap16 - (2200 + 204) * kMiB,
                         "16 GiB headroom did not deduct pool_ + PLE host footprint from 48% cap");
+
+                h16.set_cold_lut(10 * kGiB, 256 * kMiB, true);
+                require(h16.host_footprint() == (204 + 256) * kMiB &&
+                            h16.headroom() == cap16 - (2200 + 204 + 256) * kMiB,
+                        "mapped LUT should charge only its preferred pages against the Metal cap");
+                h16.set_cold_lut(10 * kGiB, 0, true);
+                require(h16.host_footprint() == 204 * kMiB, "mapped LUT with no preferred pages charged host RAM");
+                h16.set_cold_lut(256 * kMiB, 256 * kMiB + strata::poly::kColdLutAlignBytes, false);
+                require(h16.host_footprint() == (204 + 256) * kMiB, "heap LUT should charge its packed bytes");
+                h16.set_cold_lut(SIZE_MAX, SIZE_MAX, false);
+                require(h16.host_footprint() == SIZE_MAX, "Metal host footprint overflowed");
+                h16.set_cold_lut(0, 0, false);
 
                 // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap by >= 512 MiB.
                 h16.policy_fixture();

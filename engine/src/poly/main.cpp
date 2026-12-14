@@ -625,10 +625,16 @@ struct CacheFlags {
 };
 
 struct Session {
+    // PrefaultPool calls admit() on its worker while the session polls the same pressure policy.
+    struct RamPolicy : strata::core::HostRamPressurePolicy {
+        using HostRamPressurePolicy::HostRamPressurePolicy;
+        std::mutex mu;
+    };
+
     Engine& engine;
     std::vector<int32_t> eos;
     CacheFlags flags;
-    std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    std::shared_ptr<RamPolicy> ram_policy;
     using ConvWriter = strata::poly::ConvDiskWriterT<strata::core::SessionHasher>;
     uint64_t conv_disk_binds = 0;
     uint64_t shared_prefix_binds = 0;
@@ -720,9 +726,14 @@ struct Session {
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
     }
 
+    void sync_policy_all_cached() {
+        const int tot = engine.total_experts();
+        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
+    }
+
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
-          ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
+          ram_policy(std::make_shared<RamPolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           conv_disk_binds(f.conv_cache_dir.empty() ? 0 : session_binds(e)),
           shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
           conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
@@ -736,17 +747,20 @@ struct Session {
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
-          conv_disk_stopper{conv_disk_writer} {}
+          conv_disk_stopper{conv_disk_writer} {
+        sync_policy_all_cached();
+    }
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
                                    const std::shared_ptr<ConvWriter>& cd_writer,
-                                   const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
+                                   const std::shared_ptr<RamPolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
         o.available = []() { return strata::core::available_host_bytes(); };
         o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
             const auto avail = strata::core::available_host_bytes();
             if (policy && floor > 0) {
+                std::lock_guard<std::mutex> lk(policy->mu);
                 const auto d = policy->evaluate(Clock::now(), avail, true);
                 if (d.active) return false;
             }
@@ -899,10 +913,12 @@ struct Session {
 
     void maybe_shrink_host_ram(bool force = false) {
         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
+        std::unique_lock<std::mutex> lk(ram_policy->mu);
         const Clock::time_point now = Clock::now();
         if (!ram_policy->should_poll(now, force)) return;
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
+        lk.unlock();
         if (!decision.under_pressure) {
             has_mild_shrink_ = false;
             engine.note_host_ram_ok();
@@ -988,6 +1004,7 @@ struct Session {
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
+            sync_policy_all_cached();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
@@ -1161,10 +1178,10 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         wide.start();
         if (max_new > 0) {
-            const int sam_burst_cap =
-                (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
-            const int aimd_cap =
-                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
+            const int burst_max = engine.max_burst_window();
+            const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
@@ -1659,6 +1676,10 @@ struct Session {
                         active_tree = nullptr;
                         --use.t;
                         most = std::min(most, use.t);
+                        if (!burst_allowed) {
+                            aimd_cap = std::min(aimd_cap, most);
+                            aimd_win = std::min(aimd_win, most);
+                        }
                         std::fprintf(stderr,
                                      "strata-poly: not enough VRAM left for a %d-token verify window: "
                                      "windows are %d tokens at most from here\n",
@@ -2822,7 +2843,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3005,6 +3026,8 @@ int serve(Session& ss) {
             const int most = std::min(engine.max_window(), (int) strata::spec::DraftPolicy::kMaxT);
             if (!sl.stop && (sl.max_new - sl.produced) >= 2 &&
                 (long long) sl.held.size() + most + 1 <= engine.max_context()) {
+                // The remaining slot now decodes outside the batch step.
+                flush_batch_decode_window(true);
                 if (solo_df2.slot != (int) b) solo_df2.reset((int) b, most);
                 struct RestoreBound {
                     strata::poly::Engine& e;
@@ -3252,6 +3275,7 @@ int serve(Session& ss) {
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
         } catch (const strata::poly::BasinKvBlockLost& e) {
+            flush_batch_decode_window(true);
             if (!e.before_change) engine.abandon_pending();
             lost(e, seq0_busy);
             // Found before the step changed anything: the other slots keep their rows and their answers end
@@ -3302,6 +3326,7 @@ int serve(Session& ss) {
         } catch (const strata::poly::BasinKvPoolExhausted& e) {
             // The shared cold pool ran out inside the step (past its reservation): the step's sequences are in no
             // known state, so they start again empty and their answers end here.
+            flush_batch_decode_window(true);
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
             engine.abandon_pending();
             for (size_t b : which) end_slot(b);
@@ -3420,7 +3445,6 @@ int serve(Session& ss) {
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
         if (ss.trace_events) flush_batch_decode_window(!writing());
         std::fflush(stdout);
-        if (ss.trace_events) flush_batch_decode_window(!writing());
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
@@ -3579,6 +3603,7 @@ int serve(Session& ss) {
                 throw std::runtime_error("a batch step failed");
             }
             if (seq0_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
+                flush_batch_decode_window(true);
                 seq0_lost = false;
                 throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
             }
@@ -3707,6 +3732,7 @@ int serve(Session& ss) {
                 engine.unfreeze_experts();
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
+                ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -3923,6 +3949,109 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
+        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
+        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // Never touches actively decoding `--batch` slots (skips them).
+        if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
+            line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
+            const Clock::time_point t0 = Clock::now();
+            int64_t timeout_ms = 2500;
+            const size_t sp = line.find(' ');
+            if (sp != std::string::npos) {
+                const std::string opt = line.substr(sp + 1);
+                if (opt.rfind("timeout_ms=", 0) == 0) {
+                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                    timeout_ms = parsed > 0 ? parsed : 2500;
+                }
+            }
+            const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
+            const auto remaining_ms = [&]() -> int64_t {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+                return left > 0 ? left : 0;
+            };
+            size_t total_flushed = 0, total_skipped = 0;
+            bool timed_out = false;
+            bool has_disk_store = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            has_disk_store = ss.kept.disk_enabled();
+#endif
+            const bool has_conv_disk = !ss.conv_cache_dir.empty() || has_disk_store;
+            int64_t batch_min_tok = std::max<int64_t>(ss.flags.o.park_min, 1);
+            if (has_disk_store) {
+                const int64_t disk_min = std::max<int64_t>(ss.flags.o.disk_min_tokens, 1);
+                batch_min_tok = ss.conv_cache_dir.empty() ? disk_min : std::min(batch_min_tok, disk_min);
+            }
+            bool skip_cur = false;
+            // 1. Flush completed, idle `--batch` VRAM slots (1..batch); never touch active slots.
+            if (!slots.empty() && has_conv_disk) {
+                for (size_t b = 0; b < slots.size(); ++b) {
+                    const Slot& sl = slots[b];
+                    if (sl.active) {
+                        ++total_skipped;
+                        continue;
+                    }
+                    if (sl.held.empty() || sl.yielded_unread > 0 || (int64_t) sl.held.size() < batch_min_tok) continue;
+                    if (remaining_ms() <= 0) {
+                        timed_out = true;
+                        ++total_skipped;
+                        continue;
+                    }
+                    bool ok = false;
+                    try {
+                        engine.bind((int) b + 1);
+                        ok = ss.kept.flush_bound_sequence_to_disk(sl.held);
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        ok = false;
+                    }
+                    bind0();
+                    if (ok) {
+                        ++total_flushed;
+                        if (!skip_cur && ss.kept.current_is_prefix_of(sl.held)) skip_cur = true;
+                    } else {
+                        ++total_skipped;
+                    }
+                }
+            }
+            // 2. Flush VRAM `seq 0` (`cur_`, unless already covered as a prefix of a flushed batch slot)
+            //    and RAM `parked` conversations in `ss.kept`.
+            if (has_conv_disk) {
+                if (!slots.empty()) bind0();
+                try {
+                    const int64_t rem = remaining_ms();
+                    if (rem <= 0) {
+                        timed_out = true;
+                    } else {
+                        const auto fr = ss.kept.flush_to_disk(rem, skip_cur, /*drain_disk_tier=*/false);
+                        total_flushed += fr.flushed;
+                        total_skipped += fr.skipped;
+                        timed_out = timed_out || fr.timed_out;
+                    }
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    ++total_skipped;
+                }
+            }
+            // 3. Drain in-flight async conversation and shared-prefix disk writers within remaining budget.
+            if (ss.conv_disk_writer) {
+                if (!ss.conv_disk_writer->flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+            if (!ss.shared_prefix_dir.empty()) {
+                if (!ss.shared_prefix_writer.flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+                ss.drain_completed_prefix_saves();
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (ss.kept.disk_enabled()) {
+                if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+#endif
+            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "PINS") {
             const auto items = ss.kept.pinned_info();
             for (const auto& item : items) {
@@ -4055,10 +4184,12 @@ int serve(Session& ss) {
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
-                if (engine.mind_vram())
+                if (engine.mind_vram()) {
+                    ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
+                }
                 ss.maybe_shrink_host_ram(false);
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
@@ -5819,7 +5950,7 @@ int main(int argc, char** argv) {
                          "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "
                          "stochastic_mtp=%s, mtp_draw_temp_scale=%.2f)\n",
                          ss.draw_temp_scale, ss.stochastic_mtp ? "on" : "off", ss.mtp_draw_temp_scale);
-        if (want_lookup_aimd && ss.look && engine.can_burst_window())
+        if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
         int rc = 0;

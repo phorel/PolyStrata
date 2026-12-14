@@ -200,7 +200,7 @@ For a single GPU using a mapped RAM budget, `STRATA_POLY_WARM_PIN_MIB` sets asid
 This needs expert swaps enabled and a partial VRAM cache.
 A promotion can upload those bytes directly. Startup reports the bytes reserved, and decode traces count
 these promotions in `warm_pin_swaps`. The engine reserves required CUDA host buffers first and limits
-packed copies to the RAM budget left after the cold pool.
+packed copies to the RAM budget left after the cold pool and any cold LUT reservation.
 
 ## Measured speeds
 

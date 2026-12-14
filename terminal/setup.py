@@ -1529,6 +1529,7 @@ QWEN4_FAMILIES = {
         "arch": "qwen4exp",
         "tag": "qwen4-gsq-",
         "name": "qwen4-35b-a3b-gsq-rco",
+        "profile": "expert-profile-qwen4.txt",
         "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table) in ISTA-DASLab's 2-3 bit "
                  "GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",

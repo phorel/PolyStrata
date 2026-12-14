@@ -235,7 +235,8 @@ struct Options {
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
     int defer_rank = -1;          ///< opt-in Expert Deferral (--defer-rank, STRATA_DEFER_RANK): a routed expert outside
-                                  ///< VRAM whose min rank across the decode/verify call is >= defer_rank is computed
+                                  ///< VRAM whose min rank across the decode/verify call (per sequence for independent
+                                  ///< Inkling 2 steps) is >= defer_rank is computed
                                   ///< asynchronously on the CPU while the card advances and merged at the next MoE step
                                   ///< (-1: off, byte-identical; >=0 approximate overlap, rank 0 defers all CPU misses
                                   ///< which can affect strict JSON/tool formatting at low VRAM; last MoE step never defers)
@@ -376,6 +377,8 @@ struct Stats {
     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
+    int64_t multi_bell_serves = 0; ///< multi-row step() mailboxes served with CPU misses, including graph replays
+    int64_t multi_bell_deferred = 0; ///< of those, mailboxes with deferred CPU work
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t warm_pin_swaps = 0;   ///< promotions uploaded directly from the bounded pinned subset
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
@@ -1919,6 +1922,8 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
+    bool independent_rows_ = false;  ///< Inkling step() keeps per-sequence expert scheduling
+    bool independent_step_rows() const { return independent_rows_ && in_step_ && !in_step_guesses_; }
     bool map_only_ = false;   ///< cover() maps rows ahead of any write (start-up): no paged BasinKV promise
     bool in_step_guesses_ = false;  ///< inside step() with at least one active speculative guess (guesses[i] >= 0); disables --consensus-bias
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
@@ -2351,6 +2356,7 @@ protected:
     // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
     // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.
     friend struct StageNextTestAccess;
+    friend struct InklingBellTestAccess;
     friend struct ColdLutTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out

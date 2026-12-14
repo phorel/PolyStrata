@@ -596,8 +596,9 @@ kernel void ink_defer_add_rows(constant Args& a [[buffer(0)]], uint2 gid [[threa
         dst[idx] += d;
         return;
     }
-    const float y = d * (1.0f + prev_w[ulong(c) * taps + (taps - 1)]) * a.f[0];
-    dst[idx] += y;
+    // Match ink_defer_add's one-token dot product before adding the residual.
+    const float acc = fma(d, prev_w[ulong(c) * taps + (taps - 1)], 0.0f);
+    dst[idx] = fma(d + acc, a.f[0], dst[idx]);
     device float* st = P<float>(a, 3 + t);
     if (st) st[ulong(taps - 2) * channels + c] += d;
 }
@@ -1365,8 +1366,13 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     device const uchar* keys = P<uchar>(a, 3);
     device const uchar* vals = P<uchar>(a, 4);
     device const float* rel = P<float>(a, 5);
-    const long step = long(groups) * 4;
-    for (long j0 = lo + long(sg) * 4; j0 <= hi; j0 += step) {   // the same steps for the SIMD group's lanes
+    // A recorded decode sizes its launch for the room, not the current
+    // position. Keep the direct launch's order of keys within each SIMD
+    // group. Extra groups still participate in the barrier with an empty sum.
+    const uint active = !HOT && a.p[8] && a.n[0] == 1 && splits == 1
+        ? min(groups, max(uint(min(G, per)), uint((hi - lo + 16) / 16))) : groups;
+    const long step = long(active) * 4;
+    for (long j0 = lo + long(sg) * 4; sg < active && j0 <= hi; j0 += step) {
         const long j = j0 + slot;
         const bool valid = j <= hi;
         float k[PER], v[PER], rb[4];

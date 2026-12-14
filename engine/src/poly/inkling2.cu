@@ -1555,10 +1555,16 @@ __global__ void ink_defer_add_kernel(const float* __restrict__ def, float* __res
     float w_c[8], d_t[8];
     for (int j = 0; j < taps; ++j) w_c[j] = prev_w[size_t(c) * taps + j];
     for (int t = 0; t < rows; ++t) d_t[t] = def[size_t(t) * channels + c];
-    for (int t = 0; t < rows; ++t) {
-        float acc = 0.0f;
-        for (int k = 0; k < taps && k <= t; ++k) acc += d_t[t - k] * w_c[taps - 1 - k];
-        dst[size_t(t) * channels + c] += (d_t[t] + acc) * norm;
+    if (rows == 1) {
+        // Match the solo bell and independent rows before updating the
+        // previous pass's state and any snapshots below.
+        dst[c] += d_t[0] * (1.0f + w_c[taps - 1]) * norm;
+    } else {
+        for (int t = 0; t < rows; ++t) {
+            float acc = 0.0f;
+            for (int k = 0; k < taps && k <= t; ++k) acc += d_t[t - k] * w_c[taps - 1 - k];
+            dst[size_t(t) * channels + c] += (d_t[t] + acc) * norm;
+        }
     }
     const int keep = taps - 1;
     if (prev_state) {
@@ -1680,11 +1686,12 @@ __global__ void bell_add_ink_defer_rows_kernel(const ExpertBell* bell, uint32_t*
                     def_dst[i] += *(volatile const float*) (hd + i);
             } else {
                 for (int c = threadIdx.x; c < channels; c += blockDim.x) {
-                    const float wc = (1.0f + prev_w[size_t(c) * taps + (taps - 1)]) * norm;
+                    // Match ink_defer_add_rows_kernel and the single-row bell.
+                    const float wc = 1.0f + prev_w[size_t(c) * taps + (taps - 1)];
                     for (int t = 0; t < rows; ++t) {
                         const size_t idx = size_t(t) * channels + c;
                         const float d = *(volatile const float*) (hd + idx);
-                        def_dst[idx] += d * wc;
+                        def_dst[idx] += d * wc * norm;
                         if (prev_states.p[t]) prev_states.p[t][size_t(taps - 2) * channels + c] += d;
                     }
                 }

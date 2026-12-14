@@ -10,13 +10,14 @@
 //   9. PrefaultPool (#1933) pre-touch, recycle, admission refusal, and drain
 #include "conversation_disk_store.hpp"
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <new>
 #include <random>
 #include <string>
@@ -555,25 +556,101 @@ void test_async_backpressure_and_zero_stall() {
 // 9. PrefaultPool (#1933)
 void test_prefault_pool() {
     constexpr size_t kSeg = 256 << 10;  // 256 KiB
-    std::atomic<bool> allow{true};
-    PrefaultPool pool(1ull << 20, kSeg, [&](size_t) { return allow.load(); });
+    // Hold the single worker outside the pool mutex. Its next admission proves the previous
+    // attempt finished, so the test can inspect the cache without racing another publication.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool waiting = false, allow = false;
+    auto admit = [&](size_t) {
+        std::unique_lock<std::mutex> lk(mu);
+        waiting = true;
+        cv.notify_one();
+        if (!cv.wait_for(lk, std::chrono::seconds(10), [&] { return !waiting; })) {
+            std::fprintf(stderr, "FAIL: stalled while worker was in admit()\n");
+            std::exit(1);
+        }
+        return allow;
+    };
+    auto wait_for_admit = [&] {
+        std::unique_lock<std::mutex> lk(mu);
+        check(cv.wait_for(lk, std::chrono::seconds(10), [&] { return waiting; }), "worker reached admit()");
+    };
+    auto reply = [&](bool accepted) {
+        std::lock_guard<std::mutex> lk(mu);
+        allow = accepted;
+        waiting = false;
+        cv.notify_one();
+    };
 
-    // Wait briefly for background worker to prefault up to 4 segments (1 MiB)
-    for (int i = 0; i < 100 && pool.cached_count() < 2; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::weak_ptr<DiskHostBuffer> cached;
+    {
+        PrefaultPool pool(2 * kSeg, kSeg, admit);
+        const auto empty = [&] { return pool.cached_count() == 0 && pool.cached_bytes() == 0; };
+        wait_for_admit();
+        reply(false);
+        wait_for_admit();
+        check(empty(), "prefault pool respects admit() refusal");
+
+        constexpr uint64_t kRounds = 8;
+        for (uint64_t round = 1; round <= kRounds; ++round) {
+            reply(true);
+            wait_for_admit();
+            check(pool.cached_count() == 1 && pool.cached_bytes() == kSeg, "prefault pool refills within cap");
+            auto hit = pool.acquire(kSeg);
+            check(hit && hit->data() && hit->data()[0] == 0 && pool.hits() == round && empty(),
+                  "prefault pool served pre-touched buffer hit");
+            cached = hit;
+            pool.recycle(std::move(hit));
+            check(!cached.expired() && pool.cached_bytes() == kSeg, "recycle retains a matching buffer");
+
+            pool.drain();
+            check(empty() && cached.expired(), "drain frees all prefaulted buffers");
+            pool.drain();
+
+            // Resume before the pre-drain admission returns true. It must still be cancelled.
+            auto miss = pool.acquire(kSeg);
+            check(miss && miss->data() && miss->size == kSeg && pool.hits() == round, "first acquire after drain misses");
+            reply(true);
+            wait_for_admit();
+            check(empty(), "an old admission cannot publish after drain and resume");
+        }
+
+        // A checked-out buffer belongs to the snapshot through drain and writer shutdown.
+        DiskStoreOptions opts;
+        opts.dir = make_temp_dir("prefault");
+        opts.space_floor_bytes = 0;
+        DiskConversationStore store;
+        std::string err;
+        check(store.open(opts, err), "open store for prefault shutdown");
+        auto snap = build_snapshot(make_tokens(75, kDiskBlockCells), {kDiskBlockCells}, kSeg / kDiskBlockCells, 4096);
+        auto held = pool.acquire(kSeg);
+        auto late = pool.acquire(kSeg);
+        check(held && late && held->data() && late->data(), "empty pool falls back to fresh buffers");
+        std::memset(held->data(), 0x5a, kSeg);
+        cached = held;
+        snap.blocks.front().data = DiskByteSource::from_buffer(std::move(held));
+        pool.drain();
+        auto small = pool.acquire(kSeg / 2);
+        check(small && small->size == kSeg / 2 && pool.hits() == kRounds, "other sizes bypass the pool");
+        pool.recycle(std::move(late));
+        check(empty(), "late recycle cannot repopulate the paused pool");
+        check(!cached.expired() && store.put(std::move(snap), 4 * kSeg), "drain preserves detached snapshots");
+        store.close();
+        check(store.stats().written == 1 && cached.expired(), "close finishes the write and releases the buffer");
+        remove_dir(opts.dir);
+        reply(true);
     }
-    check(pool.cached_count() >= 1 && pool.cached_bytes() <= (1ull << 20), "prefault pool pre-touched buffers within cap");
-    auto b1 = pool.acquire(kSeg);
-    check(b1 && b1->data() != nullptr && pool.hits() >= 1, "prefault pool served pre-touched buffer hit");
-    pool.recycle(std::move(b1));
-    pool.drain();
-    check(pool.cached_count() == 0 && pool.cached_bytes() == 0, "drain frees all prefaulted buffers");
-
-    // Refusal via admit
-    allow.store(false);
-    PrefaultPool denied(1ull << 20, kSeg, [&](size_t) { return false; });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    check(denied.cached_count() == 0, "prefault pool respects admit() refusal");
+    {
+        PrefaultPool pool(kSeg, kSeg, admit);
+        wait_for_admit();
+        auto b = pool.acquire(kSeg);
+        cached = b;
+        pool.recycle(std::move(b));
+        pool.recycle(std::make_shared<DiskHostBuffer>(kSeg));
+        check(!cached.expired() && pool.cached_bytes() == pool.budget_bytes(), "recycle respects the cap");
+        reply(true);
+    }
+    check(cached.expired(), "destructor joins worker and releases cached buffers");
 }
 
 }  // namespace

@@ -3685,6 +3685,519 @@ void auto_prefix_skipped_when_rows_cannot_be_saved() {
     check(c.kept.pin_auto_prefix(512) == Restored::ok, "auto-prefix skip: with room again, the capture works");
 }
 
+void flush_to_disk_and_bound_batch_slot_cases() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        TestHasher() = default;
+        explicit TestHasher(uint64_t seed) : h(seed) {}
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
+
+    const fs::path tmp = fs::temp_directory_path() / "strata_conv_flush_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    constexpr uint64_t binds = 0xfeedfacecafebeefULL;
+    auto writer = std::make_shared<Writer>(2, nullptr);
+    writer->configure(64ULL << 20, 0);
+
+    auto make_opts = [&](Fake& eng) {
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 512;
+        o.park_mib = 16;
+        o.park_slots = 4;
+        o.park_min = 64;
+        o.spill_disk_conv = [writer, tmp](strata::poly::ConvDiskPayload&& payload, size_t /*pinned*/,
+                                          bool sync_heap, bool nonblocking_io,
+                                          const std::vector<std::string>&) {
+            strata::poly::DiskConvSpillOutcome out;
+            const uint64_t key =
+                strata::poly::conv_file_key<TestHasher>(binds, payload.tokens.data(), (int64_t) payload.tokens.size());
+            const std::string fname = strata::poly::conv_filename(key);
+            const fs::path final_path = tmp / fname;
+            const std::string final_utf8 = final_path.string();
+            if (sync_heap) {
+                const auto stream_body = [&](auto&& put) -> bool {
+                    if (!put(&payload.head, sizeof(payload.head))) return false;
+                    if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
+                    const size_t sb = (size_t) payload.head.state_bytes;
+                    for (const auto& m : payload.marks)
+                        if (!m.pin || !put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& rs : payload.row_segs)
+                        if (!put(&rs.desc, sizeof(rs.desc))) return false;
+                    for (const auto& rs : payload.row_segs)
+                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    return true;
+                };
+                auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, payload.body_bytes, {},
+                                             nonblocking_io, stream_body);
+                payload.release_buffers();
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+                return out;
+            }
+            return out;
+        };
+        o.spill_disk_conv_direct = [writer, tmp](
+                                       const strata::poly::ConvSavedHeader&, uint64_t body_bytes,
+                                       const std::vector<int32_t>& tokens,
+                                       const std::function<bool(const std::function<bool(const void*, size_t)>&)>&
+                                           stream_body,
+                                       const std::vector<std::string>&) {
+            strata::poly::DiskConvSpillOutcome out;
+            const uint64_t key = strata::poly::conv_file_key<TestHasher>(binds, tokens.data(), (int64_t) tokens.size());
+            const std::string fname = strata::poly::conv_filename(key);
+            const fs::path final_path = tmp / fname;
+            const std::string final_utf8 = final_path.string();
+            auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, body_bytes, {}, false,
+                                         stream_body);
+            out.key = key;
+            out.path_utf8 = final_utf8;
+            if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+            return out;
+        };
+        o.load_disk_conv = [&eng](const std::string& path, const std::vector<int32_t>& expected_seq,
+                                  int64_t need, const strata::poly::DiskConvCommitFn& commit) {
+            return strata::poly::load_conv_file_mmap<TestHasher>(
+                fs::path(path), binds, eng.row_bytes(), eng.state_bytes(), 4096, expected_seq, need, commit);
+        };
+        return o;
+    };
+
+    auto seq_of = [](int32_t base, size_t n) {
+        std::vector<int32_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t) i;
+        return out;
+    };
+    std::vector<int32_t> conv_a = seq_of(10, 128);
+    std::vector<int32_t> conv_b = seq_of(200, 160);
+    const std::vector<int32_t> conv_batch = seq_of(500, 140);
+
+    // 1. Run conv_a (parked in RAM), conv_b (active in VRAM cur_ with 8 generated tokens past prompt end),
+    //    and flush both plus a simulated idle completed --batch sequence (conv_batch).
+    {
+        Fake e;
+        Conversations<Fake> kept(e, make_opts(e));
+        auto ask_simple = [&](std::vector<int32_t>& ids, int reply) {
+            const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+            for (int64_t i = from; i < n; ++i) {
+                kept.before(i, i + 1 == n);
+                e.eval(&ids[(size_t) i], 1);
+                kept.read(&ids[(size_t) i], 1);
+            }
+            kept.prompt_was(n);
+            for (int k = 0; k < reply; ++k) {
+                const int32_t t = 900 + k;
+                e.eval(&t, 1);
+                kept.read(&t, 1);
+                ids.push_back(t);
+            }
+        };
+        ask_simple(conv_a, 0);
+        ask_simple(conv_b, 8);   // cur_ now has 8 generated tokens beyond last prompt checkpoint
+        check(kept.parked() == 1, "flush test: conv_a parked in RAM while conv_b is in VRAM cur_");
+
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+              "flush_to_disk persists both VRAM cur_ (with generated tail) and RAM parked slot");
+
+        // Flush an idle completed --batch sequence bound on a separate engine sequence.
+        Fake batch_e;
+        batch_e.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        Conversations<Fake> batch_kept(batch_e, make_opts(batch_e));
+        check(batch_kept.flush_bound_sequence_to_disk(conv_batch),
+              "flush_bound_sequence_to_disk persists idle completed --batch sequence");
+        check(writer->flush_for(std::chrono::milliseconds(1000)), "writer flush_for succeeds");
+    }
+
+    // 2. Simulate cold restart: scan tmp/*.bin into a fresh Conversations instance and verify all 3 restore bit-for-bit.
+    {
+        Fake e2;
+        Conversations<Fake> kept2(e2, make_opts(e2));
+        int indexed = 0;
+        for (const auto& ent : fs::directory_iterator(tmp, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            const std::string fname = ent.path().filename().string();
+            if (!strata::poly::is_conv_bin_name(fname)) continue;
+            uint64_t fhash = 0;
+            strata::poly::parse_conv_hash_from_name(fname, fhash);
+            strata::poly::ConvFileInspect hdr;
+            check(strata::poly::inspect_conv_file(ent.path(), binds, e2.row_bytes(), e2.state_bytes(), 4096, 100000,
+                                                  true, hdr) &&
+                      hdr.valid,
+                  "flushed POLYCNV1 file header is valid on restart");
+            check(kept2.register_disk_conv(fhash, hdr.tokens, (int64_t) hdr.head.prompt, hdr.mark_positions,
+                                           ent.path().string()),
+                  "flushed POLYCNV1 file registers cleanly");
+            ++indexed;
+        }
+        check(indexed == 3, "all 3 flushed conversations (cur_, parked, batch slot) exist on disk");
+
+        // Follow-up on conv_b (including its 8 generated tokens) restores all 168 tokens from disk!
+        std::vector<int32_t> conv_b_next = conv_b;
+        conv_b_next.push_back(999);
+        const int64_t got_b = kept2.resume(conv_b_next);
+        check(got_b == (int64_t) conv_b.size(), "restarted engine restores VRAM cur_ including generated tail");
+
+        // Follow-up on conv_batch restores all 140 tokens from disk!
+        std::vector<int32_t> conv_batch_next = conv_batch;
+        conv_batch_next.push_back(777);
+        const int64_t got_batch = kept2.resume(conv_batch_next);
+        check(got_batch == (int64_t) conv_batch.size(), "restarted engine restores flushed idle --batch conversation");
+
+        // Verify state matches fresh evaluation of conv_batch!
+        Fake ref_batch;
+        ref_batch.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        check(e2.h == ref_batch.h && e2.at == ref_batch.at, "restored --batch conversation matches fresh state bit-for-bit");
+    }
+
+    // 3. P1 regression: stale VRAM (`e_.pos() < end`) must refuse legacy POLYCNV1 flush without calling save_rows.
+    {
+        struct PosFake : Fake {
+            int64_t pos() const { return at; }
+        };
+        PosFake pe;
+        Conversations<PosFake> kept(pe, make_opts(pe));
+        std::vector<int32_t> stale = seq_of(700, 128);
+        const int64_t n = (int64_t) stale.size();
+        check(kept.resume(stale) == 0, "legacy stale guard: fresh resume");
+        for (int64_t i = 0; i < n; ++i) {
+            kept.before(i, i + 1 == n);
+            pe.eval(&stale[(size_t) i], 1);
+            kept.read(&stale[(size_t) i], 1);
+        }
+        kept.prompt_was(n);
+        const int64_t saves_before = pe.save_rows_calls;
+        pe.at = 10;   // simulate seq 0 VRAM reset/truncated below cur_.marks.back().pos (127)
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 0 && fr.skipped == 1, "legacy stale guard: refuses stale VRAM cur_");
+        check(pe.save_rows_calls == saves_before, "legacy stale guard: never calls save_rows on stale VRAM");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
+#if STRATA_POLY_HAVE_DISK_STORE
+static void flush_to_disk_store_and_bound_batch_slot_cases() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "poly_flush_disk_store_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto make_opts = [&]() {
+        CacheOptions o;
+        o.park_slots = 4;
+        o.park_mib = 32;
+        o.park_min = 4;
+        o.checkpoints = 4;
+        o.disk_dir = tmp.string();
+        o.disk_mib = 64;
+        o.disk_min_tokens = 4;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0x5152535455565758ull;
+        o.read_disk_env = false;
+        // Explicitly NO legacy POLYCNV1 callbacks (o.spill_disk_conv / o.spill_disk_conv_direct unset).
+        return o;
+    };
+
+    auto seq_of = [](int32_t base, size_t n) {
+        std::vector<int32_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t) i;
+        return out;
+    };
+    std::vector<int32_t> conv_a = seq_of(10, 128);
+    std::vector<int32_t> conv_b = seq_of(200, 160);
+    const std::vector<int32_t> conv_batch = seq_of(500, 140);
+
+    // 1. Flush VRAM cur_ (with generated tail), RAM parked slot, and idle --batch slot into
+    //    `--conversation-cache-disk-dir` (.bcs store) with NO `--conversation-cache-dir` set.
+    {
+        Fake e;
+        Conversations<Fake> kept(e, make_opts());
+        check(kept.disk_enabled(), "disk_store flush test: DiskConversationStore enabled");
+        auto ask_simple = [&](std::vector<int32_t>& ids, int reply) {
+            const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+            for (int64_t i = from; i < n; ++i) {
+                kept.before(i, i + 1 == n);
+                e.eval(&ids[(size_t) i], 1);
+                kept.read(&ids[(size_t) i], 1);
+            }
+            kept.prompt_was(n);
+            for (int k = 0; k < reply; ++k) {
+                const int32_t t = 900 + k;
+                e.eval(&t, 1);
+                kept.read(&t, 1);
+                ids.push_back(t);
+            }
+        };
+        ask_simple(conv_a, 0);
+        ask_simple(conv_b, 8);   // cur_ stays in VRAM with 8 generated tokens past last checkpoint
+        check(kept.parked() == 1, "disk_store flush test: conv_a parked in RAM while conv_b in VRAM cur_");
+
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+              "disk_store flush_to_disk persists both VRAM cur_ and RAM parked slot");
+        check(kept.parked() == 1, "disk_store flush_to_disk is read-only and preserves live RAM parked count");
+
+        // Flush an idle completed --batch sequence bound on a separate engine sequence.
+        Fake batch_e;
+        batch_e.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        Conversations<Fake> batch_kept(batch_e, make_opts());
+        check(batch_kept.flush_bound_sequence_to_disk(conv_batch),
+              "disk_store flush_bound_sequence_to_disk persists idle completed --batch sequence");
+        check(batch_kept.flush_disk_for(std::chrono::milliseconds(5000)),
+              "disk_store flush_disk_for drains queued .bcs writes cleanly");
+    }
+
+    // 2. Cold restart with ONLY `disk_dir` set: all 3 conversations auto-index and restore bit-for-bit.
+    {
+        Fake e2;
+        Conversations<Fake> kept2(e2, make_opts());
+        check(kept2.disk_enabled(), "restarted disk_store enabled");
+        check(kept2.disk_stats().files >= 3, "all 3 flushed .bcs manifests indexed on cold restart");
+
+        // Follow-up on VRAM cur_ (conv_b including its 8 generated tokens) hits disk cache!
+        std::vector<int32_t> conv_b_next = conv_b;
+        conv_b_next.push_back(999);
+        const int64_t got_b = kept2.resume(conv_b_next);
+        check(got_b == (int64_t) conv_b.size(),
+              "disk_store cold restart restores VRAM cur_ including generated tail");
+        Fake ref_b;
+        ref_b.eval(conv_b.data(), (int64_t) conv_b.size());
+        check(e2.h == ref_b.h && e2.at == ref_b.at,
+              "disk_store restored cur_ matches fresh state bit-for-bit");
+
+        // Follow-up on RAM parked conv_a hits disk cache! Note: ask_simple(conv_a, 0) sets the last
+        // checkpoint before token 127 (`before(127, true)`), so parking cut conv_a to 127 tokens.
+        std::vector<int32_t> conv_a_next = conv_a;
+        conv_a_next.push_back(888);
+        const int64_t got_a = kept2.resume(conv_a_next);
+        check(got_a == (int64_t) conv_a.size() - 1, "disk_store cold restart restores parked RAM conv_a");
+        Fake ref_a;
+        ref_a.eval(conv_a.data(), got_a);
+        check(e2.h == ref_a.h && e2.at == ref_a.at,
+              "disk_store restored parked RAM conv_a matches fresh state bit-for-bit");
+
+        // Follow-up on idle --batch conv_batch hits disk cache bit-for-bit!
+        std::vector<int32_t> conv_batch_next = conv_batch;
+        conv_batch_next.push_back(777);
+        const int64_t got_batch = kept2.resume(conv_batch_next);
+        check(got_batch == (int64_t) conv_batch.size(),
+              "disk_store cold restart restores idle --batch conversation");
+        Fake ref_batch;
+        ref_batch.eval(conv_batch.data(), (int64_t) conv_batch.size());
+        check(e2.h == ref_batch.h && e2.at == ref_batch.at,
+              "disk_store restored --batch conversation matches fresh state bit-for-bit");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
+static void flush_to_disk_store_review_regressions() {
+    namespace fs = std::filesystem;
+    struct PosFake : Fake {
+        int64_t pos() const { return at; }
+    };
+    auto seq_of = [](int32_t base, size_t n) {
+        std::vector<int32_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t) i;
+        return out;
+    };
+    auto make_opts = [](const fs::path& dir) {
+        CacheOptions o;
+        o.park_slots = 4;
+        o.park_mib = 32;
+        o.park_min = 4;
+        o.checkpoints = 6;
+        o.every = 64;
+        o.disk_dir = dir.string();
+        o.disk_mib = 64;
+        o.disk_min_tokens = 4;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0x6162636465666768ull;
+        o.read_disk_env = false;
+        return o;
+    };
+    auto ask_pos = [](auto& eng, auto& kept, std::vector<int32_t>& ids, int reply) {
+        const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+        for (int64_t i = from; i < n; ++i) {
+            kept.before(i, i + 1 == n);
+            eng.eval(&ids[(size_t) i], 1);
+            kept.read(&ids[(size_t) i], 1);
+        }
+        kept.prompt_was(n);
+        for (int k = 0; k < reply; ++k) {
+            const int32_t t = 9000 + k;
+            eng.eval(&t, 1);
+            kept.read(&t, 1);
+            ids.push_back(t);
+        }
+    };
+
+    const fs::path base = fs::temp_directory_path() / "poly_flush_review_regressions";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+
+    // 1. P1: stale VRAM (`e_.pos() < end`) must be refused without touching save_rows or writing corrupt `.bcs`;
+    //    whereas a `cur_` whose rows [0..end) are already saved in RAM still flushes cleanly from RAM.
+    {
+        const fs::path d = base / "stale_vram";
+        fs::create_directories(d, ec);
+        PosFake e;
+        Conversations<PosFake> kept(e, make_opts(d));
+        std::vector<int32_t> conv = seq_of(100, 160);
+        ask_pos(e, kept, conv, 8);
+        const int64_t saves_before = e.save_rows_calls;
+        e.at = 10;   // stale/truncated VRAM with saved(cur_) == 0
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 0 && fr.skipped == 1, "P1 stale VRAM: flush refuses truncated VRAM cur_");
+        check(e.save_rows_calls == saves_before, "P1 stale VRAM: never calls save_rows on stale VRAM");
+        check(kept.disk_stats().files == 0, "P1 stale VRAM: zero corrupt .bcs files written");
+
+        // Now verify pure-RAM cur_ (parked then resumed back to cur_ with saved(cur_) >= end) still flushes even if e.at == 0.
+        const fs::path d2 = base / "ram_backed_cur";
+        fs::create_directories(d2, ec);
+        PosFake e2;
+        Conversations<PosFake> kept2(e2, make_opts(d2));
+        std::vector<int32_t> c1 = seq_of(200, 128);
+        std::vector<int32_t> c2 = seq_of(400, 128);
+        ask_pos(e2, kept2, c1, 0);   // marks include 127
+        ask_pos(e2, kept2, c2, 0);   // parks c1 (saves rows [0..127) to RAM)
+        // Resume c1 up to its parked end without running new tokens; c1 is now cur_ with saved(cur_) == 127.
+        std::vector<int32_t> c1_probe = c1;
+        c1_probe.push_back(99999);
+        check(kept2.resume(c1_probe) == 127, "P1 pure-RAM cur_: resumes parked c1 into cur_");
+        const int64_t saves_before_ram = e2.save_rows_calls;
+        e2.at = 0;   // even with e2.pos() == 0, cur_ has all rows [0..127) in RAM!
+        const auto fr2 = kept2.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+        check(fr2.flushed == 2 && fr2.skipped == 0, "P1 pure-RAM cur_: flushes RAM-backed cur_ and parked slot");
+        check(e2.save_rows_calls == saves_before_ram, "P1 pure-RAM cur_: flushes purely from RAM without calling save_rows");
+        check(kept2.disk_stats().files == 2, "P1 pure-RAM cur_: wrote both .bcs manifests cleanly");
+    }
+
+    // 2. P2: `current_is_prefix_of` + `flush_to_disk(..., skip_current=true)` skips redundant `--batch` seq 0 prefix.
+    {
+        const fs::path d = base / "skip_current";
+        fs::create_directories(d, ec);
+        PosFake e;
+        Conversations<PosFake> kept(e, make_opts(d));
+        std::vector<int32_t> parked_c = seq_of(10, 128);
+        std::vector<int32_t> prompt_c = seq_of(300, 160);
+        ask_pos(e, kept, parked_c, 0);
+        ask_pos(e, kept, prompt_c, 0);
+        std::vector<int32_t> batch_full = prompt_c;
+        batch_full.push_back(8001);
+        batch_full.push_back(8002);
+        std::vector<int32_t> unrelated = seq_of(700, 200);
+        check(kept.current_is_prefix_of(batch_full), "P2 skip_current: detects cur_ is prefix of batch slot");
+        check(!kept.current_is_prefix_of(unrelated), "P2 skip_current: false for unrelated batch slot");
+        const auto fr = kept.flush_to_disk(5000, /*skip_current=*/true, /*drain_disk_tier=*/true);
+        check(fr.flushed == 1 && fr.skipped == 0 && !fr.timed_out,
+              "P2 skip_current: skips cur_ and flushes only parked RAM slot");
+        check(kept.disk_stats().files == 1, "P2 skip_current: only 1 .bcs manifest written (no redundant prefix)");
+    }
+
+    // 3. P2: low-RAM host admission refusal (`o.admit == false`) bypasses async RAM queue and streams directly.
+    {
+        const fs::path d = base / "low_ram_stream";
+        fs::create_directories(d, ec);
+        bool allow_admit = true;
+        std::vector<int32_t> conv_ram = seq_of(50, 128);
+        std::vector<int32_t> conv_vram = seq_of(500, 160);
+        {
+            PosFake e;
+            CacheOptions o = make_opts(d);
+            o.admit = [&](size_t) { return allow_admit; };
+            o.available = [&]() -> std::optional<uint64_t> { return allow_admit ? (1ULL << 30) : uint64_t(1); };
+            Conversations<PosFake> kept(e, o);
+            ask_pos(e, kept, conv_ram, 0);
+            ask_pos(e, kept, conv_vram, 8);   // parks conv_ram while allow_admit=true
+            check(kept.parked() == 1, "P2 low-RAM: conv_ram parked before tight-RAM flush");
+
+            allow_admit = false;   // simulate WIN-234 tight host RAM at flush time
+            const auto fr = kept.flush_to_disk(5000);
+            check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+                  "P2 low-RAM: streamed direct write persists both VRAM cur_ and RAM parked slot");
+            check(kept.disk_stats().files == 2, "P2 low-RAM: both .bcs manifests persisted directly");
+        }
+        // Cold restart verifies bit-for-bit integrity of both streamed manifests.
+        {
+            PosFake e2;
+            Conversations<PosFake> kept2(e2, make_opts(d));
+            std::vector<int32_t> next_vram = conv_vram;
+            next_vram.push_back(777);
+            check(kept2.resume(next_vram) == (int64_t) conv_vram.size(),
+                  "P2 low-RAM: cold restart restores streamed VRAM cur_ including generated tail");
+            PosFake ref;
+            ref.eval(conv_vram.data(), (int64_t) conv_vram.size());
+            check(e2.h == ref.h && e2.at == ref.at, "P2 low-RAM: streamed VRAM state matches bit-for-bit");
+
+            std::vector<int32_t> next_ram = conv_ram;
+            next_ram.push_back(888);
+            const int64_t got_ram = kept2.resume(next_ram);
+            check(got_ram == (int64_t) conv_ram.size() - 1,
+                  "P2 low-RAM: cold restart restores streamed RAM parked slot");
+            PosFake ref_ram;
+            ref_ram.eval(conv_ram.data(), got_ram);
+            check(e2.h == ref_ram.h && e2.at == ref_ram.at, "P2 low-RAM: streamed RAM state matches bit-for-bit");
+        }
+    }
+
+    // 4. P2: `append_checkpoints` off-by-one when `keep_idx.size() == 1 + kDiskTurnStates` (4) + live end state.
+    {
+        const fs::path d = base / "cp_prune";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> conv = seq_of(900, 250);
+        {
+            PosFake e;
+            CacheOptions o = make_opts(d);
+            o.checkpoints = 4;   // exact 1 + kDiskTurnStates
+            o.every = 64;        // marks at 64, 128, 192, 249 (exact 4 marks, no drop_of)
+            Conversations<PosFake> kept(e, o);
+            ask_pos(e, kept, conv, 12);   // +12 generated tokens -> end=262, need_live_end_state=true -> 4+1 > 4!
+            const auto fr = kept.flush_to_disk(5000);
+            check(fr.flushed == 1 && fr.skipped == 0 && !fr.timed_out,
+                  "P2 cp_prune: flushes 4 existing marks + live end state cleanly");
+        }
+        // Cold restart: pruned to [64 (root), 192, 249, 262 (end)] -> checkpoint 128 MUST be pruned, 192 & 262 intact!
+        {
+            PosFake e2;
+            Conversations<PosFake> kept2(e2, make_opts(d));
+            std::vector<int32_t> div_128(conv.begin(), conv.begin() + 128);
+            div_128.push_back(55555);
+            check(kept2.resume(div_128) == 64,
+                  "P2 cp_prune: 128 checkpoint was pruned to stay within 1 + kDiskTurnStates (4) cap");
+
+            std::vector<int32_t> div_192(conv.begin(), conv.begin() + 192);
+            div_192.push_back(66666);
+            check(kept2.resume(div_192) == 192, "P2 cp_prune: retained tail checkpoint 192");
+
+            std::vector<int32_t> full_next = conv;
+            full_next.push_back(77777);
+            check(kept2.resume(full_next) == (int64_t) conv.size(), "P2 cp_prune: retained live end checkpoint 262");
+            PosFake ref;
+            ref.eval(conv.data(), (int64_t) conv.size());
+            check(e2.h == ref.h && e2.at == ref.at, "P2 cp_prune: end state matches bit-for-bit");
+        }
+    }
+
+    fs::remove_all(base, ec);
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -3726,9 +4239,12 @@ int main() {
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
+    flush_to_disk_store_and_bound_batch_slot_cases();
+    flush_to_disk_store_review_regressions();
 #endif
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();
+    flush_to_disk_and_bound_batch_slot_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

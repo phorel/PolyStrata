@@ -395,6 +395,17 @@ struct RouteArgs {
     float skip_weight;
     int skip_min, tail_renorm, bias_from_rank;
 };
+// Inkling validation (gate 5). Reduce modulo ln(2) before the Metal
+// exponential so conversion to base 2 loses fewer bits. The low part
+// compensates for rounding ln(2) to float. A one-ulp change in a sigmoid
+// weight can move the next pass across a Q8_1 rounding boundary.
+inline float ink_exp(float x) {
+    if (!(abs(x) <= 80.0f)) return exp(x);
+    float k = rint(x * 1.4426950408889634f);
+    float r = fma(k, -0.6931471805599453f, x);
+    r = fma(k, 1.904654323148236e-9f, r);
+    return ldexp(exp(r), int(k));
+}
 kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
     float p[16], pick[16], mx=-INFINITY;
@@ -427,7 +438,11 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
             pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0.0f) : -INFINITY;
         }
     } else {
-        for(int k=0;k<per;++k) { float x=p[k]; p[k]=a.gate==1 ? 1.0f/(1.0f+exp(-x)) : sqrt(x>20 ? x:log(1.0f+exp(x))); }
+        for(int k=0;k<per;++k) {
+            float x=p[k];
+            if (a.gate == 5) p[k] = 1.0f / (1.0f + ink_exp(-x));
+            else p[k]=a.gate==1 ? 1.0f/(1.0f+exp(-x)) : sqrt(x>20 ? x:log(1.0f+exp(x)));
+        }
     }
     if(a.gate!=3 && a.gate!=4) for(int k=0;k<per;++k) {
         int e=lane+32*k;
@@ -531,7 +546,7 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
             a.weights[ulong(row) * a.used + lane] = 0.0f;
             return;
         }
-        if (a.norm) mine /= max(sum, 6.103515625e-5f);
+        if (a.norm) mine /= a.gate == 5 ? sum + 1e-20f : max(sum, 6.103515625e-5f);
         if (a.escale) mine *= a.escale[my_id];
         if (a.w_scale != 0) mine *= a.w_scale;
         a.ids[ulong(row) * a.used + lane] = my_id;

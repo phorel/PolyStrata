@@ -255,10 +255,18 @@ static int test_route_gate4(g::Stream stream) {
         if (!near(float(sum2), 1.0)) ++fails;
     }
 
-    // 6. Invalid gate validation: gate < 0 and gate > 4 must still throw std::invalid_argument.
+    // 6. Inkling 2's sigmoid sum can be as small as its 1e-20 normalizer.
     {
         Dev d_lg(64 * 4), d_ids(8 * 4), d_w(8 * 4);
-        for (int bad_gate : {-1, 5}) {
+        const std::vector<float> logits(64, -48.f);
+        d_lg.put(logits.data(), logits.size() * sizeof(float));
+        p::route_rows(d_lg.f(), 64, 8, 1, 5, 1.f, nullptr, nullptr, true, 0.f, d_ids.i32(), d_w.f(), stream);
+        ck(g::stream_synchronize(stream));
+        const float prob = 1.f / (1.f + std::exp(48.f));
+        for (float w : d_w.read(8))
+            if (!near(w, prob / (8.f * prob + 1e-20f))) ++fails;
+
+        for (int bad_gate : {-1, 6}) {
             bool threw = false;
             try {
                 p::route_rows(d_lg.f(), 64, 8, 1, bad_gate, 1.0f, nullptr, nullptr, true, 0.0f,

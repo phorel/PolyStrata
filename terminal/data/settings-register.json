@@ -3931,19 +3931,21 @@
   {
    "name": "STRATA_COLD_LUT_CACHE",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14585,
+     "line": 14653,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
-   "code_default": null,
+   "code_default": "auto",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -37411,27 +37413,21 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9584,
+     "line": 9655,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9614,
+     "line": 9685,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13550,
+     "line": 13626,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 5038,
-     "backend": "cuda-hip",
-     "fn": "nopool_env"
     }
    ],
    "parse": "flag",
@@ -37444,7 +37440,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/models/inkling.md:232",
-    "docs/models/inkling.md:316"
+    "docs/models/inkling.md:316",
+    "docs/models/inkling.md:346",
+    "docs/models/inkling.md:348"
    ],
    "first_commit": "202c1ad843",
    "first_date": "2026-11-22",
@@ -37453,7 +37451,7 @@
    "last_date": "2026-12-10",
    "status": "rollback",
    "owner": "",
-   "note": "0: Inkling 2's experts outside VRAM go back to the mirror path instead of the CPU doorbell",
+   "note": "0 turns off the doorbell for all requests. nopool turns it off only when the bounded read pool is active, even with multi-row routing enabled.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37493,12 +37491,19 @@
   {
    "name": "STRATA_POLY_BELL_MULTI",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {
+     "file": "engine/src/poly/inkling2.cpp",
+     "line": 239,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8256,
+     "line": 8327,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37511,7 +37516,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/models/inkling.md:347"
+   ],
    "first_commit": "762a86dc72",
    "first_date": "2026-12-08",
    "since": null,
@@ -37519,7 +37526,7 @@
    "last_date": "2026-12-10",
    "status": "rollback",
    "owner": "poly",
-   "note": "0: roll back multi-row GPU doorbell for speculative verify windows (n <= kCpuRows, n * n_used <= kBellJobs) on CUDA partial-VRAM spill (default ON on CUDA, opt-in =1 on HIP; measured +15-23% MTP/DFlash2 on RTX 5060 8 GB; engine/src/poly/engine.cpp)",
+   "note": "0: roll back multi-row GPU doorbell for speculative verify windows (n <= kCpuRows, n * n_used <= kBellJobs) on CUDA partial-VRAM spill (default ON on CUDA, opt-in =1 on HIP; measured +15-23% MTP/DFlash2 on RTX 5060 8 GB; engine/src/poly/engine.cpp). Also disables the Inkling 2 multi-row opt-in on NVIDIA and Mac.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39883,6 +39890,43 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in Hybrid DFlash2 speculative mode: solo seq-0 uses DFlash2 block verify while concurrent batch >=2 falls back to MTP/batch decode (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_INKLING_BELL_MULTI",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/inkling2.cpp",
+     "line": 237,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/inkling2.cpp",
+     "line": 242,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/inkling.md:334"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Set to 1 for independent Inkling 2 decode rows only. NVIDIA validation pending. Metal keeps deferred experts on the host.",
    "retire_after": "",
    "retired_in": ""
   },

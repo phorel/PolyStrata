@@ -24,6 +24,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -105,9 +106,11 @@ public:
 
     /// Acquire a host buffer of `bytes` bytes (from prefaulted pool on exact size match, else freshly allocated).
     std::shared_ptr<DiskHostBuffer> acquire(size_t bytes);
-    /// Return a buffer to the pool if it matches the target size and budget allows.
+    /// Return a matching buffer if the pool is active and has room. While drained, drop it.
     void recycle(std::shared_ptr<DiskHostBuffer> buf);
-    /// Discard all cached prefaulted buffers immediately (e.g. under host RAM pressure).
+    /// Release all cached buffers and pause refills until the next target-size acquire() takes mu_.
+    /// Does not wait for admission or page touching. An attempt already in flight cannot publish,
+    /// even if acquire() resumes the pool before it finishes. Checked-out buffers remain valid.
     void drain();
 
     uint64_t budget_bytes() const { return budget_bytes_; }
@@ -117,6 +120,7 @@ public:
 
 private:
     void worker();
+    bool can_cache_locked() const { return !paused_ && target_bytes_ <= budget_bytes_ - cached_bytes_; }
 
     uint64_t budget_bytes_ = 0;
     size_t target_bytes_ = 0;
@@ -126,6 +130,8 @@ private:
     std::deque<std::shared_ptr<DiskHostBuffer>> ready_;
     uint64_t cached_bytes_ = 0;
     bool stop_ = false;
+    bool paused_ = false;
+    bool cancel_refill_ = false;  // Only the single worker clears this, when starting a new attempt.
     std::atomic<uint64_t> hits_{0};
     std::thread thread_;
 };
@@ -279,6 +285,9 @@ public:
 
     /// Wait until all queued async writes complete and release their snapshot RAM.
     void flush(const std::function<void()>& waiting = {});
+
+    /// Wait up to `timeout` until all queued async writes complete. Returns true if drained.
+    bool flush_for(std::chrono::milliseconds timeout);
 
     uint64_t queued_bytes() const;
     DiskStoreStats stats() const;

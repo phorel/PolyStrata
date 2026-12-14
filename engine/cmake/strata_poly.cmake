@@ -82,6 +82,8 @@ endif()
 
 # The opt-in lifecycle is a host-only test, including on non-CUDA builds.
 if(STRATA_BUILD_TESTS)
+  add_executable(poly_bell_limits_test src/poly/bell_limits_test.cpp)
+  add_test(NAME poly_bell_limits_test COMMAND poly_bell_limits_test)
   add_executable(poly_hip_value_split_policy_test src/poly/hip_value_split_policy_test.cpp)
   add_test(NAME poly_hip_value_split_policy_test COMMAND poly_hip_value_split_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
