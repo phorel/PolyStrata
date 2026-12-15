@@ -216,10 +216,13 @@ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
 
 // Exact E2M1x2 -> FP16x2 conversion (low nibble -> low half, high nibble -> high half).
 // Uses native Blackwell PTX on sm_120a / sm_121a and a branchless 5-op __byte_perm sequence on sm_80 / sm_89 / sm_90.
+// Unpacks via mov.b32 {h0, h1} + mov.b16 {b0, b1} (matching cuda_fp4.hpp): 4x.b8 mov.b32 unpack crashes CUDA 12.8/12.9 ptxas (#693).
 __device__ __forceinline__ uint32_t poly_e2m1x2_f16x2(uint32_t byte_val) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
     uint32_t out;
-    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+    asm("{ .reg .b16 h0, h1; .reg .b8 b0, b1;\n"
+        "  mov.b32 {h0, h1}, %1; mov.b16 {b0, b1}, h0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0; }"
         : "=r"(out)
         : "r"(byte_val));
     return out;
@@ -231,7 +234,8 @@ __device__ __forceinline__ uint32_t poly_e2m1x2_f16x2(uint32_t byte_val) {
 
 __device__ __forceinline__ void poly_e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
+    asm("{ .reg .b16 h0, h1; .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {h0, h1}, %4; mov.b16 {b0, b1}, h0; mov.b16 {b2, b3}, h1;\n"
         "  cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1;\n"
         "  cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
@@ -2527,7 +2531,7 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg, void* q8_out) {
+                      const float* qg, void* q8_out, int kv_len_hint) {
     const int mode = qsa_v3_mode();
     if (mode <= 0 || rows <= 0) return false;
     int dev = 0;
@@ -2644,9 +2648,13 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // QSA Prompt Block-Union Attention (STRATA_POLY_QSA_UNION, G == 8, ULIMIT=2048, PR #1964):
     // reuses dead `part_buf` (score_) for UnionTile scratch (0 extra VRAM), falling back per tile to
     // prompt_attn_warp_kernel whenever a tile's block union exceeds ULIMIT.
-    // Auto default (mode 1) engages for FP16 KV; explicit =1 (mode 2) enables all 3 KV formats (FP16/Q8_0/NVFP4).
+    // Auto default (mode 1) engages for FP16 KV on short-to-medium contexts (kv_len <= 16384) and full chunks
+    // (rows >= 128), where adjacent queries share enough selected blocks for unioning to pay off; at 32K-100K+
+    // diverse contexts or short multi-turn resume batches, union overflow + fallback costs +25-30% prefill time.
+    // Explicit STRATA_POLY_QSA_UNION=1 (mode 2) forces all 3 KV formats and all lengths.
     const int u_mode = qsa_union_mode();
-    const bool use_union = (u_mode >= 2) || (u_mode == 1 && kv_mode == KV3_FP16);
+    const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
+    const bool use_union = (u_mode >= 2) || (u_mode == 1 && auto_union_ok);
     if (G == UHEADS && use_union && part_buf != nullptr &&
         part_floats * sizeof(float) >= sizeof(UnionTile) + 256u) {
         const size_t scratch_b = part_floats * sizeof(float);

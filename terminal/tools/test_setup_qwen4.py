@@ -749,6 +749,126 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
                 self.assertTrue(setup.done(s))
                 self.assertIn("whole", s.with_name(s.name + ".done").read_text(encoding="utf-8"))
 
+    def _swift_install(self, t: Path, model: str = "IQ3_XXS", **overrides):
+        """The install_qwen4 answers for UkisAI's Swift GSQ-RCO family (`_run_install` passes the family name itself)."""
+        return self._base_args(t, family="qwen4-gsq-swift", model=model, vision="no", **overrides)
+
+    def test_qwen4_gsq_swift_catalog_pins_and_recommendation(self):
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq-swift"]
+        self.assertEqual(fam["engine"], "poly")
+        self.assertEqual(fam["arch"], "qwen4exp")
+        self.assertEqual(fam["tag"], "qwen4-gsq-swift-")
+        self.assertNotEqual(fam["title"], setup.QWEN4_FAMILIES["qwen4-gsq"]["title"])
+        self.assertEqual(list(fam["models"]), ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"])
+        self.assertRegex(setup.HF_REVISIONS[setup.QWEN4_SWIFT_REPO], HEX40)
+        self.assertIn(setup.QWEN4_SWIFT_REPO, setup.REPO_PINS)
+        self.assertIs(setup.REPO_PINS[setup.QWEN4_SWIFT_REPO], setup.QWEN4_SWIFT_GSQ_FILES)
+        for q in fam["models"]:
+            name = fam["file"].format(q=q, i=1)
+            self.assertIn(name, setup.QWEN4_SWIFT_GSQ_FILES)
+            size, sha = setup.QWEN4_SWIFT_GSQ_FILES[name]
+            self.assertRegex(sha, HEX64)
+            self.assertGreater(size, 10_000_000_000)
+            self.assertTrue(fam["hf"].format(q=q).endswith("/"))
+            # the file's second shard is the n-gram table: the same bytes ISTA-DASLab's builds and Unsloth's Q6_K_XL
+            # shard 2 use, so the cross-tier sharing finds it and every size's folder gets a link, not a download
+            second = name.replace("-00001-", "-00002-")
+            self.assertEqual(setup.model_file(fam, q, 2), second)
+            self.assertNotIn(second, setup.QWEN4_SWIFT_GSQ_FILES)   # a name the Hub does not publish is not pinned
+            self.assertEqual(setup.table_pin(fam, second),
+                             setup.QWEN4_FILES["Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"])
+            self.assertEqual(setup.shard_pin(fam, second), setup.table_pin(fam, second))
+            d = fam["models"][q]
+            self.assertAlmostEqual(d["download_gb"],
+                                   setup.QWEN4_SWIFT_GSQ_FILES[name][0] / 1e9 + d["ple_gb"], places=1)
+        self.assertEqual(setup.QWEN4_SWIFT_GSQ_FILES[fam["shard2_file"]][0], 21_760_487_616)
+        self.assertIsNone(setup.table_pin(fam, fam["shard2_file"]))  # the table's own name is its plain pin
+        self.assertIsNone(setup.shard_pin(fam, "something-else.gguf"))
+        self.assertTrue(fam["shard2_hf"].endswith("/ngram/"))
+        self.assertTrue(setup.file_pin(fam["shard2_hf"] + fam["shard2_file"]))
+        # shard 2 is fetched from ngram/ under the table's own name, not from a -00002-of-00002.gguf the Hub lacks
+        self.assertEqual(setup.shard_url(fam, "IQ3_XXS", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"),
+                         fam["shard2_hf"] + fam["shard2_file"])
+        self.assertEqual(setup.file_pin(fam["hf"] + fam["file"].format(q="IQ2_S", i=1))[0], 13_386_391_776)
+        self.assertEqual(setup.qwen4_recommended_size(fam, 16), "IQ2_S")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 20), "Q2_K_XL")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 24), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_XXS")
+        # the n-gram table is not counted as model files by the fit label
+        from strata_control import fit_label
+        self.assertEqual(fit_label.files_gb("qwen4-gsq-swift", "IQ2_S", fam["models"]["IQ2_S"]), 13.3)
+
+    def test_qwen4_gsq_swift_installs_one_file_plus_the_shared_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._swift_install(t)
+            rc, out, _eng, cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            urls = [u for u, _ in dl]
+            self.assertEqual(len(urls), 2, urls)      # shard 1 and the n-gram table; never the 40.96 GB BF16 one
+            self.assertTrue(any(u.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file") for u in urls), urls)
+            self.assertTrue(any(u.endswith("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf") for u in urls), urls)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-swift-IQ3_XXS"
+            shard2 = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(shard2.is_file(), shard2)
+            self.assertTrue(setup.done(shard2))
+            # the engine opens the second file as -00002-of-00002.gguf beside shard 1
+            self.assertIn(str(folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), cmds[-1])
+            cfg = json.loads((t / "strata-qwen4-gsq-swift-iq3_xxs.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["arch"], "qwen4exp")
+            self.assertEqual(cfg["model_name"], "swift-qwen4-35b-a3b-gsq-rco-iq3_xxs")
+            self.assertEqual(cfg["display_name"], "Swift Qwen4-35B-A3B GSQ-RCO IQ3_XXS")
+            args = cfg["args"]
+            self.assertTrue(args[args.index("--model") + 1].endswith("-IQ3_XXS-00001-of-00002.gguf"))
+            self.assertNotIn("--draft-model", args)   # the MTP block is inside shard 1
+            self.assertEqual(setup.choices_from_config(t / "strata-qwen4-gsq-swift-iq3_xxs.json")["family"],
+                             "qwen4-gsq-swift")
+
+    def test_qwen4_gsq_swift_reuses_a_table_another_qwen4_size_already_has(self):
+        """The Swift table is the same bytes the ISTA-DASLab GSQ-RCO builds link: a finished copy anywhere in the
+        qwen4 model folders is hardlinked into the Swift folder, not downloaded again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            other = models_dir / "qwen4-gsq-IQ3_XXS"
+            other.mkdir(parents=True)
+            sibling = other / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            sibling.write_bytes(b"stub")
+            setup.mark(sibling, f"sha256 {setup.QWEN4_SWIFT_GSQ_FILES[setup.QWEN4_FAMILIES['qwen4-gsq-swift']['shard2_file']][1]}")
+            a = self._swift_install(t)
+            rc, out, _eng, _cmds, dl = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(any("/ngram/" in u for u, _ in dl), dl)  # the identical table is already on the disk
+            linked = models_dir / "qwen4-gsq-swift-IQ3_XXS" / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            self.assertTrue(linked.is_file(), linked)
+            if hasattr(os, "link"):                                   # the same bytes, not 21.8 GB copied
+                self.assertEqual(linked.stat().st_ino, sibling.stat().st_ino)
+
+    def test_qwen4_gsq_swift_verifies_a_linked_table_against_the_pin_of_its_own_name(self):
+        """The name in each size's folder is not on the Hub: the SHA-256 check must ask the family's shard 2, not the
+        file name, or a link (and a finished download) would be refused with a KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            models_dir = t / "models"
+            folder = models_dir / "qwen4-gsq-swift-IQ3_XXS"
+            folder.mkdir(parents=True)
+            first = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            first.write_bytes(b"stub")
+            setup.mark(first)
+            # a shard 2 of the pinned size, marked as verified: the mark is what verify_sha256 trusts
+            second = folder / "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+            second.write_bytes(b"x" * 16)
+            os.truncate(second, setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq-swift"], second.name)[0])
+            pin = setup.shard_pin(setup.QWEN4_FAMILIES["qwen4-gsq-swift"], second.name)
+            setup.mark(second, f"sha256 {pin[1]}")
+            a = self._swift_install(t, gguf_dir=str(folder))
+            seen = []
+            rc, out, _eng, _cmds, dl = self._run_install(t, a, verify=lambda p, size, sha, **kw: seen.append((p.name, sha)))
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(dl, [])                                 # both files are there
+            self.assertIn((second.name, pin[1]), seen)
+
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -898,6 +1018,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
             for fam_name, model, cfg_name in (
                 ("qwen4", "UD-IQ2_XS", "strata-qwen4-ud-iq2_xs.json"),
                 ("qwen4-gsq", "IQ2_S", "strata-qwen4-gsq-iq2_s.json"),
+                ("qwen4-gsq-swift", "IQ2_S", "strata-qwen4-gsq-swift-iq2_s.json"),
             ):
                 for cli_kv in ("nvfp4", "fp4"):
                     with self.subTest(family=fam_name, kv=cli_kv), tempfile.TemporaryDirectory() as tmp:

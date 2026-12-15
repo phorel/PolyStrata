@@ -31,6 +31,11 @@ namespace strata::poly {
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
+#if !defined(STRATA_GPU_SYCL)
+    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
+#else
+    static constexpr int kLandingRows = kMaxRows;
+#endif
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
@@ -179,6 +184,21 @@ public:
     /// Split async draft API: launch graph on internal stream, then wait and read picks.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+
+#if !defined(STRATA_GPU_SYCL)
+    /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
+    /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
+    /// real committed ring KV + Block 1's 70 KB speculative KV scratch (`spec_k`/`spec_v`, zero ring pollution!).
+    /// Writes up to `max_drafts()` additional tokens/probs (extending horizon from B=8 to B=15).
+    bool chain_supported() const;
+    bool draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t* drafts2, float* probs2, std::string& err);
+#else
+    bool chain_supported() const { return false; }
+    bool draft_chain(int64_t, int32_t, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: chain draft not implemented on this backend";
+        return false;
+    }
+#endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     /// Opt-in STRATA_POLY_MEGA_GRAPH=1 API: device metadata already written on GPU by verify-tail kernel;

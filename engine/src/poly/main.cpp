@@ -608,11 +608,16 @@ private:
     std::thread th_;
 };
 
+struct Session;
 uint64_t session_binds(const Engine& engine);
 std::filesystem::path session_path(const std::string& name);
 std::string path_utf8(const std::filesystem::path& p);
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
-                                                     const strata::poly::PrefixStreamLoader& load);
+                                                     const strata::poly::PrefixStreamLoader& load,
+                                                     bool touch_mtime = true,
+                                                     const char* label = "shared prefix cache",
+                                                     bool unlink_on_corrupt = true);
+std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io);
 
 // What the conversation cache is told on the command line.
 struct CacheFlags {
@@ -654,6 +659,8 @@ struct Session {
     int most;                             // the tokens of a window at most; 1: no guesses
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
+    std::vector<int32_t> repeats_synced;
+    strata::poly::ContextSuffixAutomaton sam;
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
@@ -777,6 +784,12 @@ struct Session {
                 return load_shared_prefix_file(e, sp_binds, path, load);
             };
         }
+        const uint64_t pin_binds = sp_binds ? sp_binds : (cd_binds ? cd_binds : session_binds(e));
+        o.load_disk_pin = [&e, pin_binds](const std::string& path,
+                                          const strata::poly::PrefixStreamLoader& load) {
+            return load_shared_prefix_file(e, pin_binds, path, load, /*touch_mtime=*/false, "disk pin",
+                                           /*unlink_on_corrupt=*/false);
+        };
         if (!f.conv_cache_dir.empty() && cd_writer) {
             const std::filesystem::path dir = session_path(f.conv_cache_dir);
             o.spill_disk_conv = [cd_writer, dir, cd_binds](strata::poly::ConvDiskPayload&& payload,
@@ -991,7 +1004,7 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids);
+        r.resume = kept.resume(ids, prefill_only);
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -1010,7 +1023,7 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         kept.turn_at(turn_at);
-        if (flags.o.auto_prefix_mib > 0 && prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -1028,6 +1041,7 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+        if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
@@ -1142,12 +1156,23 @@ struct Session {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
             return !(v != nullptr && v[0] == '0');
         }();
-        strata::poly::ContextSuffixAutomaton sam;
         if (look) {
-            repeats.reset();
-            repeats.append(history.data(), history.size());
+            const size_t prev_n = repeats_synced.size();
+            const bool prefix_ok =
+                history.size() >= prev_n &&
+                (prev_n == 0 || std::memcmp(repeats_synced.data(), history.data(), prev_n * sizeof(int32_t)) == 0);
+            if (prefix_ok) {
+                if (history.size() > prev_n) {
+                    repeats.append(history.data() + prev_n, history.size() - prev_n);
+                    repeats_synced.insert(repeats_synced.end(), history.begin() + (ptrdiff_t) prev_n, history.end());
+                }
+            } else {
+                repeats.reset();
+                repeats.append(history.data(), history.size());
+                repeats_synced = history;
+            }
         }
-        if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
+        if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -1164,7 +1189,10 @@ struct Session {
             ++r.produced;
             flush_decode_window(false);
             history.push_back(t);
-            if (look) repeats.append(t);
+            if (look) {
+                repeats.append(t);
+                repeats_synced.push_back(t);
+            }
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
@@ -1180,22 +1208,60 @@ struct Session {
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
             const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
-            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            // Cap SAM burst verify at 15 (the captured RO-verify CUDA Graph horizon): M=15 verifies in ~6 ms inside
+            // a captured CUDA Graph with zero GDN snapshots, whereas M=31/63 falls off RO-verify into uncaptured
+            // mmvq_slots_kernel + cuLibraryLoadData (~100-188 ms).
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(15, burst_max) : most;
             int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
-                (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
-            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 48}));
+                (size_t) std::max({most, aimd_cap, 16, (int) strata::spec::DraftPolicy::kMaxT}));
+            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 64}));
             int32_t sam2_buf[8] = {};
             int32_t* const w = w_buf.data();
-            int32_t d[strata::spec::DraftPolicy::kMaxT];
-            float dp[strata::spec::DraftPolicy::kMaxT];
+            constexpr int kMaxDraftArr = strata::spec::DraftPolicy::kMaxT > 16 ? strata::spec::DraftPolicy::kMaxT : 16;
+            int32_t d[kMaxDraftArr];
+            float dp[kMaxDraftArr] = {};
             strata::poly::PolyTreeSpec pruned_tree{};
             strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
-            const bool use_dcut = engine.guesses_at_once() && !use_leviathan && Guesses::dcut_enabled();
+            const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
+                                  Guesses::dcut_enabled();
+            static const bool chain_cascade_on = [] {
+                const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
+                return !(v != nullptr && v[0] == '0');
+            }();
+            static const float chain_thresh_env = [] {
+                const char* v = std::getenv("STRATA_POLY_CHAIN_THRESH");
+                if (!v || !*v) return -1.0f;
+                return (float) std::atof(v);
+            }();
+            const bool all_cached_now = engine.total_experts() > 0 && engine.cached_experts() >= engine.total_experts();
+            const float cache_frac_now = engine.total_experts() > 0
+                                             ? (float) engine.cached_experts() / (float) engine.total_experts()
+                                             : 1.0f;
+            // Online EMA latency tracker for 8-row window() vs 9..15-row RO burst_window() and Block 2 draft.
+            double ema_win8_ms = all_cached_now ? 8.5 : 32.0;
+#if defined(STRATA_GPU_METAL)
+            // On Metal, M=8 runs single-sync fused DFlash2 + fused GR/MoE waves whereas M=9..15 RO burst uses
+            // unfused multi-chunk paths (~1.75x slower), so initialize the cost ratio and confidence gate higher.
+            double ema_burst15_ms = all_cached_now ? 15.0 : 42.0;
+#else
+            double ema_burst15_ms = all_cached_now ? 12.0 : 40.0;
+#endif
+            double ema_chain_draft_ms = 1.5;
+            double ema_blk2_cal = 0.85;
+            double ema_win8_tps = 0.0;
+            double ema_chain_tps = 0.0;
+            int chain_rounds = 0;
+#if defined(STRATA_GPU_METAL)
+            const float def_chain_thresh = all_cached_now ? 0.25f : (cache_frac_now >= 0.35f ? 0.15f : 0.25f);
+#else
+            const float def_chain_thresh = all_cached_now ? 0.05f : (cache_frac_now >= 0.35f ? 0.10f : 0.20f);
+#endif
+            float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
             const int mtp_cum_env = Guesses::mtp_cum_env();
             const bool use_mtp_cum =
                 !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
@@ -1292,16 +1358,21 @@ struct Session {
                 if (omni_tree_on && most > 1 && room) {
                     const int max_sam = std::max(most - 1, aimd_cap - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
-                    // Omni-Tree v2: high-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition).
-                    // Require >=2 full-window streaks when MEGA_GRAPH is active so short coincidental copies stay
-                    // inside captured CUDA Graphs, then ramp 15 (zero-replay RO) -> 32 -> 48 on real copy blocks.
+                    // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
+                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10),
+                    // or ramp 15 -> 31 -> 63 on verified copy streaks (100% lossless greedy equivalence).
                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
-                    if (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most && engine.can_burst_window()) {
+                    const bool instant_sam15 = (sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15);
+                    const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
+                    if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
+                        eff_burst_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                        const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
-                        if (burst_want > most) {
-                            const int bt = burst_want;
+                        const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
+                        // Quantize RO-verify burst size to {12, 15} (matching Tier 3) so CUDA Graph capture never thrashes
+                        // across 9/10/11/13/14; shorter matches run inside the already-captured most=8 graph.
+                        const int bt = burst_want >= 15 ? 15 : (burst_want >= 12 ? 12 : 0);
+                        if (bt > most) {
                             w[0] = t;
                             std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);
                             prefetched_draft = false;
@@ -1352,7 +1423,9 @@ struct Session {
                             r.guessed_right += right + (more ? 0 : 1);
                             if (right == bt - 1 && more) {
                                 ++sam_streak;
-                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? std::max(bt, aimd_win) * 2 : aimd_win + 16);
+                                // Tile-aligned ramp: 15 -> 31 -> 63
+                                const int next_w = bt < 31 ? 31 : 63;
+                                aimd_win = std::min(aimd_cap, std::max(aimd_win, next_w));
                             } else if (right >= most) {
                                 // Partial RO burst still accepted > most tokens: keep streak alive at modest cap
                                 aimd_win = std::max(std::min(15, aimd_cap), std::min(aimd_win, right + 4));
@@ -1423,7 +1496,20 @@ struct Session {
                             dctx.clear();
                         }
                     }
-                    if (use_dcut && max_d > 0) {
+                    if (engine.is_dmtp_active() && !use_leviathan && max_d > 0) {
+                        // DMTP already applies its own adaptive confidence cut inside Qwen4::guess_block();
+                        // skip Guesses::dcut / takes() to eliminate double-cutting.
+                        const Clock::time_point asked_at = Clock::now();
+                        d[0] = engine.draft(t, 0, &dp[0]);
+                        ++drafts_called;
+                        const int avail = std::min(max_d, engine.block_drafts());
+                        for (int i = 1; i < avail; ++i) {
+                            d[i] = engine.block_token(i);
+                            dp[i] = engine.block_prob(i);
+                        }
+                        n_d = avail;
+                        (void) asked_at;
+                    } else if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
                         if (use_prefetched) {
@@ -1450,8 +1536,10 @@ struct Session {
                         engine.finish_fused_draft();
                         const int avail = std::min(max_d, engine.block_drafts());
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+                            const float p = engine.block_prob(i);
                             d[n_d] = engine.block_token(i);
-                            if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                            dp[n_d] = p;
+                            if (!guesses.takes(n_d, p, 0.0)) break;
                             ++n_d;
                         }
                     } else if (use_mtp_cum) {
@@ -1462,6 +1550,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            dp[n_d] = p;
                             if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
@@ -1469,6 +1558,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            dp[n_d] = p;
                             ++drafts_called;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
@@ -1573,8 +1663,9 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && most > 1 && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
-                        active_tree == nullptr && sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
+                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
+                        s.temperature <= 0.0f && !use.lookup && active_tree == nullptr &&
+                        sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
@@ -1652,6 +1743,162 @@ struct Session {
                     if (lookup_aimd) aimd_win = most;
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
+                }
+                // Tier 2 (Zero-Cost DFlash2 + SAM-Tail -> M<=15) & Tier 3 (2-Block Chained DFlash2 -> M<=15):
+                // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
+                // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
+                // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
+                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                    s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
+                    engine.max_burst_window() >= 15) {
+                    const int64_t ctx_room = engine.max_context() - draft_pos;
+                    const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                    const int ext_cap = (int) std::min<int64_t>({15, ctx_room, tok_room});
+                    if (ext_cap > most) {
+                        const int n_blk1 = use.t - 1;
+                        int ext_total = n_blk1;
+                        bool did_chain = false;
+                        // Tier 2: zero-cost SAM tail continuation right after Block 1's neural drafts [d[0..6]]
+                        if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f)) {
+                            int32_t tail_buf[8] = {};
+                            int tail_match = 0;
+                            const int tail_k = sam.propose_after(d, n_blk1, ext_cap - 1 - n_blk1, tail_buf, &tail_match);
+                            if (tail_match >= 4 && tail_k >= 2) {
+                                for (int i = 0; i < tail_k; ++i) {
+                                    d[n_blk1 + i] = tail_buf[i];
+                                    dp[n_blk1 + i] = 0.92f;
+                                }
+                                ext_total = n_blk1 + tail_k;
+                            }
+                        }
+                        // Tier 3: 2-Block Self-Speculative Chained DFlash2 (B=8 -> B=15, 70 KB spec_kv scratch).
+                        // Require >=22% VRAM expert cache on offload GPUs so heavy RAM-offload quants (e.g., Q4_K_XL
+                        // on 8 GB VRAM) do not pay extra cold-expert CPU misses on rejected Block-2 tokens.
+                        if (ext_total < ext_cap - 2 && engine.can_draft_extend() && n_blk1 == 7 && ext_cap >= 11 &&
+                            (all_cached_now || cache_frac_now >= 0.22f || chain_thresh_env >= 0.0f)) {
+                            float prod_p = 1.0f;
+                            float sum_p = 0.0f;
+                            for (int i = 0; i < n_blk1; ++i) {
+                                prod_p *= std::clamp(dp[i], 0.0f, 1.0f);
+                                sum_p += dp[i];
+                            }
+                            const float avg_p = sum_p / (float) n_blk1;
+#if defined(STRATA_GPU_METAL)
+                            const bool conf_ok = (prod_p >= chain_prod_thresh) ||
+                                                 (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.78f && dp[n_blk1 - 1] >= 0.55f) ||
+                                                 (all_cached_now && avg_p >= 0.88f && dp[n_blk1 - 1] >= 0.75f);
+#else
+                            const bool conf_ok = (prod_p >= chain_prod_thresh) ||
+                                                 (!all_cached_now && cache_frac_now >= 0.35f && avg_p >= 0.72f && dp[n_blk1 - 1] >= 0.45f) ||
+                                                 (all_cached_now && avg_p >= 0.80f && dp[n_blk1 - 1] >= 0.65f);
+#endif
+                            if (conf_ok) {
+                                int32_t d2[8] = {};
+                                float dp2[8] = {};
+                                const Clock::time_point ct0 = Clock::now();
+                                const int got2 = engine.draft_extend(d[n_blk1 - 1], n_blk1, d2, dp2);
+                                const double cms = ms_since(ct0);
+                                if (got2 > 0) {
+                                    ema_chain_draft_ms = 0.85 * ema_chain_draft_ms + 0.15 * cms;
+                                    const int avail2 = std::min(got2, ext_cap - 1 - n_blk1);
+                                    // Pick optimal quantized M in {most, 12, 15} (<=2 CUDA Graph sizes -> zero capture thrash!)
+                                    // Evaluate using dp2[] before writing d[]/dp[] so a rejected Block 2 preserves any Tier 2 SAM-tail.
+                                    double p_reach = 1.0;
+                                    double e_acc = 1.0;
+                                    for (int i = 0; i < n_blk1; ++i) {
+                                        p_reach *= std::clamp((double) dp[i], 0.0, 0.995);
+                                        e_acc += p_reach;
+                                    }
+                                    int best_m = most;
+                                    double best_rate = e_acc / std::max(0.5, ema_win8_ms);
+                                    const int max_m = 1 + n_blk1 + avail2;
+                                    for (int j = 0; j < avail2; ++j) {
+                                        const int m_cand = most + 1 + j;
+                                        p_reach *= std::clamp((double) dp2[j] * ema_blk2_cal, 0.0, 0.995);
+                                        e_acc += p_reach;
+                                        if (m_cand != 12 && m_cand != max_m) continue;
+                                        const double frac = (double) (m_cand - most) / 7.0;
+                                        const double est_ms = ema_win8_ms + frac * std::max(0.5, ema_burst15_ms - ema_win8_ms);
+                                        const double rate = e_acc / std::max(0.5, est_ms);
+                                        if (rate > best_rate) {
+                                            best_rate = rate;
+                                            best_m = m_cand;
+                                        }
+                                    }
+                                    if (best_m > most) {
+                                        const int take2 = std::min(avail2, best_m - 1 - n_blk1);
+                                        for (int i = 0; i < take2; ++i) {
+                                            d[n_blk1 + i] = d2[i];
+                                            dp[n_blk1 + i] = dp2[i];
+                                        }
+                                        ext_total = best_m - 1;
+                                        did_chain = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (ext_total > n_blk1) {
+                            const int bt = 1 + ext_total;
+                            w[0] = t;
+                            std::copy(d, d + ext_total, w + 1);
+                            prefetched_draft = false;
+                            engine.clear_fused_draft();
+                            strata::poly::dflash2_draw_context().clear();
+                            int right = 0;
+                            bool more = true;
+                            int32_t next_t = t;
+                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                                for (int j = 0; j < m; ++j) {
+                                    const int idx = off + j;
+                                    if (idx < bt - 1) {
+                                        next_t = engine.picked(j);
+                                        if (next_t == w[idx + 1]) {
+                                            more = show(next_t, /*flush=*/false);
+                                            if (!more) return false;
+                                            ++right;
+                                        } else {
+                                            return false;
+                                        }
+                                    } else {
+                                        next_t = engine.picked(j);
+                                    }
+                                }
+                                return true;
+                            });
+                            t = next_t;
+                            engine.burst_keep(right + 1);
+                            kept.read(w, right + 1);
+                            flush_tokens();
+                            const double rms = ms_since(round);
+                            if (!engine.took_record()) {
+                                const double frac = std::max(0.2, (double) (bt - most) / 7.0);
+                                const double implied15 = ema_win8_ms + (rms - ema_win8_ms) / frac;
+                                if (implied15 > 0.5 && implied15 < 500.0)
+                                    ema_burst15_ms = 0.85 * ema_burst15_ms + 0.15 * implied15;
+                                if (did_chain) {
+                                    const double round_tps = (double) (right + 1) * 1000.0 / std::max(0.5, rms);
+                                    ema_chain_tps = chain_rounds == 0 ? round_tps : (0.85 * ema_chain_tps + 0.15 * round_tps);
+                                    ++chain_rounds;
+                                    if (right >= n_blk1) {
+                                        const int b2_acc = right - n_blk1;
+                                        const double obs_cal = (double) (b2_acc + 1) / (double) (bt - most + 1);
+                                        ema_blk2_cal = std::clamp(0.85 * ema_blk2_cal + 0.15 * (0.55 + 0.55 * obs_cal), 0.50, 0.98);
+                                    }
+                                    if (chain_thresh_env < 0.0f && chain_rounds >= 4 && ema_win8_tps > 0.0) {
+                                        if (ema_chain_tps < ema_win8_tps * 0.96)
+                                            chain_prod_thresh = std::min(0.85f, chain_prod_thresh + 0.04f);
+                                        else if (ema_chain_tps > ema_win8_tps * 1.06)
+                                            chain_prod_thresh = std::max(all_cached_now ? 0.03f : 0.06f, chain_prod_thresh - 0.02f);
+                                    }
+                                }
+                            }
+                            r.guessed += bt - 1;
+                            r.guessed_right += right + (more ? 0 : 1);
+                            if (use_dcut && dcut_sent > 0) guesses.observe_block(n_blk1, std::min(right, n_blk1));
+                            if (!more) break;
+                            continue;
+                        }
+                    }
                 }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
@@ -1775,14 +2022,21 @@ struct Session {
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
+                const double win_round_ms = ms_since(round);
+                const bool win_recorded = engine.took_record();
+                if (!win_recorded && !use.lookup && use.t == most && most >= 8) {
+                    ema_win8_ms = 0.85 * ema_win8_ms + 0.15 * win_round_ms;
+                    const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
+                    ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
+                }
                 policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, engine.fused_draft_ready()));
+                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready()));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
                         aimd_win = (aimd_win <= most)
                                        ? std::min(15, aimd_cap)
-                                       : std::min(aimd_cap, aimd_win < 32 ? 32 : aimd_win + 16);
+                                       : std::min(aimd_cap, aimd_win < 31 ? 31 : 63);
                     } else if (sam_match >= 6 && right < most - 1) {
                         sam_streak = 0;
                         aimd_win = std::max(most, aimd_win / 2);
@@ -2095,6 +2349,14 @@ bool save_pin_file(Session& ss, const std::filesystem::path& path,
         if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
     } catch (const std::exception& e) {
         if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+        if (ss.engine.basinkv_paged() &&
+            (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr ||
+             dynamic_cast<const strata::poly::BasinKvPoolExhausted*>(&e) != nullptr ||
+             dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) != nullptr)) {
+            out.close();
+            fs::remove(part, ec);
+            throw;
+        }
         ok = false;
         why = e.what();
     }
@@ -2144,6 +2406,31 @@ void load_pin_dir(Session& ss) {
         }
         bool io = false;
         if (const std::string why = pin_session_named(ss, name, true, p_utf8, io); !why.empty()) {
+            std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
+        }
+    }
+    // SSD-only disk pins (<pin-dir>/disk/<name>.bin): index token headers only with 0 KV/state RAM payload bytes.
+    const fs::path disk_dir = dir / "disk";
+    ec.clear();
+    if (!fs::is_directory(disk_dir, ec)) return;
+    std::vector<fs::path> disk_bins;
+    for (const fs::directory_entry& ent : fs::directory_iterator(disk_dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const fs::path& p = ent.path();
+        if (p.extension() == ".bin") disk_bins.push_back(p);
+    }
+    std::sort(disk_bins.begin(), disk_bins.end());
+    for (const fs::path& p : disk_bins) {
+        const auto u8stem = p.stem().u8string();
+        const std::string name(reinterpret_cast<const char*>(u8stem.data()), u8stem.size());
+        const std::string p_utf8 = path_utf8(p);
+        if (!is_valid_pin_name(name)) {
+            std::fprintf(stderr, "strata-poly: --pin-dir skipping %s: invalid pin name\n", p_utf8.c_str());
+            continue;
+        }
+        if (ss.kept.pinned_tokens(name) > 0) continue;   // RAM pin of the same name takes precedence
+        bool io = false;
+        if (const std::string why = index_disk_pin_named(ss, name, p_utf8, io); !why.empty()) {
             std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
         }
     }
@@ -2394,8 +2681,38 @@ bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds,
     return true;
 }
 
+std::string index_disk_pin_named(Session& ss, const std::string& slot_name, const std::string& file_name, bool& io) {
+    namespace fs = std::filesystem;
+    const Clock::time_point t0 = Clock::now();
+    io = false;
+    const fs::path path = session_path(file_name);
+    uint64_t disk_size = 0;
+    int64_t disk_mtime = 0;
+    if (!stat_pin_file(path, disk_size, disk_mtime)) {
+        io = true;
+        return "the file cannot be read";
+    }
+    PrefixFileHeader hdr;
+    if (!inspect_prefix_file(path, session_binds(ss.engine), ss.engine, /*read_tokens=*/true, hdr)) {
+        if (hdr.foreign_binds) return "the file is for another model or engine version";
+        return "the file is not a valid session of this model within --max-context";
+    }
+    // Header-only indexing does NOT verify the full payload checksum; `disk_verified` stays false until full
+    // persistence or a CRC-verified restore succeeds.  Existing healthy pins are preserved until registration succeeds.
+    if (!ss.kept.register_disk_pin(slot_name, std::move(hdr.tokens), path_utf8(path), disk_size, disk_mtime,
+                                   /*disk_verified=*/false))
+        return "invalid disk pin metadata";
+    const long long tok = ss.kept.pinned_tokens(slot_name);
+    std::fprintf(stderr,
+                 "strata-poly: indexed disk pin '%s': %lld tokens, 0 MiB KV/state RAM (%llu MiB disk) in %.1f ms; "
+                 "loads from SSD on demand\n",
+                 slot_name.c_str(), tok, (unsigned long long) (disk_size >> 20), ms_since(t0));
+    return {};
+}
+
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
-                                                     const strata::poly::PrefixStreamLoader& load) {
+                                                     const strata::poly::PrefixStreamLoader& load, bool touch_mtime,
+                                                     const char* label, bool unlink_on_corrupt) {
     namespace fs = std::filesystem;
     using strata::poly::DiskPrefixLoad;
     using strata::poly::Restored;
@@ -2403,14 +2720,14 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     const fs::path path = session_path(file_name);
     const uint64_t total = fs::file_size(path, ec);
     if (ec || total < kSessionFrame) {
-        if (!ec && total < kSessionFrame) fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): %s\n",
-                     file_name.c_str(), ec ? "cannot stat file" : "truncated file (unlinked)");
+        if (!ec && total < kSessionFrame && unlink_on_corrupt) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
+                     ec ? "cannot stat file" : (unlink_on_corrupt ? "truncated file (unlinked)" : "truncated file"));
         return DiskPrefixLoad::corrupt;
     }
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): cannot open file\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): cannot open file\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::corrupt;
     }
@@ -2425,21 +2742,21 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     uint64_t bound = 0;
     if (!get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) {
         in.close();
-        fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): bad magic (unlinked)\n",
-                     file_name.c_str());
+        if (unlink_on_corrupt) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
+                     unlink_on_corrupt ? "bad magic (unlinked)" : "bad magic");
         return DiskPrefixLoad::corrupt;
     }
     if (!get(&bound, 8) || bound != binds) {
         in.close();
         // Foreign model/version binds: never delete another model's file.
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): model/version mismatch\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): model/version mismatch\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::corrupt;
     }
     const Restored r = load(total - kSessionFrame, engine.max_context(), kSessionPiece, get);
     if (r == Restored::memory) {
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): memory/budget limit\n",
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): memory/budget limit\n", label,
                      file_name.c_str());
         return DiskPrefixLoad::memory;
     }
@@ -2451,13 +2768,20 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     }
     in.close();
     if (!intact) {
-        fs::remove(path, ec);
-        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): corrupt checksum/payload (unlinked)\n",
-                     file_name.c_str());
+        // Never unlink on header/sequence mismatch (`Restored::other`) — another process or command may have replaced
+        // the file with a newer valid session; only unlink confirmed truncated/corrupt files when caller owns them.
+        const bool should_unlink = unlink_on_corrupt && r != Restored::other;
+        if (should_unlink) fs::remove(path, ec);
+        const char* why_msg =
+            r == Restored::other ? "stale or mismatched header/tokens"
+                                 : (should_unlink ? "corrupt checksum/payload (unlinked)" : "corrupt checksum/payload");
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(), why_msg);
         return DiskPrefixLoad::corrupt;
     }
-    // Keep on-disk mtime synchronized with MRU hydration.
-    fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    if (touch_mtime) {
+        // Keep on-disk mtime synchronized with MRU hydration for LRU-pruned shared prefixes.
+        fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    }
     return DiskPrefixLoad::ok;
 }
 
@@ -2843,7 +3167,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3084,7 +3408,15 @@ int serve(Session& ss) {
                     if (ask) {
                         const int max_d = most - 1;
                         int n_d = 0;
-                        if (use_dcut && max_d > 0) {
+                        if (engine.is_dmtp_active() && max_d > 0) {
+                            d[0] = engine.draft(sl.next, 0, &dp[0]);
+                            const int avail = std::min(max_d, engine.block_drafts());
+                            for (int i = 1; i < avail; ++i) {
+                                d[i] = engine.block_token(i);
+                                dp[i] = engine.block_prob(i);
+                            }
+                            n_d = avail;
+                        } else if (use_dcut && max_d > 0) {
                             double ask_ms = 0.0;
                             int avail = 0;
                             if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
@@ -3451,14 +3783,14 @@ int serve(Session& ss) {
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
     const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
-                               size_t* yielded_slot_out = nullptr) {
+                               size_t* yielded_slot_out = nullptr, bool allow_exact = false) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
         ss.drain_completed_prefix_saves();
-        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids));
+        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids, allow_exact));
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
@@ -3778,8 +4110,9 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // PIN_CUR <name> [resident=ram|spill] [save=0|1] [path=<file>]: capture the current KV prefix into a named
-        // host-RAM slot, optionally persisting <pin-dir>/<name>.bin (or <file>).
+        // PIN_CUR <name> [resident=ram|disk|spill] [save=0|1] [path=<file>]: capture the current KV prefix into a
+        // named slot (`ram`: resident in host RAM + persisted `<pin-dir>/<name>.bin`; `disk` / compat `spill`:
+        // persisted to `<pin-dir>/disk/<name>.bin` and immediately dehydrated to 0 RAM with lazy SSD loading).
         if (line.rfind("PIN_CUR ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             const auto refuse = [&](strata::core::SessionError kind, const std::string& why) {
@@ -3801,6 +4134,7 @@ int serve(Session& ss) {
                 continue;
             }
             bool resident = true;
+            bool want_disk_only = false;
             int save_mode = -1;
             std::string save_path;
             bool bad_opt = false;
@@ -3814,9 +4148,16 @@ int serve(Session& ss) {
                 }
                 const size_t nxt = rest.find(' ', cur_pos);
                 const std::string opt = nxt == std::string::npos ? rest.substr(cur_pos) : rest.substr(cur_pos, nxt - cur_pos);
-                if (opt == "resident=ram") resident = true;
-                else if (opt == "resident=spill") resident = false;
-                else if (opt == "save=1") save_mode = 1;
+                if (opt == "resident=ram") {
+                    resident = true;
+                    want_disk_only = false;
+                } else if (opt == "resident=disk") {
+                    resident = false;
+                    want_disk_only = true;
+                } else if (opt == "resident=spill") {
+                    resident = false;
+                    want_disk_only = false;
+                } else if (opt == "save=1") save_mode = 1;
                 else if (opt == "save=0") save_mode = 0;
                 else {
                     bad_opt = true;
@@ -3831,6 +4172,92 @@ int serve(Session& ss) {
             if (!slots.empty()) engine.bind(0);
             if ((long long) ss.kept.seq().size() != engine.pos() || ss.kept.seq().empty()) {
                 refuse(strata::core::SessionError::invalid, "no active conversation to pin");
+                continue;
+            }
+            if (want_disk_only && save_mode == 0) {
+                refuse(strata::core::SessionError::invalid, "resident=disk cannot be combined with save=0");
+                continue;
+            }
+            std::filesystem::path disk_path;
+            if (!save_path.empty()) disk_path = session_path(save_path);
+            else if (save_mode != 0 && !ss.pin_dir.empty()) {
+                disk_path = resident ? (session_path(ss.pin_dir) / (slot_name + ".bin"))
+                                     : (session_path(ss.pin_dir) / "disk" / (slot_name + ".bin"));
+            }
+            if (want_disk_only && disk_path.empty()) {
+                refuse(strata::core::SessionError::invalid, "resident=disk requires --pin-dir or path=");
+                continue;
+            }
+            if (save_mode == 1 && disk_path.empty()) {
+                refuse(strata::core::SessionError::invalid, "save=1 needs --pin-dir or path=");
+                continue;
+            }
+            if (!resident && !disk_path.empty()) {
+                // SSD-only disk pin: stream directly from VRAM to SSD (no 200+ MiB Spill allocation), index token
+                // sequence lazily with 0 KV/state RAM payload bytes, and drop cur_ + release grown KV so subsequent
+                // warm-ups never park it into RAM.
+                const std::string disk_path_utf8 = path_utf8(disk_path);
+                Conversations<Engine>::PinDiskInfo existing_disk;
+                const bool seq_matched = ss.kept.match_pinned_current(slot_name, &existing_disk);
+                uint64_t cur_size = 0;
+                int64_t cur_mtime = 0;
+                const bool disk_ok = seq_matched && existing_disk.verified && existing_disk.path == disk_path_utf8 &&
+                                     stat_pin_file(disk_path, cur_size, cur_mtime) &&
+                                     cur_size == existing_disk.size && cur_mtime == existing_disk.mtime_ns;
+                bool pin_reused = false;
+                uint64_t disk_bytes = cur_size;
+                if (disk_ok) {
+                    pin_reused = true;
+                    ss.kept.dehydrate_pinned(slot_name, disk_path_utf8, cur_size, cur_mtime, true);
+                } else {
+                    strata::core::SessionError kind = strata::core::SessionError::io;
+                    std::string why;
+                    bool saved_ok = false;
+                    try {
+                        saved_ok = save_pin_file(ss, disk_path, kind, why);
+                    } catch (const std::exception& e) {
+                        if (!paged_error(e)) throw;
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        refuse(strata::core::SessionError::memory, e.what());
+                        continue;
+                    }
+                    if (!saved_ok) {
+                        refuse(kind, why);
+                        continue;
+                    }
+                    uint64_t saved_size = 0;
+                    int64_t saved_mtime = 0;
+                    const bool st_ok = stat_pin_file(disk_path, saved_size, saved_mtime);
+                    disk_bytes = saved_size;
+                    std::vector<int32_t> seq_copy = ss.kept.seq();
+                    if (!ss.kept.register_disk_pin(slot_name, std::move(seq_copy), disk_path_utf8, saved_size,
+                                                   saved_mtime, st_ok)) {
+                        refuse(strata::core::SessionError::invalid, "no active conversation to pin");
+                        continue;
+                    }
+                }
+                if (save_path.empty() && !ss.pin_dir.empty()) {
+                    std::error_code rm_ec;
+                    const std::filesystem::path stale_ram = session_path(ss.pin_dir) / (slot_name + ".bin");
+                    std::filesystem::remove(stale_ram, rm_ec);
+                    ss.kept.invalidate_pinned_disk_path(path_utf8(stale_ram));
+                }
+                ss.kept.drop();
+                engine.reset();
+                try {
+                    (void) engine.release_kv();
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                }
+                const long long tok = ss.kept.pinned_tokens(slot_name);
+                const size_t bytes = ss.kept.pinned_bytes(slot_name);
+                std::fprintf(stderr,
+                             "strata-poly: pinned slot '%s': %lld tokens, %zu MiB KV/state RAM (%llu MiB disk, "
+                             "disk%s) in %.1f ms\n",
+                             slot_name.c_str(), tok, bytes >> 20, (unsigned long long) (disk_bytes >> 20),
+                             pin_reused ? ", reused" : "", ms_since(t0));
+                std::printf("PINNED %lld %zu %.1f\n", tok, bytes, ms_since(t0));
+                std::fflush(stdout);
                 continue;
             }
             bool pin_reused = false;
@@ -3853,9 +4280,6 @@ int serve(Session& ss) {
                 refuse(strata::core::SessionError::invalid, "no active conversation to pin");
                 continue;
             }
-            std::filesystem::path disk_path;
-            if (!save_path.empty()) disk_path = session_path(save_path);
-            else if (save_mode != 0 && !ss.pin_dir.empty()) disk_path = session_path(ss.pin_dir) / (slot_name + ".bin");
             if (!disk_path.empty()) {
                 const std::string disk_path_utf8 = path_utf8(disk_path);
                 uint64_t cur_size = 0;
@@ -3866,7 +4290,16 @@ int serve(Session& ss) {
                 if (!disk_ok) {
                     strata::core::SessionError kind = strata::core::SessionError::io;
                     std::string why;
-                    if (!save_pin_file(ss, disk_path, kind, why)) {
+                    bool saved_ok = false;
+                    try {
+                        saved_ok = save_pin_file(ss, disk_path, kind, why);
+                    } catch (const std::exception& e) {
+                        if (!paged_error(e)) throw;
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        refuse(strata::core::SessionError::memory, e.what());
+                        continue;
+                    }
+                    if (!saved_ok) {
                         refuse(kind, why);
                         continue;
                     }
@@ -3875,9 +4308,12 @@ int serve(Session& ss) {
                     const bool st_ok = stat_pin_file(disk_path, saved_size, saved_mtime);
                     ss.kept.set_pinned_disk_path(slot_name, disk_path_utf8, saved_size, saved_mtime, st_ok);
                 }
-            } else if (save_mode == 1) {
-                refuse(strata::core::SessionError::invalid, "save=1 needs --pin-dir or path=");
-                continue;
+                if (resident && save_path.empty() && !ss.pin_dir.empty()) {
+                    std::error_code rm_ec;
+                    const std::filesystem::path stale_disk = session_path(ss.pin_dir) / "disk" / (slot_name + ".bin");
+                    std::filesystem::remove(stale_disk, rm_ec);
+                    ss.kept.invalidate_pinned_disk_path(path_utf8(stale_disk));
+                }
             }
             const long long tok = ss.kept.pinned_tokens(slot_name);
             const size_t bytes = ss.kept.pinned_bytes(slot_name);
@@ -3888,7 +4324,8 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // PIN_LOAD <name> <path>: load a persisted session file into a named RAM slot.
+        // PIN_LOAD <name> [resident=ram|disk|spill] <path>: load a persisted session file into a named RAM slot
+        // (default) or index it lazily as an SSD-only disk pin (`resident=disk` / compat `resident=spill`).
         if (line.rfind("PIN_LOAD ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             if (writing()) {
@@ -3905,14 +4342,26 @@ int serve(Session& ss) {
             size_t fp = 0;
             while (fp < file_path.size() && file_path[fp] == ' ') ++fp;
             file_path = file_path.substr(fp);
+            bool resident = true;
+            const size_t opt_sp = file_path.find(' ');
+            if (opt_sp != std::string::npos) {
+                const std::string maybe_opt = file_path.substr(0, opt_sp);
+                if (maybe_opt == "resident=ram" || maybe_opt == "resident=disk" || maybe_opt == "resident=spill") {
+                    resident = (maybe_opt == "resident=ram");
+                    size_t next_p = opt_sp + 1;
+                    while (next_p < file_path.size() && file_path[next_p] == ' ') ++next_p;
+                    file_path = file_path.substr(next_p);
+                }
+            }
             if (!is_valid_pin_name(slot_name) || file_path.empty()) {
-                std::printf("SERR invalid 0 expected: PIN_LOAD <name> <path>\n");
+                std::printf("SERR invalid 0 expected: PIN_LOAD <name> [resident=ram|disk] <path>\n");
                 std::fflush(stdout);
                 continue;
             }
-            ss.maybe_shrink_host_ram(true);
+            if (resident) ss.maybe_shrink_host_ram(true);
             bool io = false;
-            const std::string why = pin_session_named(ss, slot_name, true, file_path, io);
+            const std::string why = resident ? pin_session_named(ss, slot_name, true, file_path, io)
+                                             : index_disk_pin_named(ss, slot_name, file_path, io);
             if (why.empty()) {
                 std::printf("PINNED %lld %zu %.1f\n", (long long) ss.kept.pinned_tokens(slot_name),
                             ss.kept.pinned_bytes(slot_name), ms_since(t0));
@@ -3936,12 +4385,22 @@ int serve(Session& ss) {
                     unlink_disk = opt == "unlink=1";
                 }
                 if (is_valid_pin_name(name)) {
+                    const std::string recorded_path = unlink_disk ? ss.kept.pinned_disk_path(name) : std::string();
                     ss.kept.unpin_named(name);
-                    if (unlink_disk && !ss.pin_dir.empty()) {
+                    if (unlink_disk) {
                         std::error_code ec;
-                        const std::filesystem::path p = session_path(ss.pin_dir) / (name + ".bin");
-                        std::filesystem::remove(p, ec);
-                        ss.kept.invalidate_pinned_disk_path(path_utf8(p));
+                        if (!recorded_path.empty()) {
+                            std::filesystem::remove(session_path(recorded_path), ec);
+                            ss.kept.invalidate_pinned_disk_path(recorded_path);
+                        }
+                        if (!ss.pin_dir.empty()) {
+                            const std::filesystem::path p = session_path(ss.pin_dir) / (name + ".bin");
+                            std::filesystem::remove(p, ec);
+                            ss.kept.invalidate_pinned_disk_path(path_utf8(p));
+                            const std::filesystem::path pd = session_path(ss.pin_dir) / "disk" / (name + ".bin");
+                            std::filesystem::remove(pd, ec);
+                            ss.kept.invalidate_pinned_disk_path(path_utf8(pd));
+                        }
                     }
                 }
             }
@@ -4055,8 +4514,9 @@ int serve(Session& ss) {
         if (line == "PINS") {
             const auto items = ss.kept.pinned_info();
             for (const auto& item : items) {
+                const char* tier = item.resident ? "ram" : (item.disk_lazy ? "disk" : "spill");
                 std::printf("PIN_ITEM %s %lld %zu %s\n", item.name.empty() ? "-" : item.name.c_str(),
-                            (long long) item.tokens, item.bytes, item.resident ? "ram" : "spill");
+                            (long long) item.tokens, item.bytes, tier);
             }
             std::printf("PINS %zu %lld %zu\n", items.size(), (long long) ss.kept.pinned_tokens(),
                         ss.kept.pinned_bytes());
@@ -4149,7 +4609,7 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids, &resumed_yielded_unread, &yielded_slot);
+                from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
@@ -4749,7 +5209,7 @@ void usage() {
                  "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
                  "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
                  "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
-                 "  --basinkv-pool-mib X   opt-in, Metal only: one shared pool of BasinKV cold blocks for all sequences,\n"
+                 "  --basinkv-pool-mib X   opt-in, CUDA/Metal: one shared pool of BasinKV cold blocks for all sequences,\n"
                  "                         X MiB, auto, or 0/off (default off: each sequence keeps its own full cold area)\n"
                  "  --basinkv-paged        the same as --basinkv-pool-mib auto\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"

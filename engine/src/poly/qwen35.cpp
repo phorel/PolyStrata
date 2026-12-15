@@ -763,6 +763,14 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
         if (!pool || n == 0) return;
+        if (basin_store_) {
+            // H4: Atomically preflight all layers (including shared overwrites & MTP padding) before
+            // mutating any layer so pool exhaustion throws KvFull without partial restoration.
+            int32_t mtp_layer = -1;
+            for (size_t bi = 0; bi < blocks_.size(); ++bi)
+                if ((int) bi == n_layer_ && blocks_[bi].basin_layer >= 0) { mtp_layer = blocks_[bi].basin_layer; break; }
+            basinkv_prepare_import(basin_store_.get(), pool, first, n, mtp_layer, st_);
+        }
         const size_t row = pool->packed_row_bytes();
         const size_t skip = (size_t) (first - from) * row, all = (size_t) count * row;
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
@@ -2102,7 +2110,7 @@ void Qwen35::on_zero_draft_gap(int64_t from, int64_t to) {
 #endif
 }
 
-// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (CUDA and Metal)
 void Qwen35::reserve_cold(const int* seqs, const int* tokens, int n) {
     basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); },
                          [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
@@ -2154,7 +2162,7 @@ size_t Qwen35::cow_prefix_bytes(uint64_t id) const {
 }
 
 void Qwen35::release_cow_prefix(uint64_t id) {
-    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id, st_);
 }
 
 }  // namespace strata::poly

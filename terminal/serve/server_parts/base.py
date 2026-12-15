@@ -130,9 +130,9 @@ HOLD_KEY = "_strata_hold"
 PREFIX_AT_KEY = "_strata_prefix_at"
 
 
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# #728: opt-in handling of reasoning that loops (which the single-token guard above cannot see).
+# "stop" ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
+# "wrap" also detects repeated short lines and closes the thinking without changing sampling. Default: false.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -148,7 +148,7 @@ LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
 
 
-LOOP_HESITATION_THRESHOLD = 0.65 # hesitation score threshold for short-line action-stub loops in <think>
+LOOP_HESITATION_THRESHOLD = 0.65  # hesitation score threshold for short-line action-stub loops in <think>
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -332,42 +332,58 @@ class DegenerateLoopGuard:
         return None
 
 
-_HESITATION_NON_PROSE_RE = re.compile(r"[\{\}\[\]=<>\|;:/\\`]|^\d+[\.\)]|^[-*]\s")
+_HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
+_HESITATION_NON_PROSE_RE = re.compile(
+    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)]|^(?:true|false|null|none),?$', re.IGNORECASE
+)
+_HESITATION_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
 
 
-def reasoning_hesitation_score(text):
-    """Detect short-line hesitation / action-stub loops inside <think> (e.g., repeating
-    'Let me run. / Let me write it. / OK. / Executing. / Let me do it.').
+def reasoning_hesitation_score(text: str) -> float:
+    """Score short prose loops like repeated 'Wait.' or 'Let me check.' in the last 16 non-empty lines.
 
-    Returns a score in [0.0, 1.0]; >= LOOP_HESITATION_THRESHOLD indicates a stuck hesitation loop.
-    Ignores code, structured JSON/markdown lists, and normal multi-sentence prose.
+    At least 15 lines in that window must be short prose. Earlier lines only establish whether a code fence is open.
+    The score is between 0 and 1; compare it with LOOP_HESITATION_THRESHOLD.
     """
-    lines = [re.sub(r"\s+", " ", ln).strip().lower() for ln in text.splitlines() if ln.strip()]
-    win = 16
-    if len(lines) < win:
+    window_lines = 16
+    recent: collections.deque[str | None] = collections.deque(maxlen=window_lines)
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if fence:
+            recent.append(None)
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := _HESITATION_FENCE_RE.match(stripped):
+            fence = marker[0]
+            recent.append(None)
+        else:
+            recent.append(line)
+    if len(recent) < window_lines:
         return 0.0
-    tail = lines[-win:]
-    short = [ln for ln in tail if len(ln) <= 56 and len(ln.split()) <= 9]
-    if len(short) < win - 1:
+
+    prose = []
+    for line in recent:
+        if line is None or line.expandtabs(4).startswith("    "):
+            continue
+        line = " ".join(line.split())
+        if len(line) > 56 or _HESITATION_NON_PROSE_RE.search(line) or not any(c.isalpha() for c in line):
+            continue
+        words = tuple(_HESITATION_WORD_RE.findall(line.casefold().replace("’", "'")))
+        if 1 <= len(words) <= 9:
+            prose.append(words)
+    if len(prose) < window_lines - 1:
         return 0.0
-    non_prose = sum(1 for ln in tail if _HESITATION_NON_PROSE_RE.search(ln))
-    if non_prose >= 4:
-        return 0.0
-    norm = [re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in tail]
-    norm = [ln for ln in norm if ln]
-    if len(norm) < win - 1:
-        return 0.0
-    hist = set(re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in lines[max(0, len(lines) - 64):-win])
-    counts = collections.Counter(norm)
-    seen = sum(1 for ln in norm if ln in hist or counts[ln] >= 2) / len(norm)
-    words = re.findall(r"[a-z0-9_]+", " ".join(norm))
-    if len(words) < 20:
-        return 0.0
-    vocab_ratio = len(set(words)) / len(words)
-    if seen >= 0.75 and vocab_ratio <= 0.42:
-        return seen
-    if seen >= 0.50 and vocab_ratio <= 0.35:
-        return round(1.0 - vocab_ratio, 3)
+    counts = collections.Counter(prose)
+    repeated_line_fraction = sum(count for count in counts.values() if count >= 2) / len(prose)
+    words = [word for line in prose for word in line]
+    distinct_word_fraction = len(set(words)) / len(words)
+    if repeated_line_fraction >= 0.75 and distinct_word_fraction <= 0.42:
+        return repeated_line_fraction
+    if repeated_line_fraction >= 0.50 and distinct_word_fraction <= 0.35:
+        return round(1.0 - distinct_word_fraction, 3)
     return 0.0
 
 

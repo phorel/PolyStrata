@@ -224,7 +224,7 @@ bool basinkv_gpu_available() noexcept;
 
 class BasinKvPool;
 
-/// Opt-in paged shared cold-block pool (Metal only in this release). One store per model holds the
+/// Opt-in paged shared cold-block pool (CUDA and Metal). One store per model holds the
 /// cold host KV tier of every sequence as refcounted physical blocks; each per-sequence BasinKvPool
 /// attached to it keeps a per-layer logical-to-physical block table. Copying a sequence shares blocks
 /// (copy-on-write) and CoW prefix snapshots keep blocks alive without copying them. Engine thread only.
@@ -261,6 +261,13 @@ public:
     /// snapshots. Throws BasinKvPoolExhausted when still short (or when `allow_sync` is false and a
     /// sync would be needed). Never changes sequence state.
     void reserve(int32_t blocks, void* stream = nullptr, bool allow_sync = true);
+#if !defined(STRATA_GPU_METAL)
+    /// Synchronizing aggregate reserve for a set of attached pools advancing to `ends[i]` rows:
+    /// accounts for existing exclusive partial mappings and for shared mappings that become exclusive
+    /// (zero-block reuse) upon LRU snapshot eviction before deciding whether eviction suffices.
+    void reserve_for_pools(const std::vector<BasinKvPool*>& pools, const std::vector<int32_t>& ends,
+                           void* stream = nullptr);
+#endif
 
     bool   has_prefix(uint64_t id) const noexcept;
     /// Host RAM held by a CoW snapshot (hot slab copy, index copy, page tables); 0 for an unknown id.
@@ -299,7 +306,7 @@ public:
     BasinKvPool& operator=(const BasinKvPool&) = delete;
 
     void init(const BasinKvConfig& cfg);
-    /// Paged init: the cold tier lives in `store` (nullptr = same as init(cfg)). Metal only.
+    /// Paged init: the cold tier lives in `store` (nullptr = same as init(cfg)). CUDA and Metal.
     void init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store);
     void destroy();
 
@@ -324,6 +331,14 @@ public:
     bool mount_prefix_cow(uint64_t id, int32_t target_len = -1, void* main_stream = nullptr);
     /// Test helper: logical-to-physical block table of `layer` (all -1 when not paged).
     void read_block_table(int32_t layer, std::vector<int32_t>& table, void* main_stream = nullptr);
+#if !defined(STRATA_GPU_METAL)
+    /// Paged only: preflight capacity across ALL layers before a multi-layer packed import of rows
+    /// [first, first + count) (plus optional zero-padding on `pad_layer` up to `first`). Accounts
+    /// for per-layer truncation drops, snapshot eviction reuse, and active promises; throws
+    /// BasinKvPoolExhausted before mutating any layer.
+    void preflight_import_all_layers(int32_t first, int32_t count, int32_t pad_layer = -1,
+                                     void* main_stream = nullptr);
+#endif
 
     bool is_initialized() const noexcept;
     bool is_using_uva() const noexcept;

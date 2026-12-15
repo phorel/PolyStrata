@@ -17,7 +17,15 @@ else
   TERMINAL_DIR="$PKG_DIR/terminal"
 fi
 
-EXE_PATH="${POLYSTRATA_BIN:-$PKG_DIR/bin/strata-poly}"
+if [ -n "${POLYSTRATA_BIN:-}" ]; then
+  EXE_PATH="$POLYSTRATA_BIN"
+elif [ -x "$PKG_DIR/bin/strata-poly" ]; then
+  EXE_PATH="$PKG_DIR/bin/strata-poly"
+elif [ -x "$(cd "$TERMINAL_DIR/.." && pwd)/engine/build-metal/strata-poly" ]; then
+  EXE_PATH="$(cd "$TERMINAL_DIR/.." && pwd)/engine/build-metal/strata-poly"
+else
+  EXE_PATH="$PKG_DIR/bin/strata-poly"
+fi
 TOKENIZER_DIR="${POLYSTRATA_TOKENIZER:-$PKG_DIR/tokenizer}"
 CACHE_DIR="$PKG_DIR/.cache"
 PREFIX_DIR=""
@@ -47,6 +55,8 @@ USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
 USE_TRACE_EVENTS="0"
 FORCE_BASINKV="0"
+DISABLE_BASINKV="0"
+BASINKV_ACTIVE="0"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
 DRY_RUN="0"
@@ -88,6 +98,7 @@ usage() {
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
+  --no-basinkv               显式关闭 BasinKV（即使在 <48 GB 多路或 >=32K 上下文下也使用稠密 Q8_0 KV）
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
@@ -141,7 +152,8 @@ while [ $# -gt 0 ]; do
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
-    --basinkv) FORCE_BASINKV="1"; shift;;
+    --basinkv) FORCE_BASINKV="1"; DISABLE_BASINKV="0"; shift;;
+    --no-basinkv) DISABLE_BASINKV="1"; FORCE_BASINKV="0"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
     --mmproj) need_val "$@"; MMPROJ_INPUT="$2"; shift 2;;
     --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
@@ -505,6 +517,7 @@ REASONING_BUDGET="${REASONING_BUDGET_OVERRIDE:-0}"
 
 append_basinkv_args() {
   local pool_mib="$1"
+  BASINKV_ACTIVE="1"
   ARGS+=(
     "--basinkv"
     "--basinkv-index" "sphere"
@@ -551,7 +564,11 @@ if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
   CTX="${CTX_OVERRIDE:-24576}"
   PARALLEL="${BATCH_OVERRIDE:-2}"
   ARGS+=("--max-context" "$CTX")
-  append_basinkv_args "256"
+  if [ "$DISABLE_BASINKV" = "1" ]; then
+    ARGS+=("--kv" "q8_0")
+  else
+    append_basinkv_args "256"
+  fi
   ARGS+=("--batch-mtp" "auto")
   if [ "$USE_PARTIAL_OPT" = "1" ]; then
     append_partial_opt_args "1"
@@ -564,10 +581,12 @@ elif [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ];
     PARALLEL="${BATCH_OVERRIDE:-2}"
   fi
   ARGS+=("--max-context" "$CTX")
-  if [ "$RAM_GB" -lt 48 ] || [ "$FORCE_BASINKV" = "1" ]; then
+  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$RAM_GB" -lt 48 ] || [ "$FORCE_BASINKV" = "1" ]; }; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
-  else
+  elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
+  else
+    ARGS+=("--kv" "q8_0")
   fi
   if [ "$PARALLEL" -gt 0 ]; then
     ARGS+=("--batch-mtp" "auto")
@@ -623,7 +642,7 @@ elif [ "$EFFECTIVE_MODE" = "linger" ]; then
     CTX="${CTX_OVERRIDE:-24576}"
   fi
   ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; then
+  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; }; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
   elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
@@ -637,7 +656,7 @@ else
   # single | single-lossless
   CTX="${CTX_OVERRIDE:-16384}"
   ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; then
+  if [ "$DISABLE_BASINKV" != "1" ] && { [ "$FORCE_BASINKV" = "1" ] || { [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; }; }; then
     append_basinkv_args "$(default_basinkv_pool_mib)"
   elif [ "$RAM_GB" -ge 48 ]; then
     ARGS+=("--kv-whole" "--kv" "q8_0")
@@ -761,7 +780,7 @@ fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
-  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
+  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
   echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
@@ -811,8 +830,9 @@ fi
 
 echo "============================================================"
 echo " PolyStrata Apple Silicon Qwen4 (Linger-Opt) 正在启动"
-echo " 模式: $EFFECTIVE_MODE${LINGER_TIER:+ [$LINGER_TIER]} | 内存识别: ${RAM_GB} GiB | 提速近似项: ${USE_PARTIAL_OPT}"
+echo " 模式: $EFFECTIVE_MODE${LINGER_TIER:+ [$LINGER_TIER]} | 内存识别: ${RAM_GB} GiB | 上下文: ${CTX} | 并发槽: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | 提速近似项: ${USE_PARTIAL_OPT}"
 echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | snap=${SNAP_DTYPE:-f32} | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
+echo " 画像: ${PROFILE_FILE:-未加载（传 --save-profile PATH 可自动学习并保存）}"
 echo " 模型: $MODEL_FILE"
 echo " API : http://${HOST}:${PORT}/v1"
 echo " 监控: http://${HOST}:${PORT}"

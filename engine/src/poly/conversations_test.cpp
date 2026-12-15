@@ -4198,6 +4198,1092 @@ static void flush_to_disk_store_review_regressions() {
 }
 #endif
 
+void same_session_eviction_and_supersede_cases() {
+    struct BigRowFake : Fake {
+        size_t row_bytes() const { return 128; }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            ++save_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                uint8_t* p = dst + (size_t) i * 128;
+                std::memset(p, 0, 128);
+                std::memcpy(p, &a[(size_t) (first + i)], 8);
+                std::memcpy(p + 8, &b[(size_t) (first + i)], 8);
+            }
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            (void) count;
+            ++load_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint8_t* p = src + (size_t) (first - from + i) * 128;
+                std::memcpy(&a[(size_t) (first + i)], p, 8);
+                std::memcpy(&b[(size_t) (first + i)], p + 8, 8);
+            }
+        }
+    };
+
+    // 1. WIN-234 regression (batch adopt() + leave() without intermediate mark):
+    //    Agent B parks FIRST (oldest stamp); Agent A Turn 1 parks SECOND (newer stamp);
+    //    Agent A Turn 2 (deeper exact continuation via adopt(), no checkpoint at Turn 1 tip) parks THIRD.
+    //    Budget fits (Agent B + 1x Agent A), NOT (Agent B + 2x Agent A).
+    //    Must evict Agent A Turn 1 FIRST so Agent B survives in RAM!
+    {
+        CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        ChatT<BigRowFake> chat(o);
+        chat.e.state = 64 << 10;   // 64 KiB/mark; 1 MiB budget = 1024 KiB
+        // Agent B: 1500 rows * 128 B = 192 KiB + 64 KiB = 256 KiB
+        // Agent A1: 4000 rows * 128 B = 512 KiB + 64 KiB = 576 KiB
+        // Agent A2: 4200 rows * 128 B = 537.6 KiB + 64 KiB = 601.6 KiB
+        // B + A1 = 832 KiB <= 1024 KiB; B + A1 + A2 = 1433 KiB > 1024 KiB; B + A2 = 857.6 KiB <= 1024 KiB.
+        const std::vector<int32_t> agent_b_base = text(701, 1500);
+        const std::vector<int32_t> agent_a1_base = text(702, 4000);
+        std::vector<int32_t> b = agent_b_base;
+        std::vector<int32_t> a1 = agent_a1_base;
+        chat.ask(b, 0);    // Agent B active in cur_
+        chat.ask(a1, 0);   // Parks Agent B (stamp=oldest), Agent A1 active in cur_
+        // Simulate batch handoff (from_slot -> leave -> adopt): parks Agent A1 (newer stamp than B!),
+        // then adopts Agent A1's full sequence as a fresh Slot with empty rows/marks and extends to Turn 2.
+        chat.kept.leave();
+        check(chat.kept.parked() == 2, "WHI-1644-1: both Agent B and Agent A1 parked before Turn 2");
+        chat.e.reset();
+        chat.e.eval(agent_a1_base.data(), (int64_t) agent_a1_base.size());
+        chat.kept.adopt(agent_a1_base);
+        std::vector<int32_t> a2 = agent_a1_base + text(703, 200);
+        check(chat.ask(a2, 0) == 4000, "WHI-1644-1: Turn 2 continues from adopted 4000");
+        // Now park Turn 2 via leave(): must evict Agent A1 (same session, newer stamp) rather than Agent B (oldest stamp)!
+        chat.kept.leave();
+        check(chat.kept.parked() == 2, "WHI-1644-1: Agent B + Agent A2 remain parked");
+        check(chat.kept.max_reach(agent_b_base + text(704, 10)) == 1499,
+              "WHI-1644-1: Agent B survived in RAM despite older stamp than Agent A1");
+        check(chat.kept.max_reach(a2 + text(705, 10)) == 4199,
+              "WHI-1644-1: Agent A Turn 2 is parked in RAM");
+        std::vector<int32_t> b_next = agent_b_base + text(704, 10);
+        check(chat.ask(b_next, 0) == 1499, "WHI-1644-1: Agent B actually restores bit-for-bit from RAM");
+    }
+
+    // 2. Thinking-stripped last_turn continuation under budget pressure:
+    //    Agent B parks FIRST (oldest stamp); Agent A Turn 1 (`sys + user1 + head + think`, turn_at before head)
+    //    parks SECOND; Agent A Turn 2 (diverges after turn_at, deeper than Turn 1) parks THIRD.
+    //    Even though Turn 1 is NOT a strict token prefix of Turn 2 (trailing think tokens differ),
+    //    fit() MUST evict Turn 1 FIRST so Agent B survives!
+    {
+        CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        ChatT<BigRowFake> chat(o);
+        chat.e.state = 64 << 10;
+
+        const std::vector<int32_t> agent_b = text(711, 1500);
+        const std::vector<int32_t> a_hist = text(712, 3995);
+        const std::vector<int32_t> head = text(713, 3);
+        const std::vector<int32_t> think = text(714, 2);
+        const std::vector<int32_t> a_t1 = a_hist + head + think;                     // 4000 tokens, turn_at=3995
+        const std::vector<int32_t> a_t2 = a_hist + head + text(715, 250) + head + think; // 4253 tokens
+
+        std::vector<int32_t> req_b = agent_b;
+        chat.ask(req_b, 0);   // B active
+        std::vector<int32_t> req_a1 = a_t1;
+        chat.ask(req_a1, 0, /*turn=*/3995);   // Parks B (oldest stamp), A1 active with last_turn=3995
+        chat.kept.leave();   // Parks A1 (newer stamp than B)
+        chat.e.reset();
+        chat.kept.adopt(std::vector<int32_t>(a_t2.begin(), a_t2.begin() + 3995));
+        chat.e.eval(a_t2.data(), 3995);
+        std::vector<int32_t> req_a2 = a_t2;
+        chat.ask(req_a2, 0, /*turn=*/4248);
+        chat.kept.leave();   // Parks A2 -> over 1 MiB budget -> MUST evict A1 (same session via last_turn), NOT B!
+        check(chat.kept.max_reach(agent_b + text(716, 10)) == 1499,
+              "WHI-1644-2: Agent B survived thinking-stripped Turn 2 parking");
+        check(chat.kept.max_reach(a_t2 + text(717, 10)) == 4252,
+              "WHI-1644-2: Agent A Turn 2 parked in RAM");
+    }
+
+    // 3. Strict superseding proactive replacement (aligned with DiskConversationStore::superseded_locked()):
+    //    Even with plenty of budget, parking a deeper snapshot that preserves the old snapshot's tip checkpoint
+    //    (or an exact same-length duplicate) immediately replaces the older snapshot in RAM.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.checkpoints = 6;
+        o.every = 0;
+        o.park_min = 500;
+        Chat c(o);
+        c.e.state = 64 << 10;
+
+        const std::vector<int32_t> t1 = text(721, 2000);
+        const std::vector<int32_t> t2 = t1 + text(722, 500);
+        std::vector<int32_t> r1 = t1;
+        c.ask(r1, 0);       // cur_ = t1 (mark at 1999)
+        c.kept.leave();     // parks t1 (1999)
+        check(c.kept.parked() == 1, "WHI-1644-3: t1 parked");
+        const size_t bytes_t1 = c.kept.parked_bytes();
+
+        // Exact duplicate of t1 in a separate slot -> must supersede old slot in place (parked == 1, no double RAM)
+        c.e.reset();
+        c.kept.drop();
+        c.e.eval(t1.data(), 1999);
+        c.kept.adopt(std::vector<int32_t>(t1.begin(), t1.begin() + 1999));
+        c.kept.before(1999, true);
+        c.e.eval(t1.data() + 1999, 1);
+        c.kept.read(t1.data() + 1999, 1);
+        c.kept.prompt_was(2000);
+        c.kept.leave();
+        check(c.kept.parked() == 1 && c.kept.parked_bytes() == bytes_t1,
+              "WHI-1644-3: exact duplicate superseded old slot immediately");
+
+        // Deeper continuation t2 that carries mark at 1999 and tip at 2499 ->
+        // must proactively supersede t1 even though 64 MiB budget has tons of free room!
+        c.e.reset();
+        c.kept.drop();
+        c.e.eval(t2.data(), 1999);
+        c.kept.adopt(std::vector<int32_t>(t2.begin(), t2.begin() + 1999));
+        c.kept.turn_at(1999);
+        c.kept.before(1999, false);
+        c.e.eval(t2.data() + 1999, 500);
+        c.kept.read(t2.data() + 1999, 500);
+        c.kept.before(2499, true);
+        c.e.eval(t2.data() + 2499, 1);
+        c.kept.read(t2.data() + 2499, 1);
+        c.kept.prompt_was(2500);
+        c.kept.leave();
+        check(c.kept.parked() == 1, "WHI-1644-3: strictly deeper snapshot superseded old snapshot proactively");
+        check(c.kept.max_reach(t1 + text(723, 5)) == 1999, "WHI-1644-3: earlier tip 1999 still reachable via t2");
+        check(c.kept.max_reach(t2 + text(724, 5)) == 2499, "WHI-1644-3: deeper tip 2499 reachable via t2");
+    }
+
+    // 4. Tier 2 pairwise superseding + evict_to_ram_budget + global LRU fallback:
+    //    Agent C parks FIRST (stamp=1), Agent A1 parks SECOND (stamp=2), Agent A2 (adopt, no mark at A1 tip)
+    //    parks THIRD (stamp=3) — all 3 initially fit in budget. Then unrelated Agent B parks FOURTH -> over budget!
+    //    Must evict Agent A1 (already superseded by Agent A2), NOT Agent C (older stamp)!
+    //    Also verifies evict_to_ram_budget prefers superseded A1 over older unrelated C, and falls back to LRU.
+    {
+        const std::vector<int32_t> c_tok = text(731, 1500);   // ~256 KiB
+        const std::vector<int32_t> a1_tok = text(732, 2000);  // ~320 KiB
+        const std::vector<int32_t> a2_tok = a1_tok + text(733, 200); // ~345 KiB (prefix = a1_tok)
+        const std::vector<int32_t> b_tok = text(734, 2500);   // ~384 KiB
+        // C + A1 + A2 ≈ 921 KiB <= 1 MiB; + B ≈ 1305 KiB > 1 MiB; C + A2 + B ≈ 985 KiB <= 1 MiB!
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();   // Parks C (oldest stamp)
+            std::vector<int32_t> ra1 = a1_tok;
+            chat.ask(ra1, 0);
+            chat.kept.leave();   // Parks A1 (stamp 2)
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+            chat.kept.adopt(a1_tok);
+            std::vector<int32_t> ra2 = a2_tok;
+            chat.ask(ra2, 0);
+            chat.kept.leave();   // Parks A2 (stamp 3; C+A1+A2 fit under 1 MiB)
+            check(chat.kept.parked() == 3, "WHI-1644-4: C, A1, A2 all parked before B");
+
+            // Now unrelated B parks -> exceeds 1 MiB -> Tier 2 must evict A1, keeping C and A2!
+            std::vector<int32_t> rb = b_tok;
+            chat.ask(rb, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 3, "WHI-1644-4: 3 distinct conversations remain (C, A2, B)");
+            check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
+                  "WHI-1644-4: oldest unrelated C survived because stale A1 was evicted first");
+            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199, "WHI-1644-4: A2 survived");
+            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499, "WHI-1644-4: B parked");
+
+            // Now a 4th unrelated conversation D parks -> no superseded slots left -> must fall back to LRU (evicts C)!
+            const std::vector<int32_t> d_tok = text(738, 2500);
+            std::vector<int32_t> rd = d_tok;
+            chat.ask(rd, 0);
+            chat.kept.leave();
+            check(chat.kept.max_reach(c_tok + text(735, 5)) == 0,
+                  "WHI-1644-4: global LRU fallback evicted oldest unrelated C when no superseded slots remained");
+            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499 &&
+                      chat.kept.max_reach(d_tok + text(739, 5)) == 2499,
+                  "WHI-1644-4: newer unrelated B and D survived LRU fallback");
+        }
+
+        // evict_to_ram_budget also prioritizes stale A1 over older unrelated C!
+        {
+            uint64_t avail = 100 << 20;
+            CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake>* chat_ptr = nullptr;
+            size_t prev_parked = 0;
+            o.available = [&]() -> std::optional<uint64_t> {
+                const size_t now_p = chat_ptr ? chat_ptr->kept.parked() : prev_parked;
+                if (now_p < prev_parked) {
+                    avail += (prev_parked - now_p) * (50ull << 20);
+                    prev_parked = now_p;
+                }
+                return avail;
+            };
+            ChatT<BigRowFake> chat(o);
+            chat_ptr = &chat;
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = a1_tok;
+            chat.ask(ra1, 0);
+            chat.kept.leave();
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+            chat.kept.adopt(a1_tok);
+            std::vector<int32_t> ra2 = a2_tok;
+            chat.ask(ra2, 0);
+            chat.kept.leave();
+            prev_parked = chat.kept.parked();
+            check(prev_parked == 3, "WHI-1644-4b: 3 parked before RAM pressure");
+
+            const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
+            check(ev == 1 && chat.kept.parked() == 2, "WHI-1644-4b: evicted exactly 1 slot");
+            check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
+                  "WHI-1644-4b: evict_to_ram_budget spared older unrelated C");
+            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199,
+                  "WHI-1644-4b: evict_to_ram_budget kept deeper A2 and dropped stale A1");
+        }
+    }
+
+    // 5. Shared-system-prompt sibling isolation (negative test):
+    //    Two DIFFERENT agents sharing the same system prompt (`prefix_at`) must NOT treat each other as
+    //    same-session old snapshots! Under budget pressure, an older unrelated Agent C is evicted via LRU
+    //    rather than evicting a newer sibling Agent A1 that merely shares `sys` with Agent A2.
+    {
+        CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        o.auto_prefix_mib = 0;
+        ChatT<BigRowFake> chat(o);
+        chat.e.state = 64 << 10;
+
+        const std::vector<int32_t> sys = text(741, 1000);
+        const std::vector<int32_t> other_c = text(742, 2000);                     // ~320 KiB (oldest)
+        const std::vector<int32_t> s_a1 = sys + text(743, 1500) + text(744, 5);   // 2505 tokens (~448 KiB)
+        const std::vector<int32_t> s_a2 = sys + text(745, 1700) + text(746, 5);   // 2705 tokens (~474 KiB)
+        // other_c (320) + s_a1 (448) = 768 <= 1024; + s_a2 (474) = 1242 > 1024; s_a1 + s_a2 = 922 <= 1024.
+        std::vector<int32_t> rc = other_c;
+        chat.ask(rc, 0);
+        chat.kept.leave();   // Parks C (stamp=1, oldest)
+        std::vector<int32_t> ra1 = s_a1;
+        chat.ask(ra1, 0, /*turn=*/2500);
+        chat.kept.leave();   // Parks sibling A1 (stamp=2)
+        std::vector<int32_t> ra2 = s_a2;
+        chat.ask(ra2, 0, /*turn=*/2700);
+        chat.kept.leave();   // Parks sibling A2 -> must NOT treat A1 as same-session; LRU evicts C!
+        check(chat.kept.max_reach(other_c + text(747, 5)) == 0,
+              "WHI-1644-5: older unrelated C evicted via LRU, not shared-system sibling A1");
+        check(chat.kept.max_reach(s_a1 + text(748, 5)) == 2504,
+              "WHI-1644-5: shared-system sibling A1 survived");
+        check(chat.kept.max_reach(s_a2 + text(749, 5)) == 2704,
+              "WHI-1644-5: shared-system sibling A2 parked");
+    }
+
+    // 6. M5: Rich `old` slot carrying `last_turn` checkpoint vs checkpoint-poor adopted duplicate:
+    //    - Under abundant RAM: parking the poor duplicate does NOT proactively drop `old`, preserving `last_turn`.
+    //    - Under tight budget: Tier 1 (`same_session_older_than`) STILL evicts `old` ahead of older unrelated C.
+    {
+        const std::vector<int32_t> t1 = text(751, 2000);
+        const std::vector<int32_t> t1_div(t1.begin(), t1.begin() + 1995);
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            Chat c(o);
+            c.e.state = 64 << 10;
+
+            std::vector<int32_t> r1 = t1;
+            c.ask(r1, 0, /*turn=*/1995);
+            c.kept.leave();   // Parks rich slot with marks [1995, 1999]
+            check(c.kept.parked() == 1, "WHI-1644-6: rich slot parked");
+
+            // Adopted duplicate with ONLY tip mark [1999] (no 1995 checkpoint):
+            c.e.reset();
+            c.kept.drop();
+            c.e.eval(t1.data(), 1999);
+            c.kept.adopt(std::vector<int32_t>(t1.begin(), t1.begin() + 1999));
+            c.kept.before(1999, true);
+            c.e.eval(t1.data() + 1999, 1);
+            c.kept.read(t1.data() + 1999, 1);
+            c.kept.prompt_was(2000);
+            c.kept.leave();
+            check(c.kept.parked() == 2,
+                  "WHI-1644-6: checkpoint-poor duplicate did NOT proactively delete richer slot under abundant RAM");
+            check(c.kept.max_reach(t1_div + text(752, 5)) == 1995,
+                  "WHI-1644-6: preserved last_turn checkpoint 1995 remains reachable");
+        }
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> other_c = text(753, 2500);   // ~384 KiB (oldest)
+            // C(384) + rich(384) = 768 <= 1024; + poor(320) = 1088 > 1024; C(384) + poor(320) = 704 <= 1024.
+            std::vector<int32_t> rc = other_c;
+            chat.ask(rc, 0);
+            chat.kept.leave();   // stamp 1
+            std::vector<int32_t> r1 = t1;
+            chat.ask(r1, 0, /*turn=*/1995);
+            chat.kept.leave();   // stamp 2 (rich: marks [1995, 1999])
+            chat.e.reset();
+            chat.kept.drop();
+            chat.e.eval(t1.data(), 1999);
+            chat.kept.adopt(std::vector<int32_t>(t1.begin(), t1.begin() + 1999));
+            chat.kept.before(1999, true);
+            chat.e.eval(t1.data() + 1999, 1);
+            chat.kept.read(t1.data() + 1999, 1);
+            chat.kept.prompt_was(2000);
+            chat.kept.leave();   // Over 1 MiB -> Tier 1 evicts older same-session rich slot, sparing older unrelated C!
+            check(chat.kept.max_reach(other_c + text(754, 5)) == 2499,
+                  "WHI-1644-6b: under pressure, Tier 1 evicted older same-session slot and spared older C");
+            check(chat.kept.max_reach(t1 + text(755, 5)) == 1999,
+                  "WHI-1644-6b: newer duplicate parked");
+        }
+    }
+
+    // 7. M6: Exact shared-prefix boundary sibling isolation (auto_prefix_mib == 0, known_prefix, pinned_)
+    //    AND shorter thinking-stripped Turn 2 continuation (`new_end < old_end`, `newer.last_turn > old.last_turn`).
+    {
+        const std::vector<int32_t> sys = text(761, 1000);
+        const std::vector<int32_t> other_c = text(762, 2000);       // ~320 KiB (oldest)
+        const std::vector<int32_t> sib_a1 = sys + text(763, 1500);  // 2500 tokens (~448 KiB with 2 marks)
+        const std::vector<int32_t> sib_a2 = sys + text(764, 1700);  // 2700 tokens (~474 KiB with 2 marks)
+
+        // 7a: Both siblings have turn_at == 1000 (exact shared-prefix boundary), auto_prefix_mib == 0, no prefix_at.
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> rc = other_c;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = sib_a1;
+            chat.ask(ra1, 0, /*turn=*/1000);
+            chat.kept.leave();
+            std::vector<int32_t> ra2 = sib_a2;
+            chat.ask(ra2, 0, /*turn=*/1000);
+            chat.kept.leave();
+            check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
+                  "WHI-1644-7a: equal-turn siblings at shared-prefix boundary evicted older C via LRU");
+            check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
+                      chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
+                  "WHI-1644-7a: both siblings at shared-prefix boundary survived");
+        }
+
+        // 7b: auto_prefix_mib == 0, sibling A1 has turn_at == 1000, sibling A2 has turn_at == 2500 + prefix_at(1000).
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> rc = other_c;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = sib_a1;
+            chat.ask(ra1, 0, /*turn=*/1000);
+            chat.kept.leave();
+            std::vector<int32_t> ra2 = sib_a2;
+            chat.ask(ra2, 0, /*turn=*/2500, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
+                  "WHI-1644-7b: newer.known_prefix blocked false match against A1.last_turn == 1000");
+            check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
+                      chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
+                  "WHI-1644-7b: both siblings survived when prefix_at(1000) supplied with auto_prefix_mib == 0");
+        }
+
+        // 7c: Explicit pinned_ prefix (1000 tokens) + auto_prefix_mib == 0 + NO prefix_at passed:
+        //     known_shared_prefix_len() must still block A1.last_turn == 1000 vs A2.last_turn == 2500!
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            o.pin_mib = 8;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> psys = sys;
+            chat.ask(psys, 0);
+            check(chat.kept.pin_current("sys", /*resident=*/false) == Conversations<BigRowFake>::Restored::ok,
+                  "WHI-1644-7c: pinned sys");
+            chat.kept.drop();
+            chat.e.reset();
+
+            const std::vector<int32_t> big_c = text(768, 4500);   // ~640 KiB (oldest)
+            // C(640) + A1_non_pinned(~256) = 896 <= 1024; + A2_non_pinned(~345) = 1241 > 1024; A1 + A2 = 601 <= 1024.
+            std::vector<int32_t> rc = big_c;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = sib_a1;
+            chat.ask(ra1, 0, /*turn=*/1000);
+            chat.kept.leave();
+            std::vector<int32_t> ra2 = sib_a2;
+            chat.ask(ra2, 0, /*turn=*/2500);
+            chat.kept.leave();
+            check(chat.kept.max_reach(big_c + text(769, 5)) == 0,
+                  "WHI-1644-7c: explicit pinned prefix blocked false sibling match without prefix_at");
+            check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
+                      chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
+                  "WHI-1644-7c: both pinned-prefix siblings survived");
+        }
+
+        // 7d: Shorter thinking-stripped Turn 2 (`new_end < old_end`, `newer.last_turn > old.last_turn`)
+        //     with a known static-prefix boundary (1000 < old.last_turn=3500):
+        //     Turn 1 had 1200 thinking tokens stripped down to 500 tokens on Turn 2; Turn 2 MUST evict Turn 1, not B!
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> agent_b = text(771, 1500);                       // ~256 KiB (oldest)
+            const std::vector<int32_t> a_hist = text(772, 3500);
+            const std::vector<int32_t> a_t1 = a_hist + text(773, 1200);                 // 4700 tokens (~730 KiB), turn=3500
+            const std::vector<int32_t> a_t2 = a_hist + text(774, 500) + text(775, 5);   // 4005 tokens (~640 KiB), turn=4000
+            // B(256) + A1(730) = 986 <= 1024; + A2(640) = 1626 > 1024; B(256) + A2(640) = 896 <= 1024.
+            std::vector<int32_t> rb = agent_b;
+            chat.ask(rb, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = a_t1;
+            chat.ask(ra1, 0, /*turn=*/3500, /*prefix=*/1000);
+            chat.kept.leave();
+            chat.e.reset();
+            chat.e.eval(a_hist.data(), 3500);
+            chat.kept.adopt(a_hist);
+            std::vector<int32_t> ra2 = a_t2;
+            chat.ask(ra2, 0, /*turn=*/4000, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.max_reach(agent_b + text(776, 5)) == 1499,
+                  "WHI-1644-7d: Agent B survived shorter thinking-stripped Turn 2 parking");
+            check(chat.kept.max_reach(a_t2 + text(777, 5)) == 4004,
+                  "WHI-1644-7d: shorter thinking-stripped Turn 2 replaced Turn 1");
+        }
+
+        // 7e: Real `--shared-prefix-mib 0` server protocol (auto_prefix_mib == 0, NO prefix_at sent,
+        //     NO pinned prefix): sibling A1 has mid-prompt turn_at == 1000 (`old_end - last_turn = 1499`),
+        //     sibling A2 shares sys(1000) with a DIFFERENT later turn_at == 2500 -> conservative rule
+        //     must NOT treat A1 as same-session; LRU evicts older unrelated C while both siblings survive!
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> rc = other_c;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = sib_a1;
+            chat.ask(ra1, 0, /*turn=*/1000);   // NO prefix_at (matches server.py when shared_prefix_mib == 0)
+            chat.kept.leave();
+            std::vector<int32_t> ra2 = sib_a2;
+            chat.ask(ra2, 0, /*turn=*/2500);   // NO prefix_at, strictly larger turn_at than A1
+            chat.kept.leave();
+            check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
+                  "WHI-1644-7e: server-protocol --shared-prefix-mib 0 siblings evicted older C via LRU");
+            check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
+                      chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
+                  "WHI-1644-7e: both siblings with different turn_at survived without prefix_at");
+        }
+    }
+
+    // 8. M7: Failed admission (`o.admit == false`) and impossible single-slot budget MUST NOT
+    //    destructively evict the existing same-session predecessor `A1` or unrelated `C`.
+    {
+        bool allow_admit = true;
+        CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        o.admit = [&](size_t) { return allow_admit; };
+        ChatT<BigRowFake> chat(o);
+        chat.e.state = 64 << 10;
+
+        const std::vector<int32_t> other_c = text(781, 1500);               // ~256 KiB
+        const std::vector<int32_t> a1_tok = text(782, 2000);                // ~320 KiB
+        const std::vector<int32_t> a2_tok = a1_tok + text(783, 2500);       // 4500 tokens (~640 KiB; C+A1+A2 > 1 MiB)
+        const std::vector<int32_t> a_huge = a1_tok + text(784, 7000);       // 9000 tokens (~1.2 MiB > 1 MiB alone!)
+
+        std::vector<int32_t> rc = other_c;
+        chat.ask(rc, 0);
+        chat.kept.leave();
+        std::vector<int32_t> ra1 = a1_tok;
+        chat.ask(ra1, 0);
+        chat.kept.leave();
+        check(chat.kept.parked() == 2, "WHI-1644-8: C and A1 parked");
+
+        // 8a: admit() refuses A2 -> A1 and C must BOTH survive untouched!
+        allow_admit = false;
+        chat.e.reset();
+        chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+        chat.kept.adopt(a1_tok);
+        std::vector<int32_t> ra2 = a2_tok;
+        chat.ask(ra2, 0);
+        chat.kept.leave();
+        check(chat.kept.parked() == 2, "WHI-1644-8a: refused admit() did not evict A1 or C");
+        check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
+                  chat.kept.max_reach(other_c + text(786, 5)) == 1499,
+              "WHI-1644-8a: both A1 fallback and unrelated C preserved on admit refusal");
+
+        // 8b: A_huge alone exceeds 1 MiB budget -> irreducible preflight preserves A1 and C!
+        allow_admit = true;
+        chat.e.reset();
+        chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+        chat.kept.adopt(a1_tok);
+        std::vector<int32_t> rh = a_huge;
+        chat.ask(rh, 0);
+        chat.kept.leave();
+        check(chat.kept.parked() == 2, "WHI-1644-8b: impossible single-slot budget did not evict A1 or C");
+        check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
+                  chat.kept.max_reach(other_c + text(786, 5)) == 1499,
+              "WHI-1644-8b: both A1 fallback and unrelated C preserved on impossible budget");
+
+        // 8c: Size-dependent admission with `o.available` set (production shape: two ~300 KiB parked slots,
+        //     64 KiB current mark, incoming ~500 KiB allocation, only 50 KiB available above floor) AND
+        //     8d: delayed OS reclamation (`available` does not credit freed bytes synchronously).
+        //     In both cases, failing admission MUST preserve A1 and C with zero destructive evictions.
+        for (bool immediate_reclaim : {true, false}) {
+            const uint64_t floor = 100ull << 20;
+            uint64_t avail = floor + (2ull << 20);   // plenty of headroom while parking C & A1
+            CacheOptions so = options(/*park_mib=*/1, /*slots=*/4);
+            so.checkpoints = 4;
+            so.every = 0;
+            so.park_min = 500;
+            ChatT<BigRowFake>* ptr = nullptr;
+            size_t prev_bytes = 0;
+            so.available = [&]() -> std::optional<uint64_t> {
+                if (immediate_reclaim && ptr) {
+                    const size_t now_b = ptr->kept.parked_bytes();
+                    if (now_b < prev_bytes) avail += (prev_bytes - now_b);
+                    prev_bytes = now_b;
+                }
+                return avail;
+            };
+            so.admit = [&](size_t need) {
+                const auto a = so.available();
+                return a && *a > floor && (*a - floor) >= need;
+            };
+            ChatT<BigRowFake> schat(so);
+            ptr = &schat;
+            schat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sc_tok = text(787, 1900);                 // ~307 KiB
+            const std::vector<int32_t> sa1_tok = text(788, 1900);                // ~307 KiB
+            const std::vector<int32_t> sa2_tok = sa1_tok + text(789, 2100);      // 4000 tokens (~512 KiB rows + 64 KiB mark)
+            std::vector<int32_t> rsc = sc_tok;
+            schat.ask(rsc, 0);
+            schat.kept.leave();
+            std::vector<int32_t> rsa1 = sa1_tok;
+            schat.ask(rsa1, 0);
+            schat.kept.leave();
+            prev_bytes = schat.kept.parked_bytes();
+            check(schat.kept.parked() == 2, "WHI-1644-8cd: C and A1 parked before tight headroom");
+
+            // Drop headroom above floor to 50 KiB (< 512 KiB needed for A2 rows):
+            avail = floor + (50ull << 10);
+            schat.e.reset();
+            schat.e.eval(sa1_tok.data(), (int64_t) sa1_tok.size());
+            schat.kept.adopt(sa1_tok);
+            std::vector<int32_t> rsa2 = sa2_tok;
+            schat.ask(rsa2, 0);
+            schat.kept.leave();
+            check(schat.kept.parked() == 2,
+                  immediate_reclaim ? "WHI-1644-8c: size-dependent admission refusal preserved A1 and C"
+                                    : "WHI-1644-8d: delayed reclamation admission refusal preserved A1 and C");
+            check(schat.kept.max_reach(sa1_tok + text(790, 5)) == 1899 &&
+                      schat.kept.max_reach(sc_tok + text(790, 5)) == 1899,
+                  immediate_reclaim ? "WHI-1644-8c: A1 fallback and C intact after size-dependent refusal"
+                                    : "WHI-1644-8d: A1 fallback and C intact under delayed reclamation");
+        }
+    }
+
+    // 9. L3 edge cases:
+    //    9a: Equal-depth parked-slot stamp tie-breaking (older stamp evicted, newer stamp + oldest C survive).
+    //    9b: `keep` protection during `enter()` when `cur_` would supersede `keep`.
+    //    9c: `evict_to_ram_budget()` with an adopted `cur_` lacking any checkpoints.
+    //    9d: `park_with_disk()` strict superseding + failed spill preserving RAM fallback.
+    {
+        // 9a: Equal-depth parked-slot stamp tie-breaking
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(791, 1500);   // ~256 KiB (stamp 1)
+            const std::vector<int32_t> a_tok = text(792, 2000);   // rich ~384 KiB (stamp 2), poor ~320 KiB (stamp 3)
+            const std::vector<int32_t> b_tok = text(793, 2000);   // ~320 KiB (triggers eviction: 960 + 320 > 1024)
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra_old = a_tok;
+            chat.ask(ra_old, 0, /*turn=*/1800);
+            chat.kept.leave();   // stamp 2, marks [1800, 1999]
+            chat.e.reset();
+            chat.kept.drop();
+            chat.e.eval(a_tok.data(), 1999);
+            chat.kept.adopt(std::vector<int32_t>(a_tok.begin(), a_tok.begin() + 1999));
+            chat.kept.before(1999, true);
+            chat.e.eval(a_tok.data() + 1999, 1);
+            chat.kept.read(a_tok.data() + 1999, 1);
+            chat.kept.prompt_was(2000);
+            chat.kept.leave();   // stamp 3, mark [1999] only -> coexists with stamp 2 under M5 (960 <= 1024)
+            check(chat.kept.parked() == 3, "WHI-1644-9a: C, A_old, A_new all parked");
+
+            std::vector<int32_t> rb = b_tok;
+            chat.ask(rb, 0);
+            chat.kept.leave();   // Tier 3 equal-depth stamp tie-break evicts A_old (stamp 2), spares C & A_new!
+            check(chat.kept.parked() == 3, "WHI-1644-9a: 3 slots remain after evicting older equal-depth duplicate");
+            check(chat.kept.max_reach(c_tok + text(794, 5)) == 1499, "WHI-1644-9a: oldest unrelated C survived");
+            check(chat.kept.max_reach(a_tok + text(795, 5)) == 1999, "WHI-1644-9a: newer equal-depth A_new survived");
+            std::vector<int32_t> a_turn_probe(a_tok.begin(), a_tok.begin() + 1800);
+            a_turn_probe.push_back(88888);
+            check(chat.kept.max_reach(a_turn_probe) == 0,
+                  "WHI-1644-9a: older equal-depth A_old (carrying 1800) was the evicted duplicate");
+        }
+
+        // 9b: `keep` protection during `enter()` when `cur_` (A2) would otherwise supersede `keep` (A1)
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(801, 2000);               // ~320 KiB
+            const std::vector<int32_t> a1_tok = text(802, 2000);              // ~384 KiB (marks [1500, 1999])
+            const std::vector<int32_t> a2_tok = a1_tok + text(803, 1500);     // 3500 tokens (~512 KiB, mark [3499] only)
+            // C(320) + A1(384) = 704 <= 1024; + A2(512) = 1216 > 1024; A1(384) + A2(512) = 896 <= 1024.
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = a1_tok;
+            chat.ask(ra1, 0, /*turn=*/1500);
+            chat.kept.leave();
+            // Put A2 in cur_ (adopted, mark ONLY at 3499, so A2 matches A1 as same_session_older_than!).
+            chat.e.reset();
+            chat.kept.drop();
+            chat.e.eval(a2_tok.data(), 3499);
+            chat.kept.adopt(std::vector<int32_t>(a2_tok.begin(), a2_tok.begin() + 3499));
+            chat.kept.before(3499, true);
+            chat.e.eval(a2_tok.data() + 3499, 1);
+            chat.kept.read(a2_tok.data() + 3499, 1);
+            chat.kept.prompt_was(3500);
+
+            // Request diverges after 1500 -> ONLY A1 has mark 1500 -> enter(A1, 1500) calls park(keep = A1) for A2!
+            // fit() MUST protect `keep = A1` and evict C instead!
+            std::vector<int32_t> back(a1_tok.begin(), a1_tok.begin() + 1500);
+            back = back + text(804, 100);
+            check(chat.ask(back, 0) == 1500,
+                  "WHI-1644-9b: enter() protected keep=A1 from eviction/superseding by cur_=A2");
+            check(chat.kept.max_reach(a2_tok + text(805, 5)) == 3499, "WHI-1644-9b: A2 parked cleanly");
+            check(chat.kept.max_reach(c_tok + text(806, 5)) == 0, "WHI-1644-9b: C evicted instead of keep=A1");
+        }
+
+        // 9c: `evict_to_ram_budget()` when active `cur_` was adopted WITHOUT any checkpoints
+        {
+            uint64_t avail = 100ull << 20;
+            CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake>* chat_ptr = nullptr;
+            size_t prev_parked = 0;
+            o.available = [&]() -> std::optional<uint64_t> {
+                const size_t now_p = chat_ptr ? chat_ptr->kept.parked() : prev_parked;
+                if (now_p < prev_parked) {
+                    avail += (prev_parked - now_p) * (50ull << 20);
+                    prev_parked = now_p;
+                }
+                return avail;
+            };
+            ChatT<BigRowFake> chat(o);
+            chat_ptr = &chat;
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(811, 1500);
+            const std::vector<int32_t> a1_tok = text(812, 2000);
+            const std::vector<int32_t> a2_cur = a1_tok + text(813, 400);
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra1 = a1_tok;
+            chat.ask(ra1, 0);
+            chat.kept.leave();
+            // Adopt a2_cur into cur_ with ZERO checkpoints (marks.empty()).
+            chat.e.reset();
+            chat.e.eval(a2_cur.data(), (int64_t) a2_cur.size());
+            chat.kept.adopt(a2_cur);
+            prev_parked = chat.kept.parked();
+            check(prev_parked == 2, "WHI-1644-9c: C and A1 parked before RAM pressure");
+
+            const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
+            check(ev == 1 && chat.kept.parked() == 1, "WHI-1644-9c: evicted 1 slot under RAM pressure");
+            check(chat.kept.max_reach(c_tok + text(814, 5)) == 1499,
+                  "WHI-1644-9c: checkpoint-less adopted cur_ still evicted same-session A1 and spared older C");
+        }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+        // 9d: `park_with_disk()` strict superseding + refused admission & failed disk spill preserving RAM fallback.
+        {
+            const std::string dir = disk_test_dir("whi1644_disk");
+            bool allow_admit = true;
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            o.admit = [&](size_t) { return allow_admit; };
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 16;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = UINT64_MAX;   // force disk_may_take() == false to test failed spill!
+            o.read_disk_env = false;
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+            check(chat.kept.disk_enabled(), "WHI-1644-9d: disk tier enabled");
+
+            const std::vector<int32_t> t1 = text(821, 2000);
+            const std::vector<int32_t> t2 = t1 + text(822, 500);
+            const std::vector<int32_t> t3 = t2 + text(823, 5500);   // 8000 tokens (~1.1 MiB; over 1 MiB park_mib)
+
+            std::vector<int32_t> r1 = t1;
+            chat.ask(r1, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "WHI-1644-9d: t1 parked via park_with_disk");
+
+            // Deeper t2 carrying mark at 1999 supersedes t1 proactively in park_with_disk()!
+            chat.e.reset();
+            chat.kept.drop();
+            chat.e.eval(t2.data(), 1999);
+            chat.kept.adopt(std::vector<int32_t>(t2.begin(), t2.begin() + 1999));
+            chat.kept.turn_at(1999);
+            chat.kept.before(1999, false);
+            chat.e.eval(t2.data() + 1999, 500);
+            chat.kept.read(t2.data() + 1999, 500);
+            chat.kept.before(2499, true);
+            chat.e.eval(t2.data() + 2499, 1);
+            chat.kept.read(t2.data() + 2499, 1);
+            chat.kept.prompt_was(2500);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "WHI-1644-9d: park_with_disk strictly superseded t1 in place");
+            check(chat.kept.max_reach(t1 + text(824, 5)) == 1999 &&
+                      chat.kept.max_reach(t2 + text(825, 5)) == 2499,
+                  "WHI-1644-9d: both 1999 and 2499 reachable via t2");
+
+            // Now admit() refuses AND disk spill fails (disk_space_floor_bytes == UINT64_MAX):
+            // t2 MUST survive intact in RAM!
+            allow_admit = false;
+            chat.e.reset();
+            chat.kept.drop();
+            chat.e.eval(t3.data(), 7999);
+            chat.kept.adopt(std::vector<int32_t>(t3.begin(), t3.begin() + 7999));
+            chat.kept.before(7999, true);
+            chat.e.eval(t3.data() + 7999, 1);
+            chat.kept.read(t3.data() + 7999, 1);
+            chat.kept.prompt_was(8000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1 && chat.kept.max_reach(t2 + text(825, 5)) == 2499,
+                  "WHI-1644-9d: failed RAM admission + failed disk spill preserved t2 fallback in RAM");
+
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::path(dir), ec);
+        }
+#endif
+    }
+}
+
+void disk_lazy_named_pins() {
+    namespace fs = std::filesystem;
+    using DiskPrefixLoad = strata::poly::DiskPrefixLoad;
+    using PinDiskInfo = Conversations<Fake>::PinDiskInfo;
+
+    const auto pid_tag = std::to_string(
+        (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmp_dir = fs::temp_directory_path() / ("strata_poly_disk_pin_test_" + pid_tag);
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
+    auto fnv_update = [](uint64_t& h, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+    };
+    auto write_saved_pin = [&](Chat& src, uint64_t binds, const fs::path& out_path) -> uint64_t {
+        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return 0;
+        uint64_t h = 14695981039346656037ull;
+        auto put = [&](const void* p, size_t n) {
+            out.write(reinterpret_cast<const char*>(p), (std::streamsize) n);
+            fnv_update(h, p, n);
+            return out.good();
+        };
+        if (!put(kMagic, sizeof kMagic) || !put(&binds, 8)) return 0;
+        if (!src.kept.save(1024, put)) return 0;
+        out.write(reinterpret_cast<const char*>(&h), 8);
+        out.close();
+        std::error_code sz_ec;
+        return out.good() ? fs::file_size(out_path, sz_ec) : 0;
+    };
+    auto make_loader = [&](uint64_t want_binds, int* calls = nullptr, bool* force_memory = nullptr) {
+        return [=](const std::string& path, const strata::poly::PrefixStreamLoader& load) -> DiskPrefixLoad {
+            if (calls) ++(*calls);
+            if (force_memory && *force_memory) return DiskPrefixLoad::memory;
+            std::error_code e;
+            const fs::path p(path);
+            const uint64_t total = fs::file_size(p, e);
+            if (e || total < 24) return DiskPrefixLoad::corrupt;
+            std::ifstream in(p, std::ios::binary);
+            if (!in.is_open()) return DiskPrefixLoad::corrupt;
+            uint64_t h = 14695981039346656037ull;
+            auto get = [&](void* dst, size_t n) {
+                in.read(reinterpret_cast<char*>(dst), (std::streamsize) n);
+                if ((size_t) in.gcount() != n) return false;
+                fnv_update(h, dst, n);
+                return true;
+            };
+            char magic[8];
+            uint64_t bound = 0;
+            if (!get(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) return DiskPrefixLoad::corrupt;
+            if (!get(&bound, 8) || bound != want_binds) return DiskPrefixLoad::corrupt;
+            const Restored r = load(total - 24, Fake::ctx, 1024, get);
+            if (r == Restored::memory) return DiskPrefixLoad::memory;
+            uint64_t want = 0;
+            if (r != Restored::ok) return DiskPrefixLoad::corrupt;
+            in.read(reinterpret_cast<char*>(&want), 8);
+            return ((size_t) in.gcount() == 8 && want == h) ? DiskPrefixLoad::ok : DiskPrefixLoad::corrupt;
+        };
+    };
+
+    const uint64_t kBinds = 0x55AA123456789ABFull;
+    const std::vector<int32_t> meta_low = text(810, 600);
+    const std::vector<int32_t> meta_high = text(820, 620);
+    const std::vector<int32_t> meta_xhigh = text(830, 640);
+
+    const fs::path f_high = tmp_dir / "linger-meta-high.bin";
+    const fs::path f_xhigh = tmp_dir / "linger-meta-xhigh.bin";
+    {
+        Chat p1(options(0, 0));
+        std::vector<int32_t> a = meta_high;
+        p1.ask(a, 0);
+        check(write_saved_pin(p1, kBinds, f_high) > 0, "disk pin test: wrote meta-high .bin");
+        Chat p2(options(0, 0));
+        std::vector<int32_t> b = meta_xhigh;
+        p2.ask(b, 0);
+        check(write_saved_pin(p2, kBinds, f_xhigh) > 0, "disk pin test: wrote meta-xhigh .bin");
+    }
+
+    // 1. Coexistence of RAM pin (low) + SSD-only lazy disk pins (high, xhigh): 0 extra RAM for disk pins,
+    //    on-demand SSD streaming keeps disk pins disk_lazy=true (0 permanent RAM retention), and tight pin_mib
+    //    never evicts disk_lazy entries.
+    int disk_loads = 0;
+    bool deny_mem = false;
+    CacheOptions o = options(64, 2);
+    o.pin_mib = 1;   // tight RAM pin budget; disk pins hold 0 RAM bytes and must never be evicted
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 4;
+    o.auto_prefix_min = 256;
+    o.load_disk_pin = make_loader(kBinds, &disk_loads, &deny_mem);
+    Chat c(o);
+
+    std::vector<int32_t> low_in = meta_low;
+    c.ask(low_in, 0);
+    check(c.kept.pin_current("linger-meta", /*resident=*/true) == Restored::ok, "disk pin: RAM low pin captured");
+    const size_t ram_bytes_after_low = c.kept.pinned_bytes();
+    check(ram_bytes_after_low > 0 && c.kept.pinned_ram_blobs("linger-meta") > 0, "disk pin: low pin holds RAM bytes");
+
+    const uint64_t high_sz = fs::file_size(f_high, ec);
+    const uint64_t xhigh_sz = fs::file_size(f_xhigh, ec);
+    check(c.kept.register_disk_pin("linger-meta-high", meta_high, f_high.string(), high_sz, 1001, true),
+          "disk pin: register high lazy disk pin");
+    check(c.kept.register_disk_pin("linger-meta-xhigh", meta_xhigh, f_xhigh.string(), xhigh_sz, 1002, true),
+          "disk pin: register xhigh lazy disk pin");
+
+    check(c.kept.pinned_count() == 3 && c.kept.pinned_disk_lazy_count() == 2,
+          "disk pin: 1 RAM pin + 2 lazy disk pins coexist");
+    check(c.kept.pinned_bytes() == ram_bytes_after_low &&
+              c.kept.pinned_bytes("linger-meta-high") == 0 &&
+              c.kept.pinned_bytes("linger-meta-xhigh") == 0 &&
+              c.kept.pinned_ram_blobs("linger-meta-high") == 0 &&
+              c.kept.pinned_ram_blobs("linger-meta-xhigh") == 0,
+          "disk pin: adding disk pins adds 0 RAM bytes");
+    c.kept.release();   // must not dereference null state blobs in disk_lazy pins
+    check(disk_loads == 0, "disk pin: 0 SSD reads before matching request");
+
+    // Normal low request hits RAM pin with 0 SSD reads.
+    std::vector<int32_t> q_low = meta_low + text(840, 20);
+    check(c.ask(q_low) == (int64_t) meta_low.size() && disk_loads == 0,
+          "disk pin: low request hits RAM pin with 0 SSD reads");
+
+    // Cold xhigh request streams from SSD, hits full 640-token prefix, and keeps pin disk_lazy (0 permanent RAM growth).
+    std::vector<int32_t> q_xhigh = meta_xhigh + text(841, 30);
+    check(c.kept.max_reach(q_xhigh) == (int64_t) meta_xhigh.size(), "disk pin: max_reach sees lazy xhigh pin");
+    const int64_t read_before = c.e.read;
+    check(c.ask(q_xhigh, 2, -1, (int64_t) meta_xhigh.size(), false) == (int64_t) meta_xhigh.size(),
+          "disk pin: cold xhigh request resumes from SSD pin");
+    check(c.e.read - read_before == 30 + 2, "disk pin: only suffix + reply read after SSD pin restore");
+    check(disk_loads == 1 && c.kept.pinned_disk_lazy_count() == 2 &&
+              c.kept.pinned_bytes() == ram_bytes_after_low &&
+              c.kept.pinned_bytes("linger-meta-xhigh") == 0,
+          "disk pin: SSD restore retains 0 permanent RAM on pinned_");
+
+    // pin_auto_prefix recognizes disk_lazy explicit pin and does NOT duplicate it into auto_prefixes_.
+    bool cap_new = true, matched_exp = false;
+    check(c.kept.pin_auto_prefix((int64_t) meta_xhigh.size(), &cap_new, nullptr, &matched_exp) == Restored::ok &&
+              matched_exp && !cap_new && c.kept.auto_prefix_count() == 0,
+          "disk pin: pin_auto_prefix recognizes disk_lazy explicit pin");
+
+    // Turn 2 of the same xhigh conversation hits cur_ in VRAM with 0 additional SSD reads!
+    std::vector<int32_t> q_xhigh_t2 = q_xhigh + text(842, 15);
+    check(c.ask(q_xhigh_t2) > (int64_t) meta_xhigh.size() && disk_loads == 1,
+          "disk pin: turn 2 hits cur_ with 0 extra SSD reads");
+
+    // Switching to high loads high from SSD once; pin_bytes still unchanged.
+    std::vector<int32_t> q_high = meta_high + text(843, 25);
+    check(c.ask(q_high) == (int64_t) meta_high.size() && disk_loads == 2 &&
+              c.kept.pinned_bytes() == ram_bytes_after_low,
+          "disk pin: high request loads from SSD with 0 pinned RAM growth");
+
+    // 2. Exact match resume(ids, allow_exact=true) & max_reach(ids, allow_exact=true) for prefill_only re-warmup vs
+    //    allow_exact=false for normal gen, plus disk_verified promotion after CRC-verified restore.
+    c.kept.drop();
+    c.e.reset();
+    check(c.kept.max_reach(meta_xhigh, /*allow_exact=*/false) == 0,
+          "disk pin: normal max_reach does not exact-match single-mark disk pin");
+    check(c.kept.max_reach(meta_xhigh, /*allow_exact=*/true) == (int64_t) meta_xhigh.size(),
+          "disk pin: prefill_only max_reach(allow_exact=true) sees exact disk pin");
+    check(c.kept.pinned_disk_path("linger-meta-xhigh") == f_xhigh.string(),
+          "disk pin: pinned_disk_path returns recorded backing file");
+    check(c.kept.resume(meta_xhigh, /*allow_exact=*/false) == 0 && disk_loads == 2,
+          "disk pin: normal resume leaves last token unread (does not exact-match single-mark disk pin)");
+    // Re-register with disk_verified=false (as startup header-only indexing does), verify restore promotes it to true.
+    check(c.kept.register_disk_pin("linger-meta-xhigh", meta_xhigh, f_xhigh.string(), xhigh_sz, 1002,
+                                   /*disk_verified=*/false),
+          "disk pin: register header-only unverified disk pin");
+    check(c.kept.resume(meta_xhigh, /*allow_exact=*/true) == (int64_t) meta_xhigh.size() && disk_loads == 3,
+          "disk pin: prefill_only resume(allow_exact=true) hits exact full-length disk pin");
+    PinDiskInfo matched_disk;
+    check(c.kept.match_pinned_current("linger-meta-xhigh", &matched_disk) &&
+              matched_disk.verified && matched_disk.path == f_xhigh.string() && matched_disk.size == xhigh_sz,
+          "disk pin: CRC-verified restore promotes disk_verified to true");
+
+    // 3. Dehydrating an existing RAM pin releases its RAM blobs immediately while keeping lazy SSD index.
+    check(c.kept.dehydrate_pinned("linger-meta", f_high.string(), high_sz, 2002, true),
+          "disk pin: dehydrate_pinned converts RAM pin to lazy disk pin");
+    check(c.kept.pinned_bytes() == 0 && c.kept.pinned_ram_blobs("linger-meta") == 0,
+          "disk pin: dehydrate_pinned frees all RAM bytes immediately");
+    // Assigning f_high to linger-meta cleared the duplicate lazy entry linger-meta-high.
+    check(c.kept.pinned_tokens("linger-meta-high") == 0,
+          "disk pin: duplicate disk path claim cleared on older lazy pin");
+
+    // 4. Transient memory refusal preserves lazy disk pin; corrupt checksum resets engine cleanly and drops pin.
+    c.kept.drop();
+    c.e.reset();
+    deny_mem = true;
+    std::vector<int32_t> q_oom = meta_xhigh + text(844, 10);
+    check(c.kept.resume(q_oom) == 0 && c.kept.pinned_tokens("linger-meta-xhigh") == (int64_t) meta_xhigh.size(),
+          "disk pin: transient memory error preserves lazy disk pin entry");
+    deny_mem = false;
+
+    // Corrupt last byte (checksum) of f_xhigh on disk -> resume resets engine cleanly (returns 0) and erases corrupt pin.
+    {
+        std::fstream corrupt(f_xhigh, std::ios::in | std::ios::out | std::ios::binary);
+        corrupt.seekp(-1, std::ios::end);
+        char b = 0;
+        corrupt.read(&b, 1);
+        corrupt.seekp(-1, std::ios::end);
+        b ^= 0x5A;
+        corrupt.write(&b, 1);
+    }
+    check(c.kept.resume(q_oom) == 0 && c.e.at == 0 && c.kept.pinned_tokens("linger-meta-xhigh") == 0,
+          "disk pin: corrupt checksum resets engine cleanly and erases broken lazy pin");
+
+    // 5. invalidate_pinned_disk_path removes a disk_lazy entry whose backing file was unlinked.
+    c.kept.invalidate_pinned_disk_path(f_high.string());
+    check(c.kept.pinned_tokens("linger-meta") == 0 && c.kept.pinned_disk_lazy_count() == 0,
+          "disk pin: invalidate_pinned_disk_path removes unlinked disk_lazy pin");
+
+    // 6. --prompt-cache 0 (checkpoints=0): restore_disk_pin retains 0 checkpoints in RAM (neither in pinned_ nor cur_).
+    {
+        CacheOptions zero_cp = options(0, 0);
+        zero_cp.checkpoints = 0;
+        zero_cp.load_disk_pin = make_loader(kBinds);
+        Chat zc(zero_cp);
+        check(zc.kept.register_disk_pin("zero-cp", meta_high, f_high.string(), high_sz, 3003, false),
+              "disk pin zero-cp: register");
+        std::vector<int32_t> qz = meta_high + text(845, 8);
+        check(zc.ask(qz, 2) == (int64_t) meta_high.size(), "disk pin zero-cp: restores from SSD");
+        zc.kept.unpin_named("zero-cp");
+        // If restore_disk_pin had retained a checkpoint in cur_ at meta_high.size(), a diverging branch sharing
+        // meta_high would reach meta_high.size(); with checkpoints=0, cur_ holds 0 checkpoints so max_reach is 0.
+        std::vector<int32_t> branch = meta_high + text(849, 8);
+        check(zc.kept.max_reach(branch) == 0 && zc.kept.parked_bytes() == 0 && zc.kept.pinned_bytes() == 0,
+              "disk pin zero-cp: retains 0 checkpoint bytes in cur_ or pinned_");
+    }
+
+    // 7. Engine/GPU exception escaping loader propagates cleanly (never swallowed as corrupt) and clears cur_.
+    {
+        struct SyntheticGpuFailure : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
+        CacheOptions exc_o = options(64, 2);
+        exc_o.load_disk_pin = [](const std::string&, const strata::poly::PrefixStreamLoader&) -> DiskPrefixLoad {
+            throw SyntheticGpuFailure("simulated BasinKvBlockLost");
+        };
+        Chat ec_chat(exc_o);
+        check(ec_chat.kept.register_disk_pin("exc-pin", meta_high, f_high.string(), high_sz, 4004, true),
+              "disk pin exc: register");
+        bool caught_gpu = false;
+        try {
+            std::vector<int32_t> qx = meta_high + text(846, 5);
+            (void) ec_chat.kept.resume(qx);
+        } catch (const SyntheticGpuFailure&) {
+            caught_gpu = true;
+        }
+        check(caught_gpu, "disk pin exc: engine/GPU exception propagates to caller");
+        check(ec_chat.kept.pinned_tokens("exc-pin") == (int64_t) meta_high.size(),
+              "disk pin exc: lazy pin entry preserved after propagated engine error");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -4227,6 +5313,7 @@ int main() {
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
     pin_current_idempotent_and_resident_transitions();
+    disk_lazy_named_pins();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;
@@ -4245,6 +5332,7 @@ int main() {
     park_skipped_when_rows_cannot_be_saved();
     auto_prefix_skipped_when_rows_cannot_be_saved();
     flush_to_disk_and_bound_batch_slot_cases();
+    same_session_eviction_and_supersede_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

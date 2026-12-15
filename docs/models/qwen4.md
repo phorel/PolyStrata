@@ -115,7 +115,11 @@ Optional helper files (all pinned and SHA-256 verified):
 - **Standalone MTP file:** `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2,006,805,984 bytes, `unsloth/Qwen4-35B-A3B-GGUF`).
 - **DFlash2 drafter:** `model.safetensors` (790,326,352 bytes) + `config.json` (2,072 bytes) from
   [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) commit
-  `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`.
+  `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`. Note: DFlash2 taps the target model's intermediate hidden states and
+  remains lossless under greedy verification across both pre- and post-2026-12-07 Unsloth shards, though acceptance
+  rate and net speedup can vary across shard revisions and small-VRAM cards compared to the updated embedded MTP
+  head; if DFlash2 acceptance drops on a given shard, switching back to embedded MTP (omitting `--draft-model`) is
+  recommended.
 
 ## GSQ-RCO builds (--family qwen4-gsq)
 
@@ -142,6 +146,28 @@ the IQ2_S / IQ3_XXS / IQ3_S types `strata-poly` dequantizes natively, so no engi
 measured task averages: IQ2_S 95.3%, Q2_K_XL 96.0%, IQ3_XXS 100.2%, IQ3_S 98.4% of the BF16 model.
 
     python terminal/setup.py --family qwen4-gsq --model IQ3_XXS --yes --no-start
+
+## Swift GSQ-RCO builds (--family qwen4-gsq-swift)
+
+[ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) is UkisAI's
+Swift fine-tune of the same model, in the same 2-3 bit builds (commit `e7d39139c8de44ba535ae9b10c56bfa34870f160`, every
+file pinned by size and SHA-256). The sizes and the n-gram table are the same as the ISTA-DASLab builds above: each size
+is one model file (13.4 to 16.6 GB) plus the Q8_0 n-gram table, which setup links from any Qwen4 folder that already has
+it or downloads once from the repository's `ngram/` folder (21,760,487,616 bytes).
+
+| Size | File (GB) | Download with the table (GB) | Routed experts (GB) | Dense + embed (GB) | Estimated RAM floor (GB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **IQ2_S** | 13.39 | 35.1 | 10.08 | 3.30 | 16 |
+| **Q2_K_XL** | 14.46 | 36.2 | 11.08 | 3.37 | 20 |
+| **IQ3_XXS** (recommended) | 15.54 | 37.3 | 12.11 | 3.42 | 24 |
+| **IQ3_S** | 16.61 | 38.4 | 13.12 | 3.48 | 32 |
+
+The GPU holds the routed experts it has room for (10.1-13.1 GB at the four sizes) and the rest comes from RAM, so the
+sizes fit 8 GB cards with partial offloading. Each build carries its MTP layer inside shard 1 (`nextn_predict_layers =
+1`, read from the pinned header), so drafting is on by default with no extra download. The quantization types are the
+same IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S types `strata-poly` dequantizes natively, so no engine change was needed.
+
+    python terminal/setup.py --family qwen4-gsq-swift --model IQ3_XXS --yes --no-start
 
 ## Tokenizer, thinking and API behavior
 

@@ -622,7 +622,16 @@ struct DmtpDrafter::Impl {
                 acc[np] = gpu::metal::Access::R;
                 sz[np] = size_t(nc) * size_t(nb) * 4u;
                 ++np;
-                run_dmtp("dmtp_gemm_q8", a, st, {grid_div(tot, 4), 1, 1}, 128, {ptrs, size_t(np), true, nullptr, acc, sz});
+                if (tot < 512 && n_in >= 2048 && (n_in % 2048) == 0) {
+                    run_dmtp("dmtp_gemm_q8_k4", a, st, {uint32_t(tot), 1, 1}, 128,
+                             {ptrs, size_t(np), true, nullptr, acc, sz});
+                } else if (tot < 8192) {
+                    run_dmtp("dmtp_gemm_q8_2", a, st, {grid_div(tot, 2), 1, 1}, 64,
+                             {ptrs, size_t(np), true, nullptr, acc, sz});
+                } else {
+                    run_dmtp("dmtp_gemm_q8", a, st, {grid_div(tot, 4), 1, 1}, 128,
+                             {ptrs, size_t(np), true, nullptr, acc, sz});
+                }
             } else {
                 a.p[9] = x_f32 + size_t(c0) * size_t(n_in);
                 ptrs[np] = a.p[9];

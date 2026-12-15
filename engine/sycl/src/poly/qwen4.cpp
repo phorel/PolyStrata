@@ -500,7 +500,8 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
 }
 
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
-                            int hc_lr, int hc, int rows, void* stream) {
+                            int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
+    (void) lo_bf16;
     if (rows <= 0) return;
     if (lo_xq && (hc_lr % 32 != 0))
         throw std::invalid_argument("q4_gr_split_silu_quant: quantized path requires hc_lr % 32 == 0");
@@ -508,7 +509,8 @@ void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* 
     else launch_gr_silu<true, false>(lo_inj, lo, nullptr, inject, hc_lr, hc, rows, stream);
 }
 
-void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream) {
+void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
+    (void) lo_bf16;
     if (rows <= 0) return;
     if (lo_xq && (hc_lr % 32 != 0))
         throw std::invalid_argument("q4_gr_silu_quant: quantized path requires hc_lr % 32 == 0");

@@ -150,7 +150,7 @@ Rows rows_of(int type) {
 
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
-constexpr int kUses = 8;   // an expert's uses taken together by the gate and up products
+constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
 
 std::atomic<int> g_cpu_iq8_override{-1};
 
@@ -168,9 +168,9 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
     }();
     if (env_min_m > 0) return env_min_m;
     // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
-    // than 8-row AVX2/VNNI (Q4_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
+    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
     // (Q3_K, IQ2_XXS, IQ3_XXS, IQ2_S) use t.dots for m=2..4 and switch to single-pass 8-row at m >= 5.
-    if (!has_dots || type == 12 || type == 17 || type == 21 || type == 23) return 2;
+    if (!has_dots || type == 12 || type == 13 || type == 14 || type == 17 || type == 21 || type == 23) return 2;
     return 5;
 }
 
@@ -220,6 +220,8 @@ bool cpu_iq8_supported(int type) noexcept {
     switch (type) {
         case 11:  // Q3_K
         case 12:  // Q4_K
+        case 13:  // Q5_K
+        case 14:  // Q6_K
         case 16:  // IQ2_XXS
         case 17:  // IQ2_XS
         case 18:  // IQ3_XXS

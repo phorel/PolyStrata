@@ -8,6 +8,7 @@
 #include "q4k_quant.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
+#include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 
 #include "deepseek4.hpp"
@@ -2108,6 +2109,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 }
             }
             if ((more > vpool_bytes() || dec.action == VramPressureAction::ShrinkAndFree) && carry_lent_) {
+                finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
                 sync_st("a read's rows");
                 const size_t before = vpool_bytes();
@@ -2132,6 +2134,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 refresh_pool_budget();
             }
             if (more > vpool_bytes() && stage_lent_) {
+                finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
                 sync_st("the expert staging buffer");
                 drop_ring_next();
@@ -2185,18 +2188,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             pool_bytes_total() + (more > vpool_bytes() ? more - vpool_bytes() : 0) > up_to(stage_pool_bytes_, pg_))
             return false;
 #endif
-        if (!dec.can_cover_need) {
-            const size_t from_vpool = std::min(vpool_bytes(), more);
-            const size_t ext_more = more - from_vpool;
-            const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-            if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-                vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, ext_more)) >
-                    snap.dxgi_budget_bytes) {
-                return false;
-            }
-            if (snap.cuda_free_bytes < ext_more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-                return false;
-            }
+        if (!kv_growth_fallback_fits(cfg, snap, dec, more, vpool_bytes(), /*pool_on=*/true)) {
+            return false;
         }
         return true;
     }
@@ -2210,6 +2203,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_lazy_) held += k.mapped;
         const bool over_budget = held + more > budget_;
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
+            finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
             sync_st("a read's rows");
             const size_t had_carry = carry_map_.mapped;
@@ -2240,6 +2234,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             dec = evaluate_vram_budget(cfg, snap);
         }
         if (stage_lent_ && dec.action == VramPressureAction::ShrinkAndFree) {
+            finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
             sync_st("the expert staging buffer");
             drop_ring_next();
@@ -2265,16 +2260,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_) held_now += k.mapped;
         if (held_now + more > stage_pool_bytes_) return false;
     }
-    if (!dec.can_cover_need) {
-        const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-        if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-            vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
-                snap.dxgi_budget_bytes) {
-            return false;
-        }
-        if (snap.cuda_free_bytes < more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-            return false;
-        }
+    if (!kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) {
+        return false;
     }
     return true;
 }
@@ -2529,23 +2516,32 @@ void Engine::vmm_free(Mapped& m) {
     m.base = 0;
 }
 
+size_t Engine::metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept {
+    return metal_external_reserve_bytes_calc(vram_reserve_mib, asked_reserve_mib);
+}
+
+size_t Engine::metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept {
+    return metal_effective_small_cap_calc(small_cap, external_reserve_bytes);
+}
+
+size_t Engine::metal_effective_host_reserve(size_t base_host_reserve,
+                                            size_t external_reserve_bytes,
+                                            size_t small_cap,
+                                            bool for_runtime_mind) noexcept {
+    return metal_effective_host_reserve_calc(base_host_reserve, external_reserve_bytes, small_cap, for_runtime_mind);
+}
+
+size_t Engine::metal_external_reserve_bytes() const noexcept {
+    return metal_external_reserve_bytes(opt_.vram_reserve_mib, asked_reserve_mib_);
+}
+
 #if defined(STRATA_GPU_METAL)
 namespace {
-constexpr size_t kMetalHostReserve = size_t(4) << 30;
-constexpr uint64_t kMetalSmallRamBytes = uint64_t(24) << 30;
-constexpr uint64_t kMetal16GbRamBytes = uint64_t(16) << 30;
-constexpr size_t kMetal16GbHostReserve = size_t(1536) << 20;
-constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
-constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
-constexpr size_t kMetalRefillCushion = size_t(256) << 20;
-constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
-constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
-constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
-constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
-constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
-constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
-constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
-constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
+constexpr size_t kMetalHostReserve = kMetalHostReserveBytes;
+constexpr uint64_t kMetalSmallRamBytes = kMetalSmallRamThresholdBytes;
+constexpr uint64_t kMetal16GbRamBytes = kMetal16GbThresholdBytes;
+constexpr size_t kMetalSmallInitCushion = kMetalSmallInitCushionBytes;
+constexpr size_t kMetalRefillCushion = kMetalRefillCushionBytes;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2567,50 +2563,19 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     uint64_t reclaimable_bytes,
     uint64_t compressor_bytes,
     uint64_t swap_used_bytes) {
-    if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
-    // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
-    // or swap >= 6.5 GiB (aligned with metal_small_ram_cap_for's calm-swap ceiling) falls back strictly to
-    // conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
-    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
-    const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
-    const uint64_t pinned_or_compressed =
-        wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
-    if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
-        swap_used_bytes >= kMetalCalmSwapCeilingBytes)
-        return file_backed_avail;
-    const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
-    const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
-    return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
+    return metal_small_ram_avail_from_vm_calc(
+        file_backed_avail, total_ram, wired_bytes, reclaimable_bytes, compressor_bytes, swap_used_bytes);
 }
 
 size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing) noexcept {
-    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
-    const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
-    if (swap_used_bytes < kMetalSevereSwapBytes) return base;
-    const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
-    // Calm static desktop swap in [4, 6.5) GiB (flat/falling): trim gently by up to 768 MiB so 16 GiB Macs
-    // retain ~3,900-4,100 VRAM experts (~95% decode hit) instead of slashing -2 GiB down to ~3,000 experts.
-    // Actively growing swap OR severe >= 6.5 GiB swap keeps the full aggressive 1..2 GiB trim down to 30%.
-    uint64_t trim = 0;
-    if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
-        trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
-    } else {
-        trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
-    }
-    const size_t trimmed = base > (size_t) trim ? base - (size_t) trim : 0;
-    return std::max(floor, trimmed);
+    return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing);
 }
 
 bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
                                    uint64_t low_swap_bytes) noexcept {
-    const bool has_prev = vm.valid && prev_swap_bytes != UINT64_MAX;
-    if (!has_prev || vm.swap_used_bytes < kMetalSwapPressureBytes) return false;
-    const bool jumped = vm.swap_used_bytes > prev_swap_bytes &&
-                        (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
-    const bool crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
-                       (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
-    return jumped || crept;
+    const MetalVmSample sample{
+        vm.wired_bytes, vm.compressor_bytes, vm.reclaimable_bytes, vm.swap_used_bytes, vm.valid};
+    return metal_swap_is_growing_calc(sample, prev_swap_bytes, low_swap_bytes);
 }
 
 bool Engine::metal_pool_reseed_allowed(
@@ -2697,10 +2662,7 @@ size_t Engine::metal_host_reserve() const {
         if (end != v && *end == '\0' && parsed >= 0 && uint64_t(parsed) <= (SIZE_MAX >> 20))
             return size_t(parsed) << 20;
     }
-    const uint64_t total_ram = metal_host_total_bytes();
-    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return kMetalHostReserve;
-    if (total_ram <= kMetal16GbRamBytes) return kMetal16GbHostReserve;
-    return std::clamp<size_t>(size_t(total_ram / 8), kMetal16GbHostReserve, kMetalHostReserve);
+    return metal_host_reserve_for_ram_calc(metal_host_total_bytes());
 }
 
 size_t Engine::metal_small_ram_cap() const {
@@ -2758,28 +2720,45 @@ int Engine::default_stage_mib(bool lend) const {
 }
 
 size_t Engine::metal_host_headroom() {
-    const size_t host_reserve = metal_host_reserve();
+    const size_t ext = metal_external_reserve_bytes();
     const size_t small_cap = metal_small_ram_cap();
+    const size_t host_reserve =
+        metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
+    const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
     size_t room = SIZE_MAX;
-    const auto memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    std::optional<uint64_t> memory;
+    if (metal_pending_free_.freed_bytes > 0) {
+        const uint64_t total_ram = metal_host_total_bytes();
+        const uint64_t mem_lim = strata::core::memory_limit_bytes();
+        const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
+        const MetalVmStats post_vm = metal_vm_stats();
+        const MetalVmSample post_sample{
+            post_vm.wired_bytes, post_vm.compressor_bytes, post_vm.reclaimable_bytes,
+            post_vm.swap_used_bytes, post_vm.valid};
+        memory = metal_avail_with_pending_free_calc(
+            metal_host_available(), total_ram, cap_ram, post_sample,
+            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
+    } else {
+        memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    }
     if (memory) {
         room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
     } else if (!metal_host_warning_) {
         std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
         metal_host_warning_ = true;
     }
-    if (small_cap != SIZE_MAX) {
+    if (eff_small_cap != SIZE_MAX) {
         const size_t metal_used = metal_current_allocated_bytes();
         const size_t host_own = metal_host_footprint_bytes();
         const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
-        const size_t cap_room = small_cap > used ? small_cap - used : 0;
+        const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
         if (cap_room < room) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
                              "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
                              "%zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
+                             eff_small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
                              host_own >> 20, cap_room >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
@@ -2824,18 +2803,21 @@ bool Engine::metal_predict_partial_cache() const {
     const size_t reserve = (size_t) res_mib << 20;
     size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
     if (opt_.metal_balanced) {
-        const size_t host_reserve = metal_host_reserve();
+        const size_t ext = metal_external_reserve_bytes();
         const size_t small_cap = metal_small_ram_cap();
+        const size_t host_reserve =
+            metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
+        const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
         const auto host_mem = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
         if (host_mem) {
             const size_t host_room = *host_mem > host_reserve ? size_t(*host_mem - host_reserve) : size_t(0);
             avail_for_exp = std::min(avail_for_exp, host_room);
         }
-        if (small_cap != SIZE_MAX) {
+        if (eff_small_cap != SIZE_MAX) {
             const size_t metal_used = metal_current_allocated_bytes();
             const size_t host_own = metal_host_footprint_bytes();
             const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
-            const size_t cap_room = small_cap > used ? small_cap - used : 0;
+            const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
             avail_for_exp = std::min(avail_for_exp, cap_room);
         }
     }
@@ -3060,12 +3042,12 @@ void Engine::metal_resize_cache(size_t limit) {
     opt_.vram_reserve_mib = previous_reserve;
 }
 
-bool Engine::metal_mind_memory() {
+bool Engine::metal_mind_memory(bool allow_grow) {
     if (!opt_.gpu_experts || n_moe_ == 0 || freeze_experts_) return false;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
-    const size_t host_reserve = metal_host_reserve();
+    const size_t ext = metal_external_reserve_bytes();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
@@ -3075,77 +3057,55 @@ bool Engine::metal_mind_memory() {
     }
     const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
     const size_t held = metal_cache_bytes_;
-    const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
-    size_t target = available > reserve ? available - reserve : 0;
     const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
-    if (host) {
-        const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
-        target = std::min(target, host_total > host_reserve ? host_total - host_reserve : 0);
-    } else {
+    if (!host) {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
-    if (small_cap != SIZE_MAX) {
-        const size_t used = metal_current_allocated_bytes();
-        const size_t metal_non_cache = used > held ? used - held : 0;
-        const size_t host_own = metal_host_footprint_bytes();
-        const size_t used_non_cache =
-            metal_non_cache > SIZE_MAX - host_own ? SIZE_MAX : metal_non_cache + host_own;
-        const size_t cap_target = small_cap > used_non_cache ? small_cap - used_non_cache : 0;
-        if (cap_target < target) {
-            if (!metal_small_cap_logged_) {
-                std::fprintf(stderr,
-                             "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
-                             "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
-                             "%zu MiB max cache, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(total_ram >> 20),
-                             vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
-                             metal_non_cache >> 20, host_own >> 20, cap_target >> 20, host_reserve >> 20);
-                metal_small_cap_logged_ = true;
-            }
-            target = cap_target;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool in_midgen_shrink_cooldown =
+        !allow_grow && metal_last_resize_ms_ >= 0 && now_ms >= metal_last_resize_ms_ &&
+        (now_ms - metal_last_resize_ms_) < kMetalMidGenShrinkCooldownMs;
+
+    MetalMindInput in{};
+    in.free_vram_bytes = free_b;
+    in.reserve_bytes = reserve;
+    in.external_reserve_bytes = ext;
+    in.base_host_reserve_bytes = metal_host_reserve();
+    in.total_ram_bytes = total_ram;
+    in.vm = {vm.wired_bytes, vm.compressor_bytes, vm.reclaimable_bytes, vm.swap_used_bytes, vm.valid};
+    in.host_avail_bytes = host;
+    in.held_cache_bytes = held;
+    in.metal_allocated_bytes = small_cap != SIZE_MAX ? metal_current_allocated_bytes() : 0;
+    in.host_footprint_bytes = small_cap != SIZE_MAX ? metal_host_footprint_bytes() : 0;
+    in.all_cached = all_cached();
+    in.allow_grow = allow_grow;
+    in.swap_growing = swap_growing;
+    in.in_midgen_shrink_cooldown = in_midgen_shrink_cooldown;
+    in.growth_samples = metal_growth_samples_;
+
+    const MetalMindResult res = metal_evaluate_mind_calc(in);
+    if (res.cap_clamped && !metal_small_cap_logged_) {
+        std::fprintf(stderr,
+                     "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                     "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
+                     "%zu MiB max cache, %zu MiB host reserve)\n",
+                     res.eff_small_cap >> 20, size_t(total_ram >> 20),
+                     vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
+                     res.metal_non_cache_bytes >> 20, in.host_footprint_bytes >> 20, res.cap_target >> 20,
+                     res.host_reserve_bytes >> 20);
+        metal_small_cap_logged_ = true;
+    }
+    metal_growth_samples_ = res.next_growth_samples;
+    if (res.action == MetalMindAction::None) return false;
+    metal_resize_cache(res.target_bytes);
+    if (metal_cache_bytes_ != held) {
+        const MetalVmStats post_vm = metal_vm_stats();
+        if (post_vm.valid) {
+            metal_swap_prev_bytes_ = post_vm.swap_used_bytes;
+            metal_swap_low_bytes_ = post_vm.swap_used_bytes;
         }
     }
-    if (target < held) {
-        metal_growth_samples_ = 0;
-        // Shrink hysteresis (512 MiB deadband): avoid freeing and re-reading 4-5 GiB of experts from SSD
-        // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
-        if (target > 0 && (held - target) < kMetalShrinkHysteresis) return false;
-        metal_resize_cache(target);
-        if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
-        return metal_cache_bytes_ != held;
-    }
-    // Block cache growth when swap is actively growing, exceeds the 6.5 GiB calm ceiling, or wired + compressed
-    // pages exceed 65% of RAM. Flat/falling static swap in [2, 6.5) GiB (idle OS/IDE pages) is allowed to
-    // recover after 2 consecutive calm samples once swap stabilizes (capped by metal_small_ram_cap_for).
-    const uint64_t pinned_or_compressed =
-        vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
-    const uint64_t growth_pressure_limit =
-        (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
-    const bool swap_or_comp_pressure =
-        swap_growing ||
-        vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes ||
-        (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
-    if (swap_or_comp_pressure) {
-        metal_growth_samples_ = 0;
-        return false;
-    }
-    // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
-    const size_t growth_delta = target - held;
-    if (all_cached() || growth_delta < kMetalGrowthMargin + kMetalRefillCushion ||
-        (host && *host < host_reserve + kMetalGrowthMargin)) {
-        metal_growth_samples_ = 0;
-        return false;
-    }
-    // Recover severely under-filled caches (>= 1 GiB gap, e.g. transient load-time pressure) on the first
-    // healthy sample when swap is low (< 2 GiB); when static swap is in [2, 6.5) GiB, require 2 consecutive
-    // non-growing samples so we only grow back once swap has genuinely stabilized.
-    const bool static_mid_swap = vm.valid && vm.swap_used_bytes >= kMetalSwapPressureBytes;
-    const bool severe_underfill = !static_mid_swap &&
-        growth_delta >= kMetalFastGrowthDelta && (!host || *host >= host_reserve + kMetalFastGrowthDelta);
-    if (!severe_underfill && ++metal_growth_samples_ < 2) return false;
-    metal_growth_samples_ = 0;
-    metal_resize_cache(target);
-    if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
     return metal_cache_bytes_ != held;
 }
 
@@ -3993,6 +3953,7 @@ size_t Engine::trim_card_kv(int64_t end) {
     const int64_t rows = kv_rows_for(std::max(end, before));
     if (rows >= kv_rows_) return 0;
     OnCard here(device_, split_);
+    finish_async_loan_return(true);
     ck(cudaDeviceSynchronize(), "the attention cache");
     size_t freed = 0;
     for (Kv& k : kv_) {
@@ -4081,6 +4042,7 @@ size_t Engine::release_card_kv() {
 #endif
     if (!kv_.empty()) {
         OnCard here(device_, split_);
+        finish_async_loan_return(true);
         ck(cudaDeviceSynchronize(), "the attention cache");
         size_t freed = 0;
         for (Kv& k : kv_) {
@@ -4590,9 +4552,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (o.basinkv_pool_mib < -1)
             throw std::runtime_error("--basinkv-pool-mib must be 0, off, auto or a positive number of MiB");
         if (o.basinkv_pool_mib != 0) {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
             throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged (the paged shared BasinKV cold pool) is "
-                                     "currently supported only on Metal");
+                                     "currently supported only on Metal and CUDA");
 #endif
             if (inkling)
                 throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged is not supported on Inkling 2");
@@ -4870,6 +4832,9 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     const bool is_custom_mat = false;
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+#endif
     return d;
 }
 
@@ -5429,16 +5394,17 @@ void Engine::fill_expert_cache() {
         arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
         if (arena < all) {
             const size_t small_cap = metal_small_ram_cap();
+            const size_t eff_small_cap = metal_effective_small_cap(small_cap, metal_external_reserve_bytes());
             // Account for the host RAM expert pool that load() will allocate right after fill_expert_cache()
             // against the <= 24 GiB process working-set cap so Metal + pool_ + PLE stays bounded from startup.
-            if (small_cap != SIZE_MAX && !pool_ && metal_cache_limit_ == SIZE_MAX) {
+            if (eff_small_cap != SIZE_MAX && !pool_ && metal_cache_limit_ == SIZE_MAX) {
                 const size_t planned_pool = metal_planned_pool_bytes();
                 if (planned_pool > 0) {
                     const size_t metal_used = metal_current_allocated_bytes();
                     const size_t host_own = metal_host_footprint_bytes();
                     const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
                     const size_t total_used = used > SIZE_MAX - planned_pool ? SIZE_MAX : used + planned_pool;
-                    const size_t cap_after_pool = small_cap > total_used ? small_cap - total_used : 0;
+                    const size_t cap_after_pool = eff_small_cap > total_used ? eff_small_cap - total_used : 0;
                     metal_cap = std::min(metal_cap, cap_after_pool);
                     arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
                 }
@@ -5526,6 +5492,10 @@ void Engine::fill_expert_cache() {
     }
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = arena + 256;
+    if (opt_.metal_balanced) {
+        metal_last_resize_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     if (!opt_.metal_balanced)
 #endif
     zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
@@ -6135,6 +6105,29 @@ void Engine::resize_card_cache(int mib) {
     // that fill_expert_cache() will immediately re-map.
     VramBudgetSnapshot pre_unmap_snap{};
     if (pool_on_ && vmm_ && pool_claimed_) pre_unmap_snap = query_vram_snapshot(0, /*force=*/true);
+#if defined(STRATA_GPU_METAL)
+    // Snapshot XNU VM state BEFORE cudaFree(exp_): Metal's currentAllocatedSize() drops synchronously on release,
+    // while XNU host_statistics64 / available_host_bytes can lag by ~0.5-2 s. Crediting the unreclaimed remainder
+    // prevents VRAM <mib> from mistaking our just-freed expert cache for host RAM exhaustion (5049 -> 0).
+    struct MetalPendingFreeGuard {
+        MetalPendingFreeSnapshot& dst;
+        MetalPendingFreeSnapshot prev;
+        explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
+            : dst(slot), prev(slot) {
+            dst = next;
+        }
+        ~MetalPendingFreeGuard() { dst = prev; }
+    };
+    MetalPendingFreeSnapshot metal_free_snap{};
+    if (opt_.metal_balanced && exp_ && metal_cache_bytes_ > 0 && metal_cache_limit_ == SIZE_MAX) {
+        metal_free_snap.freed_bytes = metal_cache_bytes_;
+        metal_free_snap.pre_file_backed = metal_host_available();
+        const MetalVmStats pre_vm = metal_vm_stats();
+        metal_free_snap.pre_vm = {
+            pre_vm.wired_bytes, pre_vm.compressor_bytes, pre_vm.reclaimable_bytes,
+            pre_vm.swap_used_bytes, pre_vm.valid};
+    }
+#endif
     if (exp_ && vmm_) {
         vmm_unmap(arena_, 0);
         exp_ = nullptr;
@@ -6229,7 +6222,24 @@ void Engine::resize_card_cache(int mib) {
         }
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    {
+        MetalPendingFreeGuard free_guard(metal_pending_free_, metal_free_snap);
+        fill_expert_cache();
+    }
+    if (opt_.metal_balanced) {
+        metal_growth_samples_ = 0;
+        metal_last_resize_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const MetalVmStats post_vm = metal_vm_stats();
+        if (post_vm.valid) {
+            metal_swap_prev_bytes_ = post_vm.swap_used_bytes;
+            metal_swap_low_bytes_ = post_vm.swap_used_bytes;
+        }
+    }
+#else
     fill_expert_cache();
+#endif
     trim_stage();
     ensure_stage();
     if (prompt_lends_) {
@@ -6289,8 +6299,19 @@ bool Engine::mind_vram() {
 
 bool Engine::mind_card_vram(bool allow_grow) {
 #if defined(STRATA_GPU_METAL)
-    (void) allow_grow;
-    if (opt_.metal_balanced) return metal_mind_memory();
+    if (opt_.metal_balanced) {
+        if (!allow_grow) {
+            constexpr int64_t kMidGenVramPollIntervalMs = 500;
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (vram_last_mid_poll_ms_ >= 0 && now_ms >= vram_last_mid_poll_ms_ &&
+                (now_ms - vram_last_mid_poll_ms_) < kMidGenVramPollIntervalMs) {
+                return false;
+            }
+            vram_last_mid_poll_ms_ = now_ms;
+        }
+        return metal_mind_memory(allow_grow);
+    }
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
@@ -6750,6 +6771,7 @@ void Engine::narrow_stage() {
 void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
+    on_end_read();
     lend_give();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
@@ -6877,8 +6899,8 @@ void Engine::trim_stage() {
         miss = std::max(miss, (size_t) std::min(lacks + spare, n_expert_) * (L.gu_step + L.d_bytes));
     }
     const size_t stride = (slot_max_ + 4095) / 4096 * 4096;   // ahead_stride_, set later in load()
-    // vram_ahead()'s groups, and card_rows() slots so that far_plan()'s buffer still fits (STRATA_POLY_CARD_FAR)
-    const size_t floor = (size_t) std::max((kAheadGroups + 1) * kAheadSlots, card_rows()) * stride;
+    // vram_ahead()'s groups, and far_rows() slots so that far_plan()'s buffer still fits (STRATA_POLY_CARD_FAR)
+    const size_t floor = (size_t) std::max((kAheadGroups + 1) * kAheadSlots, far_rows()) * stride;
     const size_t want = std::min(stage_bytes_, std::max(miss, floor));
     const size_t piece = stage_map_.pieces.empty() ? kArenaPiece : stage_map_.pieces.front().second;
     const size_t had = stage_map_.mapped, now = up_to(want + 256 + kTail, piece);
@@ -6888,6 +6910,7 @@ void Engine::trim_stage() {
                      stage_bytes_ >> 20, want >> 20, spare, kv_left >> 20);
         return;
     }
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     sync_st("the expert staging buffer");
     drop_ring_next();
@@ -7019,10 +7042,10 @@ int Engine::grow_cache(size_t bytes, bool later) {
             coming_[(size_t) c.il * n_expert_ + (size_t) c.e] = 1;
             entries.push_back({c.il, c.e, s, mirror(c.il, c.e)});
         }
-        begin_async_loan_return(std::move(entries));
         staged_il_ = -1;
         ring_il_ = -1;
         drop_ring_next();
+        begin_async_loan_return(std::move(entries));
         held_is_budget();
         return (int) taken.size();
     }
@@ -7114,6 +7137,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
             (void) cudaGetLastError();
             // Fall back to synchronous upload if event creation fails
+            const bool was_all_cached = all_cached();
             for (const LoanEntry& le : entries) {
                 Layer& L = layers_[(size_t) le.il];
                 const size_t e = (size_t) le.e;
@@ -7127,10 +7151,12 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 L.slot[e] = le.slot;
                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
                 ++cached_;
+                slots_table_dirty_ = true;
             }
             sync_st("the expert cache");
             for (const LoanEntry& le : entries)
                 if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+            if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
             return;
         }
         loan_ret_.events.push_back(ev);
@@ -7141,17 +7167,6 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             need_pin = true;
             break;
         }
-    if (need_pin && slot_max_ > loan_pin_bytes_) {
-        for (int b = 0; b < 2; ++b) {
-            if (!loan_pin_[b]) loan_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned loan return");
-            if (!loan_pin_ev_[b]) {
-                cudaEvent_t ev = nullptr;
-                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync), "loan pin event");
-                loan_pin_ev_[b] = ev;
-            }
-        }
-        loan_pin_bytes_ = slot_max_;
-    }
     loan_ret_.entries = std::move(entries);
     loan_ret_.landed = 0;
     loan_ret_.published = 0;
@@ -7159,12 +7174,25 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
     loan_ret_.recorded.store(0, std::memory_order_relaxed);
     loan_ret_.done.store(false, std::memory_order_relaxed);
     try {
+        if (need_pin && slot_max_ > loan_pin_bytes_) {
+            for (int b = 0; b < 2; ++b) {
+                if (!loan_pin_[b]) loan_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned loan return");
+                if (!loan_pin_ev_[b]) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync), "loan pin event");
+                    loan_pin_ev_[b] = ev;
+                }
+            }
+            loan_pin_bytes_ = slot_max_;
+        }
         loan_ret_.worker = std::thread([this] {
             copy_loan_batches();
             loan_ret_.done.store(true, std::memory_order_release);
         });
     } catch (...) {
-        // Fallback: upload synchronously on st_ if thread spawn fails
+        // Fallback: upload synchronously on st_ if pinned host alloc (WDDM pressure) or thread spawn fails
+        (void) cudaGetLastError();
+        const bool was_all_cached = all_cached();
         std::vector<LoanEntry> fallback = std::move(loan_ret_.entries);
         for (const LoanEntry& le : fallback) {
             Layer& L = layers_[(size_t) le.il];
@@ -7179,10 +7207,13 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             L.slot[e] = le.slot;
             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
             ++cached_;
+            slots_table_dirty_ = true;
         }
         sync_st("the expert cache");
         for (const LoanEntry& le : fallback)
             if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+        loan_ret_.done.store(true, std::memory_order_release);
+        if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
     }
 #endif
 }
@@ -7283,10 +7314,19 @@ void Engine::finish_async_loan_return(bool wait) {
             const LoanEntry& le = loan_ret_.entries[i];
             layers_[(size_t) le.il].slot[(size_t) le.e] = le.slot;
             coming_[(size_t) le.il * ne + (size_t) le.e] = 0;
-            if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
+            if (le.mirror && !refills_mirror()) {
+                // This batch's completion event on up_ has already passed (and up_busy() kept vram_ahead() off up_
+                // while loan_ret_ was active), so le.mirror has no in-flight readers; return it to mirror_spare_
+                // directly without calling cudaStreamSynchronize(up_) against loan_ret_.worker's later batches.
+                uint8_t*& m = mirror_of_[(size_t) le.il * ne + (size_t) le.e];
+                const int c = layers_[(size_t) le.il].trade;
+                if (m && c >= 0) mirror_spare_[(size_t) c].push_back(m);
+                m = nullptr;
+            }
             ++cached_;
             ++stats_.swapped_experts;
         }
+        slots_table_dirty_ = true;
         loan_ret_.published = loan_ret_.landed;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -8517,13 +8557,33 @@ void Engine::load(const Options& o) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (DenseTc::enabled()) dense_tc_ = std::make_unique<DenseTc>();
+    if (DenseTc::enabled()) {
+        // Qwen4 keeps its ~13.6 MiB DenseTc prompt scratch resident by default so 32K/64K KV growth on 8 GB GPUs
+        // never starves DenseTc prefill (+49% pp32768) and multi-turn resume avoids cudaFree/cudaMalloc thrash;
+        // STRATA_POLY_DENSE_TC_KEEP=0 restores lazy per-read allocation.
+        const MetaValue* ga = gg_->get("general.architecture");
+        const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
+        const bool keep_q4 = (ga && ga->s == "qwen4exp") && !(keep && keep[0] == '0');
+        dense_tc_ = std::make_unique<DenseTc>(keep_q4);
+    }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(20) << 30)) {
             opt_.prompt_batch = 2048;
         } else {
             (void) cudaGetLastError();
+        }
+    }
+#elif defined(STRATA_GPU_METAL)
+    // Large-RAM Apple10 Macs (>= 64 GiB unified memory) amortize dense Q8_0 dequant and boost MoE matmul2d
+    // tile utilization 4x by using prompt_batch=4096 when the caller left the default 1024.
+    // Small-RAM Macs (<= 32 GiB) keep prompt_batch=1024 to stay strictly inside memory headroom.
+    if (!opt_.dump && opt_.metal_optimize && opt_.prompt_batch == 1024 && opt_.max_context >= 4096 &&
+        metal_small_ram_cap() == SIZE_MAX && metal_host_total_bytes() >= (uint64_t(64) << 30)) {
+        gpu::DeviceProp prop{};
+        if (gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
+            std::string_view(prop.gcnArchName) == "apple10") {
+            opt_.prompt_batch = 4096;
         }
     }
 #endif
@@ -8757,6 +8817,9 @@ void Engine::load(const Options& o) {
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
     const char* bg = std::getenv("STRATA_BLOCK_GUESS");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->reserve(opt_.prompt_batch);   // before alloc() and the expert cache
+#endif
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
@@ -9423,8 +9486,10 @@ void Engine::alloc() {
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
-    d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
-    h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
+    const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? 16u : 0u);
+    d_picks_rows_ = (int) pick_rows;
+    d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
+    h_picks_ = (Likeliest*) hmalloc(pick_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -9505,7 +9570,8 @@ void Engine::alloc() {
     q8_ = dmalloc(q8_bytes, "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1});
+    const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
+                                              ro_verify_supported() ? 16 : 1});
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
     h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
@@ -10162,8 +10228,8 @@ void Engine::lock_outside(const std::vector<std::pair<int, int>>& outside) {
         const std::string why = kib.empty() ? std::string("mlock refused the rest")
                                             : "mlock refused the rest: `ulimit -l` is " + kib +
                                                   " (KiB); raise it before strata-poly starts, with `ulimit -l "
-                                                  "unlimited` where `ulimit -Hl` allows it, else a memlock line in "
-                                                  "/etc/security/limits.conf";
+                                                  "unlimited` where `ulimit -Hl` allows it, a memlock line in "
+                                                  "/etc/security/limits.conf, or LimitMEMLOCK=infinity in systemd";
 #endif
         std::fprintf(stderr, "strata-poly: --lock-experts locked %.1f of the %.1f GiB of experts outside VRAM; %s, "
                              "so the rest stays in the file cache\n", got * gib, want * gib, why.c_str());
@@ -10379,6 +10445,9 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
     drop_next_gather();
     if (!in_read_) {
         OnCard here(device_, split_);
+        if (!h_marks_.empty() || h_res_buf_.ptr) {
+            sync_st("host RAM shrink");
+        }
         for (uint8_t* p : h_marks_) {
             freed += h_mark_bytes_;
             hfree(p);
@@ -10834,6 +10903,12 @@ bool Engine::quantize_once() {
         return !(v && v[0] == '0');
     }();
     return on;
+#elif defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_QUANTIZE_ONCE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
 #else
     return false;
 #endif
@@ -10864,10 +10939,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
-        if (n >= kStageRows && w.type == kTypeBF16 &&
-            gemm_bf16((const uint16_t*) w.p, x, xq_is_half ? xq : nullptr, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n,
-                      st_))
-            return;
+        if (n >= kStageRows && w.type == kTypeBF16) {
+            const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
+            const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+            const void* xh = xq_is_half ? xq : (held ? mqx_ : nullptr);
+            if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
+                if (!xh) {
+                    held_x_ = keep ? x : nullptr;
+                    held_cols_ = w.n_in;
+                    held_n_ = n;
+                    held_type_ = (int) w.type;
+                }
+                return;
+            }
+        }
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
             const float* wf = fp(w);
@@ -10892,7 +10977,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             return;
         }
         const bool keep = quantize_once() && same_x_ > 0 && !guard;
+#if defined(STRATA_GPU_METAL)
+        // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
+        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+#else
         const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
+#endif
         if (!held) {
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
@@ -10940,7 +11030,7 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // The routed experts' rows a call routed on the card can have: window()'s with guesses, and step()'s, every
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
 // host and waited for the card at every layer.
-int Engine::card_rows() const {
+int Engine::far_rows() const {
     const int step_rows = (batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1);
 #if defined(STRATA_GPU_METAL)
     const int bell_rr = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
@@ -10949,14 +11039,21 @@ int Engine::card_rows() const {
     const int bell_rr = (bell_multi_ && bells()) ? std::min(bell_rows * n_used_, bell_cap_jobs_) : 0;
 #endif
 #if defined(STRATA_GPU_SYCL)
-    // On SYCL every window's experts are routed on the card, as a token's alone (card_moe()).  A window of more than
-    // four tokens (the draft block's or lookup's, up to eight with snapshots spread) went the host's way, whose
-    // experts' sums had other bits than eval()'s, so guesses changed the answer's probabilities (Qwen3.6).
     const int window_rows = opt_.window;
 #else
     const int window_rows = block_guess_ ? opt_.window : 1;
 #endif
     return std::max({kSumRows, window_rows * n_used_, step_rows * n_used_, bell_rr});
+}
+
+int Engine::card_rows() const {
+    const int base = far_rows();
+#if !defined(STRATA_GPU_SYCL)
+    if (ro_verify_supported() && block_guess_) {
+        return std::max(base, std::max(opt_.window, 15) * n_used_);
+    }
+#endif
+    return base;
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -13066,6 +13163,7 @@ bool Engine::card_moe(int n) {
     if (ecard_ && !bell) return false;
 #endif
     const bool mirrored = !all_cached() && !bell;   // with the doorbell the misses are the host's, not the mirror's
+    if (mirrored && n * n_used_ > far_rows()) return false;
     const auto far_of = [&](int il, int e) -> void* {
         return layers_[(size_t) il].slot[(size_t) e] ? nullptr : (void*) mirror(il, e);
     };
@@ -15314,15 +15412,16 @@ void Engine::build_mirror() {
         // the copy's picks: experts of the mirror of that size, each once, so that no copy reads what one before it read
         constexpr int kPicks = 4;   // a call's misses, as a layer of an answer has them
         std::vector<FarFetch> fetch;
-        for (int il = 0; il < n_layer_ && (int) fetch.size() < card_rows(); ++il) {
+        const int fcap = far_rows();
+        for (int il = 0; il < n_layer_ && (int) fetch.size() < fcap; ++il) {
             const Layer& L = layers_[(size_t) il];
             for (int e = 0; L.moe && (L.gu2() + L.d_bytes + 15) / 16 * 16 == bytes && e < n_expert_ &&
-                            (int) fetch.size() < card_rows(); ++e)
+                            (int) fetch.size() < fcap; ++e)
                 if (const uint8_t* m = !L.slot[(size_t) e] ? mirror(il, e) : nullptr)
                     fetch.push_back({m, stage_ + (fetch.size() % kPicks) * ahead_stride_});
         }
         const char* cf = std::getenv("STRATA_POLY_CARD_FAR");
-        const bool fits = d_far_ && opt_.batch == 0 && (size_t) card_rows() * ahead_stride_ <= stage_narrow_;
+        const bool fits = d_far_ && opt_.batch == 0 && (size_t) fcap * ahead_stride_ <= stage_narrow_;
         const int groups = (int) fetch.size() / kPicks;
         if (fits && !cf && !prior_.empty() && groups >= 2) {
             // each group of kPicks timed on its own, after one that wakes the bus; the median
@@ -15862,6 +15961,7 @@ void Engine::next_copy(int il, int j) {
 }
 
 void Engine::moe_rows(Layer& L, int il, int n) {
+    finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
@@ -17590,7 +17690,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
-    bool replay = opt_.graphs && can_record(n) && n <= opt_.window && (windowed_ || block_pass_ || n == 1) &&
+    const bool ro_burst_graph = ro_verify_ && burst_ro_verify_;
+    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, 15) : opt_.window;
+    bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
+                  (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
@@ -17623,7 +17726,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
+    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
     // (picks_like_alone() implies the window is not on the card: card_moe(n) has neither the doorbell nor
@@ -18294,6 +18398,79 @@ bool Engine::steps_guesses() const {
            (rec_n_ == 0 || (rows_snaps() && step_snap_));
 }
 
+void Engine::save_snap(void* dst, const float* src, size_t n) {
+    if (n == 0) return;
+    if (snap_dtype_ == SnapDtype::kF32) {
+        ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot save");
+        return;
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        f32_to_f16_snap(src, static_cast<uint16_t*>(dst), n, d_snap_ovf_, st_);
+    } else {
+        f32_to_bf16(src, static_cast<uint16_t*>(dst), n, st_);
+    }
+#else
+    std::vector<float> tmp(n);
+    ck(cudaMemcpyAsync(tmp.data(), src, n * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "snapshot save");
+    sync_st("snapshot save");
+    std::vector<uint16_t> packed(n);
+    if (snap_dtype_ == SnapDtype::kFP16) {
+        bool ovf = false;
+        for (size_t i = 0; i < n; ++i) {
+            float v = tmp[i];
+            if (!(v >= -65504.0f && v <= 65504.0f)) {
+                ovf = true;
+                v = std::isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+            }
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            const uint32_t sign = (u >> 16) & 0x8000u;
+            const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if (exp <= 0) {
+                if (exp < -10) {
+                    packed[i] = static_cast<uint16_t>(sign);
+                } else {
+                    mant |= 0x00800000u;
+                    const int shift = 14 - exp;
+                    uint32_t half_mant = mant >> shift;
+                    const uint32_t rem = mant & ((1u << shift) - 1u);
+                    const uint32_t halfway = 1u << (shift - 1);
+                    if (rem > halfway || (rem == halfway && (half_mant & 1u))) ++half_mant;
+                    packed[i] = static_cast<uint16_t>(sign | half_mant);
+                }
+            } else if (exp >= 31) {
+                packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+            } else {
+                uint32_t round_m = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+                int e_out = exp;
+                if (round_m & 0x00800000u) {
+                    round_m = 0;
+                    ++e_out;
+                }
+                if (e_out >= 31) packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
+                else packed[i] = static_cast<uint16_t>(sign | (uint32_t(e_out) << 10) | (round_m >> 13));
+            }
+        }
+        if (ovf && h_snap_ovf_) *h_snap_ovf_ = 1u;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &tmp[i], sizeof(u));
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                packed[i] = 0x7FC0u;
+            } else {
+                u += 0x7FFFu + ((u >> 16u) & 1u);
+                packed[i] = static_cast<uint16_t>(u >> 16u);
+            }
+        }
+    }
+    h2d(dst, packed.data(), n * sizeof(uint16_t));
+    sync_st("snapshot save");
+#endif
+}
+
 void Engine::restore_snap(float* dst, const void* src, size_t n) {
     if (n == 0) return;
     if (snap_dtype_ == SnapDtype::kF32) {
@@ -18592,7 +18769,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     carry_in(0, R);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
+    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
     const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
@@ -19575,18 +19753,29 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     std::vector<Row> rows;
     std::vector<int32_t> toks;
     std::vector<int> of;
+    std::vector<int> draft_seqs;
     for (int i = 0; i < n; ++i) {
         if ((int) rows.size() >= max_spec) continue;
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context || draft_pos_ < pos_) continue;
-        cover(pos_ + 1);
-        ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-           "draft");
         rows.push_back({seqs[i], pos_});
         toks.push_back(tokens[i]);
         of.push_back(i);
+        draft_seqs.push_back(seqs[i]);
     }
     if (!rows.empty()) {
+        if (opt_.basinkv_pool_mib != 0) {
+            // Paged BasinKV: reserve all selected draft sequences together before launching any draft
+            // writes so a synchronizing reserve for a later sequence cannot clear earlier promises.
+            std::vector<int> ones(draft_seqs.size(), 1);
+            reserve_cold_all(draft_seqs.data(), ones.data(), (int) draft_seqs.size());
+        }
+        for (size_t r = 0; r < rows.size(); ++r) {
+            hold(rows[r].seq);
+            cover_pages(rows[r].pos + 1);
+            ck(cudaMemcpyAsync(step_h_ + r * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "draft");
+        }
         draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_);
         sync_st("draft");
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -20490,15 +20679,45 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     } rebind{*this, lead, co, n_co};
-    for (int j = 0; j < n_co; ++j) {   // each co-read's rows, from 0
+    for (int j = 0; j < n_co; ++j) {   // validate co-reads before reserving or mapping any sequence
         hold(co[j].seq);
         if (images_.size()) throw std::logic_error("read: a co-read's sequence holds a picture");
         if (pos_ != 0) throw std::logic_error("read: a co-read's sequence is not at its start (reset it)");
-        cover(co[j].n);
     }
-    hold(lead);
-    if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
-    else cover(pos_ + n);
+    if (n_co > 0) hold(lead);
+    if (pos_ + n > opt_.max_context)
+        throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    if (n_co > 0 && opt_.basinkv_pool_mib != 0) {
+        // Paged BasinKV: reserve all co-reads and the lead sequence together before mapping pages so a
+        // synchronizing reserve for a later sequence cannot overwrite an earlier sequence's promise.
+        std::vector<int> r_seqs;
+        std::vector<int> r_toks;
+        r_seqs.reserve((size_t) n_co + 1);
+        r_toks.reserve((size_t) n_co + 1);
+        for (int j = 0; j < n_co; ++j) {
+            r_seqs.push_back(co[j].seq);
+            r_toks.push_back(co[j].n);
+        }
+        if (n > 0) {
+            r_seqs.push_back(lead);
+            r_toks.push_back(n);
+        }
+        if (!r_seqs.empty()) reserve_cold_all(r_seqs.data(), r_toks.data(), (int) r_seqs.size());
+        for (int j = 0; j < n_co; ++j) {
+            hold(co[j].seq);
+            cover_pages(co[j].n);
+        }
+        hold(lead);
+        cover_pages(pos_ + n);
+    } else {
+        for (int j = 0; j < n_co; ++j) {   // each co-read's rows, from 0
+            hold(co[j].seq);
+            cover(co[j].n);
+        }
+        hold(lead);
+        if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
+        else cover(pos_ + n);
+    }
     if (n_co == 0) read_begins(tokens, n);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
@@ -20922,6 +21141,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     if (!carry_map_.base) vmm_reserve(carry_map_, most);
     if (bytes > carry_map_.reserved) return nullptr;
     if (carry_map_.mapped >= bytes) return (float*) carry_map_.base;
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
     sync_st("a read's rows");
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
@@ -20958,6 +21178,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
     if (!m.base) vmm_reserve(m, std::max(bytes, most));
     if (bytes > m.reserved) return false;
     if (m.mapped >= bytes) return true;
+    finish_async_loan_return(true);
     if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
     sync_st(what);
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
@@ -20985,6 +21206,7 @@ void Engine::lend_give() {
 #if !defined(STRATA_GPU_METAL)
     if (lent_maps_.empty() && lend_cut_ == 0) return;
     if (!lent_maps_.empty()) {
+        finish_async_loan_return(true);
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
         sync_st("a read's lent buffers");
         for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
@@ -21285,8 +21507,8 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
 
     // Zero-replay read-only GDN burst verify when t < kStageRows and ro_verify_active(t) (no snap_ copy or full re-run!).
     const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
-    if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float))) {
-        throw std::logic_error("burst_window: snap_ buffer too small for FP32 recurrent state backup");
+    if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes())) {
+        throw std::logic_error("burst_window: snap_ buffer too small for recurrent state backup");
     }
     burst_tok_.assign(tokens, tokens + t);
     burst_n_ = t;
@@ -21296,7 +21518,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         ro_verify_ = true;
     } else {
         if (rec_n_ > 0) {
-            ck(cudaMemcpyAsync(snap_, state_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "burst snap");
+            save_snap(snap_, state_, rec_n_);
         }
         const size_t eb = extra_bytes();
         if (eb > 0) {
@@ -21316,6 +21538,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         throw;
     }
     ro_verify_ = false;
+    if (use_ro_burst) on_trunk_done(pos_, t);
 
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
@@ -21325,8 +21548,16 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
 
-    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
     const bool use_picks = picks && d_picks_ != nullptr;
+    if (use_picks && t <= std::min(d_picks_rows_, 16) && try_bitplane_picks(h, t, d_picks_)) {
+        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+           "burst logits");
+        picks_ = true;
+        sync_st("burst slice");
+        if (on_slice) (void) on_slice(0, t);
+        return;
+    }
+    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
         if (use_picks && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {
@@ -21361,11 +21592,10 @@ void Engine::burst_keep(int n) {
         if (n < burst_n_) on_keep_truncate(pos_ + n, n, burst_n_);
     } else if (n < burst_n_) {
         if (rec_n_ > 0) {
-            if (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float)) {
-                throw std::logic_error("burst_keep: snap_ buffer too small for FP32 recurrent state restore");
+            if (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes()) {
+                throw std::logic_error("burst_keep: snap_ buffer too small for recurrent state restore");
             }
-            ck(cudaMemcpyAsync(state_, snap_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-               "burst restore");
+            restore_snap(state_, snap_, rec_n_);
         }
         if (!burst_extra_.empty()) restore_extra_only(burst_extra_.data(), pos_);
         on_burst_rollback();
@@ -21381,6 +21611,7 @@ void Engine::burst_keep(int n) {
             }
         }
     }
+    check_snap_overflow_and_fallback();
     if (draft_) draft_rows(burst_tok_.data(), ahead_pos_ == pos_ && burst_tok_[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
     if (prompt_scratch_) end_read();

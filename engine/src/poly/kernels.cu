@@ -466,6 +466,30 @@ __global__ void f16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restr
     if (i < n) out[i] = __half2float(__ushort_as_half(w[i]));
 }
 
+__global__ void f32_to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint32_t u = __float_as_uint(x[i]);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        out[i] = 0x7FC0u;
+        return;
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    out[i] = static_cast<uint16_t>(u >> 16u);
+}
+
+__global__ void f32_to_f16_snap_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, size_t n,
+                                       uint32_t* __restrict__ ovf) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        if (ovf) atomicOr(ovf, 1u);
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    out[i] = __half_as_ushort(__float2half(v));
+}
+
 __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float* y, int n,
                                 float eps, int y_stride) {
     __shared__ float part[32];
@@ -4136,6 +4160,16 @@ void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
 void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
     if (n == 0) return;
     f16_to_f32_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(w, out, n);
+}
+
+void f32_to_bf16(const float* x, uint16_t* out, size_t n, void* stream) {
+    if (n == 0) return;
+    f32_to_bf16_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, out, n);
+}
+
+void f32_to_f16_snap(const float* x, uint16_t* out, size_t n, uint32_t* ovf, void* stream) {
+    if (n == 0) return;
+    f32_to_f16_snap_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, out, n, ovf);
 }
 
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {

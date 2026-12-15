@@ -529,7 +529,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *S.shard_pin(fam, path.name))
+        pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
+        S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
@@ -566,7 +567,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
                 #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
-                other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                cands = list(models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(models_root.glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
                          if p.name != file.name
                          and ((p.name in same_names and (S.done(p) or S.whole_shard(p)))
                               or f"sha256 {pin[1]}" in (S.mark_text(p) or ""))]

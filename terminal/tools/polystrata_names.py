@@ -50,6 +50,7 @@ KEEP = "|".join((
     r'replace\("Strata ",',                             # the engine's own build_info, which the benchmark strips
     r"NVFP4(?:-GPTQ)?-Strata",                          # the NVFP4 packs' Hugging Face repositories
     r"Hy4-Flash-Strata",                                # strata-engine/Hy4-Flash-Strata, the Hy4-Flash packs' repository
+    r"X-Strata-Progress",                               # opt-in per-request SSE prefill progress HTTP header
 ))
 WORD = re.compile(f"{KEEP}|(?<![A-Za-z0-9_])(Strata)(?![A-Za-z0-9_])")
 
@@ -100,7 +101,7 @@ def demo() -> None:
             "StrataEngine", "PolyStrata", "paper/Strata-Paper.pdf", "class Strata:", "M.Strata(root)",
             "strata: Strata)", "The Strata project's author", "the\nStrata project's 0.1.41",
             "Strata.ports()", "des Projekts Strata", "Strata プロジェクト", "strata-engine/Hy4-Flash-Strata",
-            '<a href="https://github.com/Niko1221/Strata">Strata</a>')
+            '<a href="https://github.com/Niko1221/Strata">Strata</a>', "X-Strata-Progress")
     for s in same:
         assert rename(s) == s, s
     assert rename("Strata's folder, Strata-data and Strata.") == "PolyStrata's folder, PolyStrata-data and PolyStrata."

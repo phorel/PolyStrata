@@ -346,6 +346,8 @@ class ReplicaEngine:
         d["load_tokens"] = load_tokens
         d["inflight"] = [0] * len(engines)
         d["run_locks"] = [threading.Lock() for _ in engines]    # an engine without batch slots: one request at a time
+        d["run_waiting"] = [0] * len(engines)
+        d["replica_live"] = [None] * len(engines)
         d["lock"] = threading.Lock()
         d["tl"] = threading.local()
         d["healing"] = {}
@@ -393,7 +395,8 @@ class ReplicaEngine:
 
     @property
     def waiting(self) -> int:
-        return sum(int(getattr(e, "waiting", 0) or 0) for e in self.engines)
+        run_waiting = self.__dict__.get("run_waiting") or ()
+        return sum(int(getattr(e, "waiting", 0) or 0) for e in self.engines) + sum(run_waiting)
 
     @property
     def max_context(self) -> int:
@@ -475,8 +478,36 @@ class ReplicaEngine:
         out, base = [], 0
         for k, e in enumerate(self.engines):
             n = int(getattr(e, "batch", 0) or 0)
-            view = e.slots_view() if n and hasattr(e, "slots_view") else \
-                [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+            if n and hasattr(e, "slots_view"):
+                view = e.slots_view()
+            else:
+                view = [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
+            for s in view:
+                out.append({**s, "slot": base + s["slot"], "replica": k})
+            base += max(1, n)
+        return out
+
+    def _slot_status_entries(self) -> list[dict]:
+        """Per-slot live entries for GET /slots and /v1/status across all replicas (batched and unbatched)."""
+        out, base = [], 0
+        replica_live = self.__dict__.get("replica_live")
+        for k, e in enumerate(self.engines):
+            n = int(getattr(e, "batch", 0) or 0)
+            if hasattr(e, "_slot_status_entries"):
+                view = e._slot_status_entries()
+            elif n and hasattr(e, "slots_view"):
+                view = e.slots_view()
+                solo_live = getattr(e, "_solo_live", None)
+                if isinstance(solo_live, dict) and all(s.get("state") == "idle" for s in view) and view:
+                    view = [{**solo_live, "slot": view[0]["slot"]}, *view[1:]]
+            else:
+                live = replica_live[k] if replica_live is not None and k < len(replica_live) else None
+                if isinstance(live, dict):
+                    view = [dict(live, slot=0)]
+                elif self.inflight[k]:
+                    view = [{"slot": 0, "state": "busy", "held_tokens": 0}]
+                else:
+                    view = [{"slot": 0, "state": "idle", "held_tokens": 0}]
             for s in view:
                 out.append({**s, "slot": base + s["slot"], "replica": k})
             base += max(1, n)
@@ -567,7 +598,7 @@ class ReplicaEngine:
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
+        from serve.server import EngineDied, EngineNonFinite, QueueWaitExpired
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
@@ -576,6 +607,7 @@ class ReplicaEngine:
         _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
+        rlive = None
         gen = None
         native_before = None
         nonfinite = False
@@ -586,10 +618,56 @@ class ReplicaEngine:
             self.router.note(k, ids)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
-                while not lock.acquire(timeout=0.25):
-                    if cancel is not None and cancel.is_set():
-                        return
+                tracker = getattr(cancel, "_strata_progress", None)
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if cancel is not None and cancel.is_set():
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                got = lock.acquire(blocking=False)
+                if not got:
+                    run_waiting = self.__dict__.setdefault("run_waiting", [0] * len(self.engines))
+                    with self.lock:
+                        run_waiting[k] += 1
+                    try:
+                        beat = time.monotonic()
+                        if tracker is not None and tracker.mark_queued():
+                            yield None
+                        while not got:
+                            if cancel is not None and cancel.is_set():
+                                return
+                            left = deadline - time.monotonic() if deadline is not None else 0.25
+                            if deadline is not None and left <= 0:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            got = lock.acquire(timeout=min(0.25, left))
+                            if got:
+                                if cancel is not None and cancel.is_set():
+                                    lock.release()
+                                    return
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    lock.release()
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                break
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                    finally:
+                        with self.lock:
+                            run_waiting[k] = max(0, run_waiting[k] - 1)
                 held = True
+                if deadline is not None and cancel is not None:
+                    cancel._strata_queue_deadline = None
+                started = getattr(cancel, "_strata_queue_started", None)
+                if started is not None:
+                    started()
+                replica_live = self.__dict__.setdefault("replica_live", [None] * len(self.engines))
+                rlive = {
+                    "slot": 0, "state": "reading", "prefill_started": True,
+                    "prompt_tokens": len(ids), "prompt_total": len(ids),
+                    "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
+                    "generated": 0, "started": time.time(), "first_token": None,
+                }
+                replica_live[k] = rlive
             native_before = e.last
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
@@ -598,6 +676,20 @@ class ReplicaEngine:
             for t in gen:
                 if t is not None:
                     produced.append(t)
+                    if rlive is not None:
+                        if rlive["first_token"] is None:
+                            rlive["state"] = "decoding"
+                            rlive["first_token"] = time.time()
+                        rlive["generated"] = len(produced)
+                elif rlive is not None and rlive["state"] == "reading":
+                    reused = int(getattr(e, "reused", 0) or 0)
+                    if rlive["initial_reused"] is None and reused > 0:
+                        rlive["initial_reused"] = reused
+                        rlive["prompt_reused"] = reused
+                    prog = getattr(e, "progress", None)
+                    if prog and len(prog) >= 2:
+                        rlive["prompt_read"] = max(rlive["prompt_read"], int(prog[0]))
+                        rlive["prompt_total"] = int(prog[1])
                 yield t
         except EngineNonFinite:
             nonfinite = True
@@ -622,6 +714,10 @@ class ReplicaEngine:
                     if gen is not None and e.last is not native_before:
                         self.tl.last = dict(e.last)
                 finally:
+                    if rlive is not None:
+                        replica_live = self.__dict__.get("replica_live")
+                        if replica_live is not None and k < len(replica_live) and replica_live[k] is rlive:
+                            replica_live[k] = None
                     if held:
                         self.run_locks[k].release()
                     with self.lock:

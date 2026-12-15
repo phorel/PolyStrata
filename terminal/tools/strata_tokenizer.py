@@ -316,12 +316,35 @@ class Tokenizer:
         # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
         # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
         self.special_tokens: dict[str, int] = {}
+        self._extra_type: dict[int, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
-                if ty in (3, 4):
+                if ty in (3, 4) and i < len(tokens):
                     self.special_tokens[tokens[i]] = i
-        always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
-        self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
+        # A truncated token_type.json (e.g. Swift packs with added tokens past
+        # the end of token_type.json) omits types for tail ids such as
+        # <|im_end|> or <think>; infer their special class cleanly while leaving
+        # parse_special / #537 plain-span handling intact.
+        if token_types is not None and len(token_types) < len(tokens):
+            always_text = {
+                "<think>", "</think>",
+                "<tool_call>", "</tool_call>",
+                "<tool_response>", "</tool_response>",
+            }
+            for i in range(len(token_types), len(tokens)):
+                t = tokens[i]
+                if t in always_text:
+                    ty = 4
+                elif (len(t) >= 4 and " " not in t and "\n" not in t
+                      and ((t.startswith("<|") and t.endswith(">"))
+                           or (t.startswith("<") and t.endswith("|>")))):
+                    ty = 3
+                else:
+                    continue
+                self._extra_type[i] = ty
+                self.special_tokens[t] = i
+        always = [t for t, i in self.special_tokens.items() if self._token_type(i) == 4]
+        self.control_tokens = [t for t, i in self.special_tokens.items() if self._token_type(i) == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
@@ -336,12 +359,22 @@ class Tokenizer:
         if not self.raw and _fast_bpe_enabled():
             self._init_fast_bpe(merges)
 
+    def _token_type(self, i: int) -> int:
+        if self.token_types and i < len(self.token_types):
+            return self.token_types[i]
+        if self.token_types is not None:
+            return self._extra_type.get(i, 1)
+        return 0
+
     def _init_fast_bpe(self, merges: list[str]) -> None:
         mod = _load_fast_bpe_mod()
         if mod is None:
             return
+        eff_types = self.token_types
+        if eff_types is not None and len(eff_types) < len(self.tokens):
+            eff_types = list(eff_types) + [self._extra_type.get(i, 1) for i in range(len(eff_types), len(self.tokens))]
         try:
-            fb = mod.FastBPE(self.tokens, merges, self.token_types, self.ignore_merges, self.PIECE_CACHE_MAX)
+            fb = mod.FastBPE(self.tokens, merges, eff_types, self.ignore_merges, self.PIECE_CACHE_MAX)
         except Exception as e:
             print(f"[strata] _fast_bpe disabled during init (falling back to pure Python): {e}",
                   file=sys.stderr, flush=True)
@@ -351,7 +384,7 @@ class Tokenizer:
         samples = list(_FAST_BPE_CANARY)
         if self.ignore_merges:
             for idx, tok in enumerate(self.tokens):
-                if len(tok) >= 4 and (not self.token_types or self.token_types[idx] not in (3, 4, 5)):
+                if len(tok) >= 4 and self._token_type(idx) not in (3, 4, 5):
                     try:
                         raw_probe = bytes(UNICODE_TO_BYTE[c] for c in tok).decode("utf-8")
                     except (KeyError, UnicodeDecodeError):
@@ -572,7 +605,7 @@ class Tokenizer:
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 direct_id = self.ids.get(mapped) if self.ignore_merges else None
-                if direct_id is not None and (not self.token_types or self.token_types[direct_id] not in (3, 4, 5)):
+                if direct_id is not None and self._token_type(direct_id) not in (3, 4, 5):
                     got = [direct_id]
                 else:
                     got = []
@@ -664,10 +697,11 @@ class Tokenizer:
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
             if self.raw:
                 t = self.tokens[i]
-                byte = self.token_types and self.token_types[i] == 6 and len(t) == 6 and t.startswith("<0x")
+                byte = (self.token_types and i < len(self.token_types) and self.token_types[i] == 6
+                        and len(t) == 6 and t.startswith("<0x"))
                 b = cache[i] = bytes([int(t[3:5], 16)]) if byte else t.replace(SPACE, " ").encode("utf-8")
                 return b
-            if self.token_types and i < len(self.token_types) and self.token_types[i] in (3, 4):
+            if self._token_type(i) in (3, 4):
                 # a CONTROL or USER_DEFINED token is its text, as llama.cpp gives it: DeepSeek V4's
                 # <｜begin▁of▁sentence｜> and DeepSeek's `<｜User｜>` are not in the byte alphabet; for Qwen's ASCII
                 # specials it is the same bytes the alphabet would give

@@ -152,6 +152,7 @@ HF_REVISIONS = {
     "bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF": "0025df0d03fb385344394f4e5afd73ce47da0680",
     "unsloth/Qwen4-35B-A3B-GGUF": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",                         # 2026-12-09 (2026-12-07 MTP update)
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
+    "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
 }
 
@@ -1466,6 +1467,25 @@ QWEN4_GSQ_FILES = {
     "mmproj-Qwen4-35B-A3B-BF16.gguf":
         (902822048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"),
 }
+
+# UkisAI's Swift fine-tune of Qwen4-35B-A3B in the same GSQ-RCO builds: the same tensors as ISTA-DASLab's (each file
+# 64 bytes smaller), the same mmproj, and the same Q8_0 n-gram table under its published name in ngram/ (the per-size
+# -00002-of-00002.gguf files the Hub also publishes are a 40.96 GB BF16 table: shard_url fetches the Q8_0 one instead).
+QWEN4_SWIFT_REPO = "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF"
+QWEN4_SWIFT_GSQ_FILES = {
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf":
+        (13386391776, "ede972df797c4b04be5bda5da2061659e2cd2254f02fdad20a13bde3e605c351"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf":
+        (14462927072, "37cf8b02c016857770d81d35972101ca27f08c6a6652ff1df576fdd6610c6ea4"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf":
+        (15537914080, "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c"),
+    "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf":
+        (16613949664, "b1e11fac9c155611f1815ef5e7c1e5fc375a7864184326e544e711fa6b310de3"),
+    "Qwen4-35B-A3B-ngram-Q8_0.gguf_file":
+        (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+    "mmproj-Qwen4-35B-A3B-BF16.gguf":
+        (902822048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"),
+}
 QWEN4_FAMILIES = {
     "qwen4": {
         "title": "Qwen4-35B-A3B",
@@ -1565,6 +1585,51 @@ QWEN4_FAMILIES = {
                       "vram_beside_gb": 4.7, "ram_gb": 32},
         },
     },
+
+    # UkisAI's Swift fine-tune of the same model in the same GSQ-RCO builds: one model file plus the same 21.76 GB
+    # Q8_0 n-gram table (the file ISTA's and Unsloth's shard 2 use too), so the cross-tier sharing links one copy.
+    "qwen4-gsq-swift": {
+        "title": "Swift Qwen4-35B-A3B GSQ-RCO",
+        "by": "UkisAI",
+        "engine": "poly",
+        "arch": "qwen4exp",
+        "tag": "qwen4-gsq-swift-",
+        "name": "swift-qwen4-35b-a3b-gsq-rco",
+        "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table), UkisAI's Swift fine-tune, in "
+                 "ISTA-DASLab's 2-3 bit GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
+        "license": "Apache 2.0: https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        "hf": hf(QWEN4_SWIFT_REPO),
+        "file": "Swift-Qwen4-35B-A3B-GSQ-RCO-{q}-0000{i}-of-00002.gguf",
+        "shards": 2,
+        "shard2_file": "Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
+        "shard2_hf": hf(QWEN4_SWIFT_REPO) + "ngram/",
+        "mmproj_hf": hf(QWEN4_SWIFT_REPO),
+        "mmproj": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "vision_gb": 0.9,
+        "vision_vram_gb": 1.6,
+        "dflash2_repo": QWEN4_DFLASH2_REPO,
+        "dflash2_hf": hf(QWEN4_DFLASH2_REPO),
+        "dflash2_files": QWEN4_DFLASH2_FILES,
+        "sha256": QWEN4_SWIFT_GSQ_FILES,
+        "vision": True,
+        "windows": True,
+        "custom_sizes": True,
+        "rec": ("IQ3_XXS", "IQ3_S", "Q2_K_XL", "IQ2_S"),
+        "models": {
+            "IQ2_S": {"about": "2.75 bits per weight, the smallest; 13.4 GB model file",
+                      "download_gb": 35.1, "arena_gb": 10.08, "dense_gb": 3.30, "ple_gb": 21.76,
+                      "vram_beside_gb": 4.0, "ram_gb": 16},
+            "Q2_K_XL": {"about": "3.00 bits per weight, a little more headroom for 8-12 GB cards",
+                        "download_gb": 36.2, "arena_gb": 11.08, "dense_gb": 3.37, "ple_gb": 21.76,
+                        "vram_beside_gb": 4.2, "ram_gb": 20},
+            "IQ3_XXS": {"about": "3.25 bits per weight, the recommended size",
+                        "download_gb": 37.3, "arena_gb": 12.11, "dense_gb": 3.42, "ple_gb": 21.76,
+                        "vram_beside_gb": 4.5, "ram_gb": 24},
+            "IQ3_S": {"about": "3.50 bits per weight, the largest of the four",
+                      "download_gb": 38.4, "arena_gb": 13.12, "dense_gb": 3.48, "ple_gb": 21.76,
+                      "vram_beside_gb": 4.7, "ram_gb": 32},
+        },
+    },
 }
 
 # Every model file PolyStrata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
@@ -1579,6 +1644,7 @@ REPO_PINS = {
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
     QWEN4_REPO: QWEN4_FILES,
     QWEN4_GSQ_REPO: QWEN4_GSQ_FILES,
+    QWEN4_SWIFT_REPO: QWEN4_SWIFT_GSQ_FILES,
     QWEN4_DFLASH2_REPO: QWEN4_DFLASH2_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
@@ -10550,7 +10616,7 @@ STRATA_KV = ("int8", "q4_0", "k8v4")
 # the strata-poly families --kv-streaming on gives --kv-resident (their engine streams the attention caches from RAM)
 POLY_KV_STREAMING = ("ornith122", "ornith", "qwen36", "tiel")
 # the strata-poly families that support opt-in BasinKV sparse KV-cache offload & lookahead prefetch (CUDA/HIP)
-POLY_BASINKV = ("ornith122", "ornith", "qwen36", "groot", "tiel", "clover", "qwen4", "qwen4-gsq", "inkling")
+POLY_BASINKV = ("ornith122", "ornith", "qwen36", "groot", "tiel", "clover", "qwen4", "qwen4-gsq", "qwen4-gsq-swift", "inkling")
 # AMD UMA integrated GPUs (and UMA devices like GB10) share system DRAM with the CPU, so offloading KV blocks to host
 # RAM via BasinKV adds quantization and re-staging overhead without freeing discrete VRAM (see #489).
 POLY_UMA_IGPU_ARCHS = frozenset({"gfx1103", "gfx1150", "gfx1151", "gfx1152"})
@@ -13074,7 +13140,8 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
 
 
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
-    """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq) on
+    """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq,
+    qwen4-gsq-swift) on
     strata-poly: uses the standard strata-poly engine (prebuilt release archive or local --build), pinned 2-shard
     GGUFs (read natively by strata-poly with no iq_pack.py repack), shard-2 PLE / n-gram table hardlink sharing,
     optional mmproj-BF16.gguf vision encoder, optional RadixArk DFlash2 drafter (--draft-model), and
@@ -13250,7 +13317,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                 # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
                 #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
-                other = [p for p in Path(a.models_dir).glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                cands = list(Path(a.models_dir).glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(Path(a.models_dir).glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
                          if p.name != s.name
                          and ((p.name in same_names and done(p)) or f"sha256 {pin[1]}" in (mark_text(p) or ""))]
                 if other:
@@ -13969,7 +14038,8 @@ def main() -> int:
                          "own engine (UD-Q4_K_XL and up, 32 GB of RAM or more; pictures with --vision, several "
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
                          "the Strata project's own engine (SQ-64 / SQ-96 / SQ-128), qwen4 = Qwen4-35B-A3B on "
-                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds (docs/models/qwen4.md)")
+                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds, "
+                         "qwen4-gsq-swift = UkisAI's Swift fine-tune in the same builds (docs/models/qwen4.md)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys(
         [*MODELS, *(m for f in FAMILIES.values() for m in f.get("models", {})),
          *(m for f in PREVIEW_FAMILIES.values() for m in f["models"]),
@@ -14143,7 +14213,7 @@ def main() -> int:
                          "experts fit on the GPU); auto: when the RAM has room for it")
     ap.add_argument("--basinkv", action="store_true",
                     help="opt-in BasinKV sparse KV-cache offload & lookahead prefetch on strata-poly (qwen36, qwen4, "
-                         "qwen4-gsq, groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off)")
+                         "qwen4-gsq, qwen4-gsq-swift, groot, ornith, ornith122, tiel, clover, inkling; CUDA/HIP only; default off")
     ap.add_argument("--basinkv-resident", type=int, default=None, metavar="N",
                     help="BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; engine default 2048)")
     ap.add_argument("--basinkv-cap", type=int, default=None, metavar="N",

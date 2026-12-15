@@ -17,6 +17,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
+#include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
 #endif
@@ -196,7 +197,7 @@ struct Options {
     bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
-                                  ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). Metal only.
+                                  ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). CUDA/Metal.
     /// 1 = --ple-direct: a qwen4exp PLE n-gram table read row by row from disk through the Direct row reader (the
     /// Flash Next engine's own, F_NOCACHE on macOS); 0 (--ple-mmap) = the table is mapped on host, as before; -1 =
     /// auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB.  0 is the default, 1 on SYCL: mapped,
@@ -394,7 +395,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 25;
+constexpr uint32_t kPolyEngineAbiRev = 26;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -445,6 +446,12 @@ class ExpertCard;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 /// Attach an explicit workspace to a cuBLAS handle (called after cublasSetStream under STRATA_POLY_TRIM_STACK=1).
 void blas_set_workspace(void* blas, void* ws, size_t bytes);
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Pack n FP32 recurrent-state values into BF16 (round-to-nearest-even) for rollback snapshots.
+void f32_to_bf16(const float* x, uint16_t* out, size_t n, void* stream);
+/// Pack n FP32 recurrent-state values into IEEE FP16, clamping and flagging *ovf on >65504 or non-finite values.
+void f32_to_f16_snap(const float* x, uint16_t* out, size_t n, uint32_t* ovf, void* stream);
 #endif
 
 /// A piece of Engine's pinned mirror of the experts outside VRAM: the process's own memory pinned by
@@ -584,6 +591,9 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read();
+    /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
+    /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
+    virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -623,7 +633,14 @@ public:
     /// evaluating LM head slices of `wlogits_rows_` and stopping immediately when `on_slice(off, count)` returns false.
     /// Zero extra VRAM allocated. Must be followed by `burst_keep(accepted_n)`.
     int max_burst_window() const;
+    /// SYCL: no burst.  Its rows go through run() as a prompt's do, whose products and attention add in another order
+    /// than a token's alone or a window's: the tokens it keeps would differ in their last bits from the same tokens
+    /// without guesses (strata-poly's rule on SYCL: guesses change the speed, never the bits).
+#if defined(STRATA_GPU_SYCL)
+    virtual bool can_burst_window() const { return false; }
+#else
     virtual bool can_burst_window() const { return !next_ && !split_; }
+#endif
     void burst_window(const int32_t* tokens, int t, bool picks,
                       const std::function<bool(int off, int count)>& on_slice);
     void burst_keep(int n);
@@ -652,6 +669,13 @@ public:
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
     virtual int draft_block_cap() const { return opt_.window; }
+    /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
+    virtual bool can_draft_extend() const { return false; }
+    /// Extend the last Block 1 draft from `anchor2` at position `pos() + offset` into `toks`/`probs`.
+    /// Returns number of additional drafted tokens written (0 if unsupported/unavailable).
+    virtual int draft_extend(int32_t /*anchor2*/, int /*offset*/, int32_t* /*toks*/, float* /*probs*/) { return 0; }
+    /// True when DMTP drafter is active (already applies its own adaptive confidence cut inside guess_block()).
+    virtual bool is_dmtp_active() const { return false; }
     bool fused_draft_ready() const { return fused_draft_ready_; }
     virtual void finish_fused_draft() {}
     virtual void clear_fused_draft() { fused_draft_ready_ = false; }
@@ -897,6 +921,7 @@ protected:
     virtual void on_trunk_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_end_read() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
@@ -1293,6 +1318,7 @@ protected:
     void* snap_ptr(void* base, size_t elem_off) const {
         return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
     }
+    void save_snap(void* dst, const float* src, size_t n);
     void restore_snap(float* dst, const void* src, size_t n);
     void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
@@ -1487,6 +1513,8 @@ protected:
     /// The routed experts' rows a call routed on the card has room for (d_): a window of a model that guesses its
     /// own block, or kSumRows.  The others keep kSumRows, whose windows past it are routed on the host as before.
     int card_rows() const;
+    /// Far-fetch / staging floor row budget (stays bounded by opt_.window * n_used_ on partial-VRAM offload).
+    int far_rows() const;
     void moe_add(int n);
     // record(): null when the card has no VRAM for the recording even after drop_recordings(); `work` has then run
     // unrecorded (run_direct()), unless `run_if_not` is false, when the caller runs it with run_direct() itself.
@@ -1683,6 +1711,16 @@ protected:
     void held_is_budget();
     void settle_swaps();
     virtual void clear_arch_graphs() {}
+    /// Additional external reserve requested above the startup reserve via VRAM <mib>.
+    /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
+    /// without double-deducting an already-resident external process on system-wide host availability.
+    static size_t metal_external_reserve_bytes(int vram_reserve_mib, int asked_reserve_mib) noexcept;
+    static size_t metal_effective_small_cap(size_t small_cap, size_t external_reserve_bytes) noexcept;
+    static size_t metal_effective_host_reserve(size_t base_host_reserve,
+                                               size_t external_reserve_bytes,
+                                               size_t small_cap = SIZE_MAX,
+                                               bool for_runtime_mind = false) noexcept;
+    size_t metal_external_reserve_bytes() const noexcept;
 #if defined(STRATA_GPU_METAL)
     struct MetalVmStats {
         uint64_t wired_bytes = 0;
@@ -1729,13 +1767,15 @@ protected:
     void metal_sync_memory();
     void metal_cover(int64_t end);
     virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory();
+    bool metal_mind_memory(bool allow_grow = true);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
     uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
+    MetalPendingFreeSnapshot metal_pending_free_{};
+    int64_t metal_last_resize_ms_ = -1;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
@@ -2132,6 +2172,7 @@ protected:
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
+    int d_picks_rows_ = 0;                                ///< allocated rows in d_picks_ / h_picks_
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
@@ -2358,6 +2399,7 @@ protected:
     friend struct StageNextTestAccess;
     friend struct InklingBellTestAccess;
     friend struct ColdLutTestAccess;
+    friend struct MetalElasticReserveTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;

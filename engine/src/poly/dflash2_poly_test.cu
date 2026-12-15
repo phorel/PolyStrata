@@ -1034,7 +1034,7 @@ bool run_synthetic_suite() {
 #endif
             cudaFree(d_phead);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
             // Test warm_commit() + commit_after() (with extra rejected rows!) vs standard draft() bit-exact parity
             {
                 ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", "1");
@@ -1118,6 +1118,56 @@ bool run_synthetic_suite() {
                 }
                 std::fprintf(stderr, "[PASS] warm_commit + commit_after (n=%d, kept=%d, 2 rejected): bit-exact parity\n",
                              n_new + 2, n_new);
+
+                // Wave 2/4A regression test: 2-block draft_chain() (graph == non-graph, zero KV ring pollution)
+                // plus commit_after(n=15, kept=12, 3 bogus rejected rows) vs standard context(12).
+                if (df_ec.chain_supported()) {
+                    int32_t ct_g[7] = {}, ct_ng[7] = {}, post_t[7] = {};
+                    float cp_g[7] = {}, cp_ng[7] = {}, post_p[7] = {};
+                    const int64_t pos_b1 = n_pre + n_new;
+                    const int64_t pos_b2 = pos_b1 + 7;
+                    const bool c_g_ok = df_ec.draft_chain(pos_b2, et[6], ct_g, cp_g, err);
+                    df_ec.set_graphs_enabled(false);
+                    const bool c_ng_ok = df_ec.draft_chain(pos_b2, et[6], ct_ng, cp_ng, err);
+                    df_ec.set_graphs_enabled(true);
+                    const bool post_ok = df_ec.draft(nullptr, 0, pos_b1, anchor, post_t, post_p, err);
+                    bool chain_ok = c_g_ok && c_ng_ok && post_ok;
+                    for (int i = 0; i < 7 && chain_ok; ++i) {
+                        chain_ok = (ct_g[i] == ct_ng[i]) && (std::fabs(cp_g[i] - cp_ng[i]) <= 1e-5f) &&
+                                   (post_t[i] == et[i]);
+                    }
+                    if (!chain_ok) {
+                        std::fprintf(stderr, "FAIL: draft_chain() graph/non-graph parity or ring isolation failed: %s\n",
+                                     err.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    // Verify 15-row landing commit_after (12 kept + 3 bogus) matches reference 12-row context
+                    df_ref.reset();
+                    df_ec.reset();
+                    const int n_kept12 = 12, n_burst15 = 15;
+                    std::vector<float> t15((size_t) n_burst15 * TAP_N, 77.0f);
+                    std::memcpy(t15.data(), taps.data(), (size_t) n_kept12 * TAP_N * 4);
+                    cudaMemcpy(df_ec.landing(), t15.data(), t15.size() * 4, cudaMemcpyHostToDevice);
+                    int32_t r12[7] = {}, e12[7] = {};
+                    float rp12[7] = {}, ep12[7] = {};
+                    const bool b15_ok = df_ref.context(d_taps, n_kept12, 0, err) &&
+                                        df_ref.draft(nullptr, 0, n_kept12, anchor, r12, rp12, err) &&
+                                        df_ec.commit_after(nullptr, df_ec.landing(), n_burst15, 0, err) &&
+                                        df_ec.draft(nullptr, 0, n_kept12, anchor, e12, ep12, err);
+                    bool exact15 = b15_ok;
+                    for (int i = 0; i < 7 && exact15; ++i) exact15 = (r12[i] == e12[i]);
+                    if (!exact15) {
+                        std::fprintf(stderr, "FAIL: commit_after(n=15, kept=12) parity failed: %s\n", err.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    std::fprintf(stderr, "[PASS] draft_chain (B=8->15, graph==nongraph, 0 ring pollution) + commit_after(n=15, kept=12)\n");
+                }
             }
 #endif
 

@@ -19,6 +19,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+// The upstream hip_compat/cuda_runtime.h maps only the ThreadLocal capture mode (#679).
+#if defined(__HIPCC__) && !defined(cudaStreamCaptureModeRelaxed)
+#define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>

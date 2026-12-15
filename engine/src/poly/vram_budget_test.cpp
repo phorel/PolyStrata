@@ -1,4 +1,5 @@
 #include "strata/poly/vram_budget.hpp"
+#include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 
 #include <cstdio>
@@ -774,6 +775,45 @@ void test_vpool_post_prompt_expert_cache_recovery_677() {
     CHECK(d_stale.grow_budget_bytes == 162 * MiB);
 }
 
+void test_kv_growth_fallback_low_vram_742() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 256 * MiB;
+    cfg.wddm_floor_bytes = 512 * MiB;
+
+    // 1. --vram-pool holds all `more` bytes (132 MiB needed, 132 MiB already in pool -> ext_more == 0):
+    //    mapping already-allocated pool handles takes 0 new VRAM and must succeed even under tight WDDM DXGI.
+    VramBudgetSnapshot s_pool{};
+    s_pool.dxgi_valid = true;
+    s_pool.dxgi_budget_bytes = 3600 * MiB;
+    s_pool.dxgi_usage_bytes = 3520 * MiB;   // only 80 MiB below budget (< 256 MiB hard floor)
+    s_pool.cuda_free_bytes = 40 * MiB;      // below 64 MiB floor
+    s_pool.vpool_bytes = 0;                 // remaining pool after subtracting from_pool
+    const VramPressureDecision d_pool = evaluate_vram_budget(cfg, s_pool);
+    CHECK(!d_pool.can_cover_need);
+    CHECK(kv_growth_fallback_fits(cfg, s_pool, d_pool, 132 * MiB, 132 * MiB, /*pool_on=*/true));
+    // Partial pool coverage (ext_more = 44 MiB) still enforces DXGI/CUDA headroom and rejects when tight.
+    CHECK(!kv_growth_fallback_fits(cfg, s_pool, d_pool, 132 * MiB, 88 * MiB, /*pool_on=*/true));
+
+    // 2. Non-pool shrink_cache() just freed 300 MiB of experts, but WDDM DXGI usage lags by 300 MiB:
+    //    deducting pending_dxgi_reclaim_bytes allows the 88 MiB KV growth instead of false KvFull.
+    VramBudgetSnapshot s_lag{};
+    s_lag.dxgi_valid = true;
+    s_lag.dxgi_budget_bytes = 3600 * MiB;
+    s_lag.dxgi_usage_bytes = 3500 * MiB;    // raw DXGI stale: 3500 + 256 + 88 > 3600
+    s_lag.pending_dxgi_reclaim_bytes = 300 * MiB;  // effective usage = 3200; 3200 + 256 + 88 = 3544 <= 3600
+    s_lag.cuda_free_bytes = 380 * MiB;      // 380 >= 88 + 64
+    s_lag.extra_need_bytes = 88 * MiB;
+    const VramPressureDecision d_lag = evaluate_vram_budget(cfg, s_lag);
+    CHECK(!d_lag.can_cover_need);
+    CHECK(kv_growth_fallback_fits(cfg, s_lag, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+
+    // 3. Genuine OOM (even after pending reclaim, effective DXGI exceeds budget): must still reject.
+    VramBudgetSnapshot s_oom = s_lag;
+    s_oom.pending_dxgi_reclaim_bytes = 50 * MiB;   // effective usage = 3450; 3450 + 256 + 88 > 3600
+    CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +834,7 @@ int main() {
     test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
+    test_kv_growth_fallback_low_vram_742();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

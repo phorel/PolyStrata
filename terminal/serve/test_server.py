@@ -4631,8 +4631,12 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [
+            {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500,
+             "phase": "generating", "prefill_done": 500, "prefill_total": 500, "queued_requests": 0},
+            {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77,
+             "phase": "idle", "prefill_done": 0, "prefill_total": 0, "queued_requests": 0},
+        ])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -4684,7 +4688,10 @@ class WebApp(unittest.TestCase):
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
-                                                     "n_prompt_tokens": 0}])
+                                                     "n_prompt_tokens": 0,
+                                                     "phase": "prefilling" if busy else "idle",
+                                                     "prefill_done": 0, "prefill_total": 0,
+                                                     "queued_requests": 0}])
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
@@ -5957,7 +5964,7 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertEqual(len(self.engine.prompts), 1)
                 offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                self.assertEqual(offered, extra.get("tool_choice") != "none")   # "none": no tools in the prompt
+                self.assertTrue(offered)   # "none" keeps the tools prefix to preserve the KV cache
 
     def test_a_call_cut_by_max_tokens_is_not_a_tool_call(self):
         code, b = self.openai(tool_choice="required", max_tokens=5, **self.NO_THINKING)
@@ -6004,7 +6011,7 @@ class ForcedToolChoice(unittest.TestCase):
                         stop = json.loads(raw)["stop_reason"]
                     self.assertEqual(stop, want)
                     offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                    self.assertEqual(offered, choice["type"] != "none")
+                    self.assertTrue(offered)   # {"type": "none"} keeps the tools prefix to preserve the KV cache
 
 
 class StatusHandover(unittest.TestCase):
@@ -8460,15 +8467,21 @@ class _MultiPinMockEngine(MockEngine):
 
     def pin_cur(self, name, resident="ram", path=None, save=None):
         self.pins[name] = list(self.cur_ids)
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
         if path:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_text(json.dumps(self.cur_ids), encoding="utf-8")
-        return {"tokens": len(self.cur_ids), "bytes": len(self.cur_ids) * 64, "ms": 1.0}
+        return {"tokens": len(self.cur_ids), "bytes": 0 if resident in ("disk", "spill") else len(self.cur_ids) * 64, "ms": 1.0}
 
-    def pin_load(self, name, path):
+    def pin_load(self, name, path, resident="ram"):
         ids = json.loads(Path(path).read_text(encoding="utf-8"))
         self.pins[name] = ids
-        return {"tokens": len(ids), "bytes": len(ids) * 64, "ms": 1.0}
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
+        return {"tokens": len(ids), "bytes": 0 if resident in ("disk", "spill") else len(ids) * 64, "ms": 1.0}
 
 
 class StrataPinHttpAndPreemption(unittest.TestCase):
@@ -8571,6 +8584,215 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         svc2.config_path = str(self.cfg_path)
         svc2.load_saved_pins()
         self.assertEqual(set(engine2.pins), {"meta", "alter_ego"})
+
+    def test_disk_resident_pin_compat_alias_and_restart_reload_separation(self):
+        pin_dir = Path(self.dir.name) / "strata-m.pins"
+        # Canonical "disk" writes under <pin_dir>/disk/<name>.bin and returns resident="disk", bytes=0
+        st1, r1 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "xhigh",
+            "messages": [{"role": "system", "content": "Meta system prompt for xhigh effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-xhigh", "prefill_only": True, "resident": "disk"},
+        })
+        self.assertEqual(st1, 200, r1)
+        self.assertEqual(r1["strata_pin"]["resident"], "disk")
+        self.assertEqual(r1["strata_pin"]["bytes"], 0)
+        self.assertTrue((pin_dir / "disk" / "linger-meta-xhigh.bin").is_file())
+        self.assertFalse((pin_dir / "linger-meta-xhigh.bin").exists())
+
+        # Backward-compatible "spill" alias normalizes to canonical "disk"
+        st2, r2 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "spill"},
+        })
+        self.assertEqual(st2, 200, r2)
+        self.assertEqual(r2["strata_pin"]["resident"], "disk")
+        self.assertTrue((pin_dir / "disk" / "linger-meta-high.bin").is_file())
+
+        # RAM pin writes directly under <pin_dir>/<name>.bin
+        st3, r3 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "low",
+            "messages": [{"role": "system", "content": "Meta system prompt for default low effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st3, 200, r3)
+        self.assertEqual(r3["strata_pin"]["resident"], "ram")
+        self.assertTrue((pin_dir / "linger-meta.bin").is_file())
+
+        # Promoting linger-meta-high from disk -> ram removes stale disk/<name>.bin
+        st4, r4 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st4, 200, r4)
+        self.assertTrue((pin_dir / "linger-meta-high.bin").is_file())
+        self.assertFalse((pin_dir / "disk" / "linger-meta-high.bin").exists())
+
+        # Restart reload restores RAM pins with resident="ram" and disk pins lazily with resident="disk"
+        engine2 = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+        svc2 = Service(engine2, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc2.config_path = str(self.cfg_path)
+        svc2.load_saved_pins()
+        self.assertEqual(engine2.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-high": "ram",
+            "linger-meta-xhigh": "disk",
+        })
+
+    def test_v1_status_and_props_expose_reasoning_effort_metadata(self):
+        def get_json(path):
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, json.loads(r.read())
+
+        # Default Qwen4 with effort_position="start" and config_effort="low"
+        self.svc.qwen4 = True
+        self.svc.effort_end = False
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "low", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "low", "medium", "high", "xhigh"], path)
+
+        # Qwen4 config_effort="medium" normalizes to effective "high" (matches render_prompt)
+        self.svc.config_effort = "medium"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "high")
+
+        # Switching effort_end=True reports effort_position="end"
+        self.svc.effort_end = True
+        self.svc.config_effort = None
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+
+        # Hy4 always reports effort_position="start" and normalizes config_effort="low" -> "high", "off" -> "none"
+        self.svc.qwen4 = False
+        self.svc.hy4 = True
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "high", "max"], path)
+        self.svc.config_effort = "off"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "none")
+        self.svc.config_effort = None
+
+        # Bundled Qwen3.8 template reports default_effort="xhigh" and supported_efforts
+        self.svc.hy4 = False
+        self.svc.call_format = "function"
+        self.svc.effort_end = False
+        re_q38 = self.svc.reasoning_effort_info()
+        self.assertEqual(re_q38["effort_position"], "start")
+        self.assertEqual(re_q38["default_effort"], "xhigh")
+        self.assertEqual(re_q38["supported_efforts"], ["none", "low", "medium", "xhigh"])
+        self.svc.config_effort = "high"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "xhigh")
+        self.svc.config_effort = None
+
+        # Inkling places Thinking effort level after system+tools -> effort_position="end"
+        self.svc.call_format = "inkling"
+        self.svc.effort_end = False
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["default_effort"], "medium", path)
+            self.assertIn("xhigh", re_meta["supported_efforts"])
+
+    def test_old_engine_without_disk_pins_rejects_disk_resident_and_preempt_cancel_does_not_pin(self):
+        # Older engine binary (has version in INFO, missing disk_pins=1) refuses resident="disk" instead of silently
+        # falling back to RAM-allocating legacy spill.
+        old_eng = StrataEngine.__new__(StrataEngine)
+        old_eng.info = {"version": "0.1.0", "pinned_tokens": 0}
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_cur("linger-meta-xhigh", resident="disk")
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_load("linger-meta-xhigh", "/tmp/x.bin", resident="disk")
+
+        # Preemption race: if pin_preempt clears during generator shutdown after engine records finish="cancel",
+        # pin_prefix MUST retry instead of pinning a truncated prefix or unlinking an existing RAM pin.
+        pin_dir = Path(self.dir.name) / "race.pins"
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        existing_ram = pin_dir / "race_slot.bin"
+        existing_ram.write_bytes(b"valid-ram-pin")
+
+        class _CancelRaceEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.attempts = 0
+                self.pin_cur_lengths = []
+
+            def generate(self, ids, max_new, sampling, cancel=None, prefill_only=False, **kw):
+                self.attempts += 1
+                if prefill_only and self.attempts == 1:
+                    # Simulate engine cancellation where pin_preempt clears before pin_prefix checks it.
+                    self.last_ids = list(ids[:2])
+                    self.last = {"reused": 0, "prompt_read": 2, "prompt_ms": 1.0, "finish": "cancel"}
+                    yield ("pp", 2, len(ids))
+                    return
+                self.last_ids = list(ids)
+                self.last = {"reused": 0, "prompt_read": len(ids), "prompt_ms": 1.0, "finish": "stop"}
+                yield ("pp", len(ids), len(ids))
+
+            def pin_cur(self, name, resident="ram", path=None, save=None):
+                self.pin_cur_lengths.append(len(self.last_ids))
+                return super().pin_cur(name, resident=resident, path=path, save=save)
+
+        race_eng = _CancelRaceEngine(self.tok, "</think>ok", max_context=CTX)
+        race_svc = Service(race_eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        race_svc.config_path = str(Path(self.dir.name) / "race.json")
+        res = race_svc.pin_prefix("race_slot", [10, 11, 12, 13, 14], resident="disk")
+        self.assertEqual(race_eng.attempts, 2)
+        self.assertEqual(race_eng.pin_cur_lengths, [5])
+        self.assertEqual(res["preempted"], 1)
+        self.assertEqual(res["tokens"], 5)
+        self.assertFalse(existing_ram.exists())
+        self.assertTrue((pin_dir / "disk" / "race_slot.bin").is_file())
+
+    def test_ensure_loaded_reloads_saved_ram_and_disk_pins_after_engine_restart(self):
+        pin_dir = Path(self.dir.name) / "restart.pins"
+        (pin_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pin_dir / "linger-meta.bin").write_text("[1, 2, 3]", encoding="utf-8")
+        (pin_dir / "disk" / "linger-meta-xhigh.bin").write_text("[4, 5, 6, 7]", encoding="utf-8")
+
+        class _RestartEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._alive = False
+                self.pin_residents = {}
+
+            def alive(self):
+                return self._alive
+
+            def restart(self):
+                self._alive = True
+                self.pins.clear()
+                self.pin_residents = {}
+                self.info["pinned_slots"] = 0
+
+        eng = _RestartEngine(self.tok, "</think>ok", max_context=CTX)
+        svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.config_path = str(Path(self.dir.name) / "restart.json")
+        with svc.fifo:
+            svc.ensure_loaded()
+        self.assertEqual(eng.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-xhigh": "disk",
+        })
 
     def test_streaming_and_validation_and_default_cli_args_byte_identical(self):
         # Invalid strata_pin specs return HTTP 400 cleanly

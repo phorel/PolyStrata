@@ -3368,6 +3368,10 @@ class OutputParser:
                         self.buf = self.buf[j:]
                     return out
                 if self.whole:                                  # GLM's and Gemma's opener is a call where it stands
+                    if not self.schemas and self.declared_only:
+                        out.append(Event("content", self._track(self.buf[:i + len(self.call_start)])))
+                        self.buf = self.buf[i + len(self.call_start):]
+                        continue
                     if i and self.buf[:i].strip():
                         out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                     self.buf = self.buf[i + len(self.call_start):]

@@ -34,6 +34,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
   target_include_directories(poly_vram_budget_test PRIVATE include)
   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
+  add_executable(poly_metal_balanced_budget_test src/poly/metal_balanced_budget_test.cpp)
+  target_include_directories(poly_metal_balanced_budget_test PRIVATE src/poly)
+  add_test(NAME poly_metal_balanced_budget_test COMMAND poly_metal_balanced_budget_test)
   add_executable(poly_cpu_topology_test src/poly/cpu_topology_test.cpp)
   target_include_directories(poly_cpu_topology_test PRIVATE include)
   add_test(NAME poly_cpu_topology_test COMMAND poly_cpu_topology_test)
@@ -313,7 +316,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set(_strata_poly_stack_enabled OFF)
   if(STRATA_ENABLE_CUDA)
     find_program(_strata_poly_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
-    set(_strata_poly_stack_libs strata_poly_kernels strata_poly_mmq strata_poly_moe_grouped strata_poly_qwen4_opt)
+    set(_strata_poly_stack_libs strata_poly_kernels strata_poly_mmq strata_poly_moe_grouped strata_poly_qwen4_opt strata_kernels)
     if(TARGET strata_gdn_mma)
       list(APPEND _strata_poly_stack_libs strata_gdn_mma)
     endif()
@@ -781,6 +784,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                     Threads::Threads)
     add_test(NAME poly_basinkv_test COMMAND poly_basinkv_test)
     set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    if(STRATA_ENABLE_CUDA)
+      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite (WHI-1644).
+      add_executable(poly_basinkv_paged_test src/poly/basinkv_paged_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
+      target_include_directories(poly_basinkv_paged_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_basinkv_paged_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+      add_test(NAME poly_basinkv_paged_test COMMAND poly_basinkv_paged_test)
+      set_tests_properties(poly_basinkv_paged_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
 
     # End-to-end synthetic regression test for cross-TU ABI parity, Gemma 4 draft/no-draft (#448),
     # Inkling 2 batch/kv validation (#492/#439), and sentinel n_expert routing safety (#483/#418).

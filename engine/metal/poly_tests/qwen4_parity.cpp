@@ -2169,6 +2169,349 @@ int test_snap16_parity(g::Stream s) {
     return bad;
 }
 
+int test_gdn_wy_mpp_parity(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // Parity against poly_gdn_scan_128 across chunk-aligned, non-aligned, and long prefill shapes.
+    const int dim = 128, keys = 16, heads = 32;
+    const float eps = 1e-6f;
+    for (int rows : {32, 64, 97, 256, 1024}) {
+        const size_t qkv_n = size_t(rows) * size_t(2 * keys + heads) * size_t(dim);
+        const size_t gate_n = size_t(rows) * size_t(heads);
+        const size_t state_n = size_t(heads) * size_t(dim) * size_t(dim);
+        const size_t out_n = size_t(rows) * size_t(heads) * size_t(dim);
+
+        auto qkv = values(qkv_n, 0.8f);
+        auto alpha = values(gate_n, 1.0f);
+        auto beta = values(gate_n, 1.0f);
+        auto dt = values(heads, 0.5f);
+        auto a = values(heads, 0.3f);
+        for (float& v : a) v = -0.05f - std::fabs(v);  // realistic negative decay A < 0
+        auto state0 = values(state_n, 0.2f);
+        auto z = values(out_n, 0.7f);
+        auto norm = values(dim, 0.2f);
+        for (float& v : norm) v += 1.0f;
+
+        Buffer dqkv0(qkv), da0(alpha), db0(beta), ddt(dt), da_w(a), dst0(state0), dz(z), dnorm(norm), dout0(out_n * 4);
+        Buffer dqkv1(qkv), da1(alpha), db1(beta), dst1(state0), dout1(out_n * 4);
+
+        setenv("STRATA_METAL_GDN_MPP", "0", 1);
+        p::gdn_step_sigmoid(dqkv0.as(), da0.as(), db0.as(), ddt.as(), da_w.as(), dst0.as(),
+                            dz.as(), dnorm.as(), dout0.as(), dim, heads, keys, rows, eps, s);
+        setenv("STRATA_METAL_GDN_MPP", "1", 1);
+        p::gdn_step_sigmoid(dqkv1.as(), da1.as(), db1.as(), ddt.as(), da_w.as(), dst1.as(),
+                            dz.as(), dnorm.as(), dout1.as(), dim, heads, keys, rows, eps, s);
+        ck(g::stream_synchronize(s));
+
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "gdn_wy_mpp rows=%d out", rows);
+        bad += compare(dout1.read(out_n), dout0.read(out_n), lbl, 2e-3f);
+        std::snprintf(lbl, sizeof(lbl), "gdn_wy_mpp rows=%d state", rows);
+        bad += compare(dst1.read(state_n), dst0.read(state_n), lbl, 1e-3f);
+    }
+
+    // Microbenchmark: rows=4096, dim=128, keys=16, heads=32 (1 Qwen4 GDN prefill layer).
+    {
+        const int rows = 4096;
+        const size_t qkv_n = size_t(rows) * size_t(2 * keys + heads) * size_t(dim);
+        const size_t gate_n = size_t(rows) * size_t(heads);
+        const size_t state_n = size_t(heads) * size_t(dim) * size_t(dim);
+        const size_t out_n = size_t(rows) * size_t(heads) * size_t(dim);
+        auto qkv = values(qkv_n, 0.8f);
+        auto alpha = values(gate_n, 1.0f);
+        auto beta = values(gate_n, 1.0f);
+        auto dt = values(heads, 0.5f);
+        auto a = values(heads, 0.3f);
+        for (float& v : a) v = -0.05f - std::fabs(v);
+        auto state0 = values(state_n, 0.2f);
+        auto z = values(out_n, 0.7f);
+        auto norm = values(dim, 0.2f);
+        for (float& v : norm) v += 1.0f;
+
+        Buffer dqkv(qkv), da(alpha), db(beta), ddt(dt), da_w(a), dst(state0), dz(z), dnorm(norm), dout(out_n * 4);
+        const double gflop = 6.0 * double(rows) * double(heads) * double(dim) * double(dim) * 1e-9;
+
+        for (int mode = 0; mode < 2; ++mode) {
+            setenv("STRATA_METAL_GDN_MPP", mode ? "1" : "0", 1);
+            for (int it = 0; it < 2; ++it) {
+                p::gdn_step_sigmoid(dqkv.as(), da.as(), db.as(), ddt.as(), da_w.as(), dst.as(),
+                                    dz.as(), dnorm.as(), dout.as(), dim, heads, keys, rows, eps, s);
+            }
+            ck(g::stream_synchronize(s));
+            const int iters = 10;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                p::gdn_step_sigmoid(dqkv.as(), da.as(), db.as(), ddt.as(), da_w.as(), dst.as(),
+                                    dz.as(), dnorm.as(), dout.as(), dim, heads, keys, rows, eps, s);
+            }
+            ck(g::stream_synchronize(s));
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+            std::printf("  bench gdn_step_sigmoid rows=4096 (%s): %.3f ms/layer (%.2f TFLOP/s)\n",
+                        mode ? "WY-MPP" : "scan_tb8", ms, gflop / ms);
+        }
+    }
+
+    unsetenv("STRATA_METAL_GDN_MPP");
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
+int test_qsa_union_mpp_parity(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // 1) q4_qsa_score with device pos (at != nullptr) for rows = 8, 15, 64 (real Qwen4 idx_heads = 16)
+    {
+        const int idx_dim = 128, idx_heads = 16, idx_block = 64, max_blocks = 1024;
+        const int64_t pos = 65000;
+        std::vector<int64_t> h_at = {pos};
+        Buffer dat(8);
+        dat.put(h_at.data(), 8);
+        auto pool = values(size_t(max_blocks) * idx_dim, 0.5f);
+        Buffer dpool(pool);
+        for (int rows : {8, 15, 64}) {
+            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
+            Buffer diq(iq), dsc0(size_t(rows) * max_blocks * 4), dsc1(size_t(rows) * max_blocks * 4);
+            setenv("STRATA_METAL_QSA_MPP", "0", 1);
+            p::q4_qsa_score(diq.as(), dpool.as(), dsc0.as(), max_blocks, max_blocks,
+                            idx_heads, idx_dim, idx_block, 0, rows, s, dat.as<long long>());
+            setenv("STRATA_METAL_QSA_MPP", "1", 1);
+            p::q4_qsa_score(diq.as(), dpool.as(), dsc1.as(), max_blocks, max_blocks,
+                            idx_heads, idx_dim, idx_block, 0, rows, s, dat.as<long long>());
+            ck(g::stream_synchronize(s));
+            auto g0 = dsc0.read(size_t(rows) * max_blocks);
+            auto g1 = dsc1.read(size_t(rows) * max_blocks);
+            for (size_t i = 0; i < g0.size(); ++i) {
+                if (!std::isfinite(g0[i]) && g0[i] == g1[i]) g0[i] = g1[i] = 0.0f;
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "q4_qsa_score_mpp(at!=null) r=%d", rows);
+            bad += compare(g1, g0, lbl, 2e-2f);
+        }
+        // Microbench rows=15 (DF2 RO verify at 64K, at!=null) & rows=512 (prefill at 64K)
+        for (int rows : {15, 512}) {
+            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
+            Buffer diq(iq), dsc(size_t(rows) * max_blocks * 4);
+            const long long* at_p = (rows <= 16) ? dat.as<long long>() : nullptr;
+            for (int mode : {0, 1}) {
+                setenv("STRATA_METAL_QSA_MPP", mode ? "1" : "0", 1);
+                for (int it = 0; it < 3; ++it)
+                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
+                                    idx_heads, idx_dim, idx_block, pos, rows, s, at_p);
+                ck(g::stream_synchronize(s));
+                const int iters = 20;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it)
+                    p::q4_qsa_score(diq.as(), dpool.as(), dsc.as(), max_blocks, max_blocks,
+                                    idx_heads, idx_dim, idx_block, pos, rows, s, at_p);
+                ck(g::stream_synchronize(s));
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                const double flops = 2.0 * double(rows) * double(max_blocks) * double(idx_heads) * double(idx_dim);
+                std::printf("  bench q4_qsa_score r=%d b=%d (%s): %.3f ms (%.2f TFLOP/s)\n",
+                            rows, max_blocks, mode ? "MPP   " : "legacy", ms, (flops / (ms * 1e-3)) / 1e12);
+            }
+        }
+    }
+
+    // 2) q4_qsa_attend Union-Block MPP parity & bench with realistic 64-token sorted blocks + boundary-crossing tails!
+    {
+        const int dim = 256, n_head = 16, n_kv = 2, idx_block = 64, top_blocks = 32;
+        const int n_cache = 4096;  // 64 blocks
+        const int sel_cap = top_blocks * idx_block + idx_block;
+        const float scale = 1.0f / std::sqrt(float(dim));
+        auto kf = values(size_t(n_cache) * n_kv * dim, 0.5f);
+        auto vf = values(size_t(n_cache) * n_kv * dim, 0.5f);
+        Buffer dkf(kf), dvf(vf);
+        Buffer dk16(size_t(n_cache) * n_kv * dim * 2), dv16(size_t(n_cache) * n_kv * dim * 2);
+        Buffer dkc(size_t(n_cache) * n_kv * dim), dks(size_t(n_cache) * n_kv * (dim / 32) * 2);
+        Buffer dvc(size_t(n_cache) * n_kv * dim), dvs(size_t(n_cache) * n_kv * (dim / 32) * 2);
+        p::store_q8(dkf.as(), dkc.as<int8_t>(), dks.as<uint16_t>(), n_kv * dim, 0, n_cache, s);
+        p::store_q8(dvf.as(), dvc.as<int8_t>(), dvs.as<uint16_t>(), n_kv * dim, 0, n_cache, s);
+        p::store_f16(dkf.as(), dk16.as<uint16_t>(), n_kv * dim, 0, n_cache, s);
+        p::store_f16(dvf.as(), dv16.as<uint16_t>(), n_kv * dim, 0, n_cache, s);
+        ck(g::stream_synchronize(s));
+
+        for (int rows : {8, 15, 64}) {
+            // Position rows so they cross a 64-token block boundary (pos = 62*64 + 61 -> tail len 62, 63, 0, 1, ...)
+            std::vector<int32_t> h_ids(size_t(rows) * sel_cap, 0), h_cnt(rows, 0);
+            for (int r = 0; r < rows; ++r) {
+                const int p_tok = 61 * 64 + 61 + r;
+                const int nv = (p_tok + 1) / 64;
+                const int n_tail = (p_tok + 1) - nv * 64;
+                // Pick 32 sorted blocks: 28 shared + 4 slightly varying per token (realistic ~88% overlap!)
+                std::vector<int> blks;
+                for (int b = 0; b < 28; ++b) blks.push_back(b * 2);
+                for (int k0 = 0; k0 < 4; ++k0) blks.push_back(1 + ((r + k0 * 3) % 27) * 2);
+                std::sort(blks.begin(), blks.end());
+                blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+                while ((int) blks.size() < top_blocks) blks.push_back(blks.back() + 1);
+                int w = 0;
+                for (int b : blks) {
+                    for (int c = 0; c < 64; ++c) h_ids[size_t(r) * sel_cap + w++] = b * 64 + c;
+                }
+                for (int c = 0; c < n_tail; ++c) h_ids[size_t(r) * sel_cap + w++] = nv * 64 + c;
+                h_cnt[r] = w;
+            }
+            auto q = values(size_t(rows) * n_head * dim, 0.4f);
+            Buffer dq(q), dids(h_ids.size() * 4), dcnt(rows * 4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), h_cnt.size() * 4);
+            const size_t part_floats = size_t(16) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
+            Buffer dpart(part_floats * 4), dout0(size_t(rows) * n_head * dim * 4), dout1(size_t(rows) * n_head * dim * 4);
+
+            for (int use_q8 : {1, 0}) {
+                p::Kvq8 kq = use_q8 ? p::Kvq8{dkc.as<int8_t>(), dks.as<uint16_t>()} : p::Kvq8{};
+                p::Kvq8 vq = use_q8 ? p::Kvq8{dvc.as<int8_t>(), dvs.as<uint16_t>()} : p::Kvq8{};
+                setenv("STRATA_METAL_QSA_MPP", "0", 1);
+                p::q4_qsa_attend(dq.as(), use_q8 ? nullptr : dk16.as<uint16_t>(), use_q8 ? nullptr : dv16.as<uint16_t>(),
+                                 kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout0.as(),
+                                 dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                setenv("STRATA_METAL_QSA_MPP", "1", 1);
+                p::q4_qsa_attend(dq.as(), use_q8 ? nullptr : dk16.as<uint16_t>(), use_q8 ? nullptr : dv16.as<uint16_t>(),
+                                 kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout1.as(),
+                                 dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                ck(g::stream_synchronize(s));
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_union_mpp %s r=%d", use_q8 ? "q8" : "f16", rows);
+                bad += compare(dout1.read(size_t(rows) * n_head * dim), dout0.read(size_t(rows) * n_head * dim), lbl, 1e-3f);
+            }
+        }
+
+        // Also verify real Qwen4 idx_block=4 (512 blocks x 4 = 2048 tokens, partial tail 0..3) at r=15 and r=64!
+        {
+            const int blk4 = 4, top4 = 512, sc4 = top4 * blk4 + blk4;
+            for (int rows : {15, 64}) {
+                std::vector<int32_t> h_ids(size_t(rows) * sc4, 0), h_cnt(rows, 0);
+                for (int r = 0; r < rows; ++r) {
+                    const int p_tok = 4000 + r;
+                    const int nv = (p_tok + 1) / blk4;
+                    const int n_tail = (p_tok + 1) - nv * blk4;
+                    std::vector<int> blks;
+                    for (int b = 0; b < 460; ++b) blks.push_back(b * 2);
+                    for (int k0 = 0; k0 < 52; ++k0) blks.push_back(1 + ((r + k0 * 7) % 450) * 2);
+                    std::sort(blks.begin(), blks.end());
+                    blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+                    while ((int) blks.size() < top4) blks.push_back(blks.back() + 1);
+                    int w = 0;
+                    for (int b : blks) for (int c = 0; c < blk4; ++c) h_ids[size_t(r) * sc4 + w++] = b * blk4 + c;
+                    for (int c = 0; c < n_tail; ++c) h_ids[size_t(r) * sc4 + w++] = nv * blk4 + c;
+                    h_cnt[r] = w;
+                }
+                auto q = values(size_t(rows) * n_head * dim, 0.4f);
+                Buffer dq(q), dids(h_ids.size() * 4), dcnt(rows * 4);
+                dids.put(h_ids.data(), h_ids.size() * 4);
+                dcnt.put(h_cnt.data(), h_cnt.size() * 4);
+                const size_t part_floats = size_t(16) * n_head * ((sc4 + 63) / 64) * (dim + 2);
+                Buffer dpart(part_floats * 4), dout0(size_t(rows) * n_head * dim * 4), dout1(size_t(rows) * n_head * dim * 4);
+                p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+                setenv("STRATA_METAL_QSA_MPP", "0", 1);
+                p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sc4, dcnt.as<int32_t>(),
+                                 dout0.as(), dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                setenv("STRATA_METAL_QSA_MPP", "1", 1);
+                p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sc4, dcnt.as<int32_t>(),
+                                 dout1.as(), dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                ck(g::stream_synchronize(s));
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_union_mpp idx_block=4 q8 r=%d", rows);
+                bad += compare(dout1.read(size_t(rows) * n_head * dim), dout0.read(size_t(rows) * n_head * dim), lbl, 1e-3f);
+            }
+        }
+
+        // Microbench realistic Q8_0 union-block attention: r=15 (DF2 B=8->15) & r=512 (Prefill)
+        for (int rows : {15, 512}) {
+            std::vector<int32_t> h_ids(size_t(rows) * sel_cap, 0), h_cnt(rows, 0);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int> blks;
+                for (int b = 0; b < 29; ++b) blks.push_back(b * 2);
+                for (int k0 = 0; k0 < 3; ++k0) blks.push_back(1 + (((r >> 2) + k0 * 3 + (r & 3)) % 28) * 2);
+                std::sort(blks.begin(), blks.end());
+                blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+                while ((int) blks.size() < top_blocks) blks.push_back(blks.back() + 1);
+                int w = 0;
+                for (int b : blks) for (int c = 0; c < 64; ++c) h_ids[size_t(r) * sel_cap + w++] = b * 64 + c;
+                h_cnt[r] = w;
+            }
+            auto q = values(size_t(rows) * n_head * dim, 0.4f);
+            Buffer dq(q), dids(h_ids.size() * 4), dcnt(rows * 4), dout(size_t(rows) * n_head * dim * 4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), h_cnt.size() * 4);
+            const size_t part_floats = size_t(16) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
+            Buffer dpart(part_floats * 4);
+            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+            for (int mode : {0, 1}) {
+                setenv("STRATA_METAL_QSA_MPP", mode ? "1" : "0", 1);
+                for (int it = 0; it < 2; ++it)
+                    p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap,
+                                     dcnt.as<int32_t>(), dout.as(), dpart.as(), part_floats,
+                                     dim, n_head, n_kv, rows, scale, 0, s);
+                ck(g::stream_synchronize(s));
+                const int iters = (rows <= 16) ? 20 : 10;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it)
+                    p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap,
+                                     dcnt.as<int32_t>(), dout.as(), dpart.as(), part_floats,
+                                     dim, n_head, n_kv, rows, scale, 0, s);
+                ck(g::stream_synchronize(s));
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                const double flops = 4.0 * double(rows) * double(n_head) * double(top_blocks * 64) * double(dim);
+                std::printf("  bench q4_qsa_attend_q8 r=%d n=2048 (%s): %.3f ms (%.2f TFLOP/s)\n",
+                            rows, mode ? "Union-MPP" : "legacy   ", ms, (flops / (ms * 1e-3)) / 1e12);
+            }
+        }
+        // 3) Verify coalesced float4 + s_cand + single-pass q4_qsa_topk at 64K (nv=16384 & non-mul4 nv=16387, with ties!)
+        {
+            const int top_b = 512, blk = 4, sc_cap = top_b * blk + blk;
+            for (int nv : {16384, 16387}) {
+                const int stride = (nv + 3) & ~3;
+                const int64_t p_tok = int64_t(nv) * blk + 2;
+                std::vector<float> h_sc(size_t(stride), -1e9f);
+                for (int b = 0; b < nv; ++b) {
+                    // Inject frequent exact ties near the 512th score boundary to stress tie-breaking!
+                    if (b % 31 == 0) h_sc[b] = 12.5f;
+                    else h_sc[b] = std::sin(float(b) * 0.137f) * 10.0f + float(b % 17) * 0.5f;
+                }
+                std::vector<int> ord(nv);
+                std::iota(ord.begin(), ord.end(), 0);
+                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return h_sc[a] > h_sc[b]; });
+                std::vector<int> ref_blks(ord.begin(), ord.begin() + top_b);
+                std::sort(ref_blks.begin(), ref_blks.end());
+                std::vector<int32_t> ref_ids;
+                for (int b : ref_blks) for (int c = 0; c < blk; ++c) ref_ids.push_back(b * blk + c);
+                for (int c = 0; c < 3; ++c) ref_ids.push_back(nv * blk + c);
+
+                Buffer dsc(h_sc), dids(size_t(sc_cap) * 4), dcnt(4);
+                p::q4_qsa_topk(dsc.as(), stride, dids.as<int32_t>(), sc_cap, dcnt.as<int32_t>(),
+                               top_b, blk, p_tok, 1, s, nullptr);
+                ck(g::stream_synchronize(s));
+                int32_t got_cnt = 0;
+                std::vector<int32_t> got_ids(size_t(sc_cap), 0);
+                ck(g::memcpy_sync(&got_cnt, dcnt.ptr, 4, g::kDeviceToHost));
+                ck(g::memcpy_sync(got_ids.data(), dids.ptr, size_t(sc_cap) * 4, g::kDeviceToHost));
+                int mm = (got_cnt != int(ref_ids.size())) ? 1 : 0;
+                for (size_t i = 0; i < ref_ids.size() && mm == 0; ++i) {
+                    if (got_ids[i] != ref_ids[i]) mm = 1;
+                }
+                if (mm) {
+                    std::printf("FAIL q4_qsa_topk_64k nv=%d got_cnt=%d ref_cnt=%zu\n", nv, got_cnt, ref_ids.size());
+                    ++bad;
+                } else {
+                    std::printf("q4_qsa_topk_64k nv=%d: 0 mismatches (exact %d tokens)\n", nv, got_cnt);
+                }
+            }
+        }
+    }
+
+    unsetenv("STRATA_METAL_QSA_MPP");
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2181,6 +2524,8 @@ int main() {
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
     bad += test_snap16_parity(s);
+    bad += test_gdn_wy_mpp_parity(s);
+    bad += test_qsa_union_mpp_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

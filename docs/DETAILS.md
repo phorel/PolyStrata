@@ -611,7 +611,7 @@ key, MCP and program keys are not editable there.
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
-| `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
+| `reasoning_loop_recovery` | `false` (off) | `"stop"` ends a reply that repeats whole passages. `"recover"` (or `true`) retries once with a lower thinking level. Both check every 512 output tokens. `"wrap"` also looks for repeated short lines like “Wait.” every 128 output tokens. It closes thinking once and lets the same request answer or call a tool without changing sampling (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
 | `degenerate_loop_guard` | on | Ends a reply as `"length"` when, while it answers or writes a tool call (never while it thinks), the model repeats broken tool-call or structural tags in a loop: 8 or more such tags in a row, an exact repeating run of tokens that carries such tags or follows broken `<tool_call>` markup, or 4 or more closing thinking tags and nested `<tool_call>` tags inside one unclosed call. The log says `degenerate loop guard`. `false`, or `STRATA_DEGENERATE_LOOP_GUARD=0`, turns it off. |
 | `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
@@ -633,6 +633,11 @@ key, MCP and program keys are not editable there.
 | `host`, `api_key`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
+
+To try loop wrap-up, set `"reasoning_loop_recovery": "wrap"` outside `"args"` in the model's config. The short-line check
+skips fenced and indented code, JSON, and list lines. The passage check can still mistake useful repetition for a loop.
+Wrap-up needs room for the closing text and an answer within the request's output cap. After a wrap, `/status` and the
+API request monitor (when enabled) show the recovery count and both scores for that request.
 
 ### Streaming and tool calls
 

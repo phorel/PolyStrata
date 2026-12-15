@@ -1369,9 +1369,19 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
 
 namespace {
 
+// NaN and infinity tests on the bits: icpx's default floating-point model may take a comparison with NaN or an
+// infinity as known (route_launch() and route_consensus_launch() below)
+inline bool nan_or_ninf(float x) {   // CUDA's !(x > -INFINITY)
+    const uint32_t u = sycl::bit_cast<uint32_t>(x);
+    return (u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u;
+}
+inline bool finite_bits(float x) { return (sycl::bit_cast<uint32_t>(x) & 0x7f800000u) != 0x7f800000u; }
+inline bool is_ninf(float x) { return sycl::bit_cast<uint32_t>(x) == 0xff800000u; }
+
 template <int PER>
 void route_launch(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                  const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+                  const float* escale, bool norm, float w_scale, int32_t* ids, float* w, int bias_from_rank,
+                  void* stream) {
     q(stream).parallel_for(grid(groups(size_t(rows) * WARP, 256), 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
         const int row = int(it.get_global_id(2)) / WARP, lane = int(it.get_global_id(2)) % WARP;
         if (row >= rows) return;   // whole sub-groups
@@ -1425,17 +1435,78 @@ void route_launch(const float* logits, int n_expert, int n_used, int rows, int g
             }
         }
         // As CUDA's route_kernel: an expert whose score is NaN or -inf can still be picked (last, weight 0), so a row
-        // never leaves the sentinel n_expert as an id; finite scores are untouched.  The tests are on the bits, as
+        // never leaves the sentinel n_expert as an id, and under gate 4 a +inf score is FLT_MAX, so the chosen
+        // experts' softmax gives it 1 and not 0 or NaN; finite scores are untouched.  The tests are on the bits, as
         // icpx's default floating-point model may take a comparison with NaN or an infinity as known.
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
-            const uint32_t u = sycl::bit_cast<uint32_t>(pick[k]);
-            if (e < n_expert && ((u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u))
-                pick[k] = -FLT_MAX, p[k] = gate == 4 ? ninf : 0.0f;
+            if (e < n_expert) {
+                if (nan_or_ninf(pick[k])) pick[k] = -FLT_MAX, p[k] = gate == 4 ? ninf : 0.0f;
+                else if (gate == 4 && !finite_bits(p[k])) p[k] = FLT_MAX;
+            }
         }
         float sum = 0.0f, mine = 0.0f;
         int my_id = 0;
+        const int k0 = (gate == 4 && bias_from_rank > 0) ? (bias_from_rank < n_used ? bias_from_rank : n_used) : 0;
+        if (k0 > 0) {
+            // --cache-bias-from-rank, as CUDA's route_kernel: slots [0, k0) pick on the unbiased scaled scores, the
+            // rest on the biased scores among what is left, then the tail is sorted again by unbiased score (ties:
+            // the lower expert)
+            float raw_pick[PER];
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int e = lane + k * WARP;
+                raw_pick[k] = e < n_expert ? (!is_ninf(p[k]) ? p[k] : -FLT_MAX) : ninf;
+            }
+            for (int j = 0; j < n_used; ++j) {
+                float best = ninf;
+                int at = n_expert;
+                if (j < k0) {
+#pragma unroll
+                    for (int k = 0; k < PER; ++k)
+                        if (raw_pick[k] > best) best = raw_pick[k], at = lane + k * WARP;
+                } else {
+#pragma unroll
+                    for (int k = 0; k < PER; ++k)
+                        if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+                }
+#pragma unroll
+                for (int o = WARP / 2; o > 0; o >>= 1) {
+                    const float b = shfl_xor(best, o);
+                    const int a = shfl_xor(at, o);
+                    if (b > best || (b == best && a < at)) best = b, at = a;
+                }
+                if (at >= n_expert) at = j < n_expert ? j : 0;
+                float pw = ninf;
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = p[k], raw_pick[k] = ninf, pick[k] = ninf;
+                pw = shfl(pw, at % WARP);
+                sum += pw;
+                if (lane == j) mine = pw, my_id = at;
+            }
+            if (k0 < n_used) {
+                float rem_v = (lane >= k0 && lane < n_used) ? mine : ninf;
+                int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+                float out_v = mine;
+                int out_id = my_id;
+                for (int s = k0; s < n_used; ++s) {
+                    float best = rem_v;
+                    int at = rem_id;
+#pragma unroll
+                    for (int o = WARP / 2; o > 0; o >>= 1) {
+                        const float b = shfl_xor(best, o);
+                        const int a = shfl_xor(at, o);
+                        if (b > best || (b == best && a < at)) best = b, at = a;
+                    }
+                    if (lane == s) out_v = best, out_id = at;
+                    if (rem_id == at) rem_v = ninf, rem_id = n_expert;
+                }
+                mine = out_v;
+                my_id = out_id;
+            }
+        } else
         for (int j = 0; j < n_used; ++j) {
             float best = ninf;
             int at = n_expert;
@@ -1486,6 +1557,10 @@ void route_launch(const float* logits, int n_expert, int n_used, int rows, int g
 
 }  // namespace
 
+// gate 5, Inkling 2's sigmoid: inkling.cpp, at -fp-model=precise (see there)
+void route_rows_gate5(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
+                      const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
                 int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt,
@@ -1495,15 +1570,182 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     (void) skip_cnt;
     if (gpu_route_top > 0 || gpu_skip_weight > 0.f)
         throw std::invalid_argument("route_rows: GPU-native pruning is currently supported on Metal only");
-    if (bias_from_rank != 0)
-        throw std::invalid_argument("route_rows: --cache-bias-from-rank is not supported on SYCL");
     if (rows <= 0) return;
-    if (n_expert > 16 * WARP || n_used > WARP)
-        throw std::invalid_argument("route_rows: more than 512 experts, or more than 32 a token");
-    if (n_expert <= 2 * WARP) route_launch<2>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else if (n_expert <= 4 * WARP) route_launch<4>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else if (n_expert <= 8 * WARP) route_launch<8>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else route_launch<16>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    if (n_expert > 16 * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
+    if (gate == 5) {   // (CUDA's rank gate is gate 4's alone)
+        route_rows_gate5(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        return;
+    }
+    const int r = bias_from_rank;
+    if (n_expert <= 2 * WARP) route_launch<2>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
+    else if (n_expert <= 4 * WARP) route_launch<4>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
+    else if (n_expert <= 8 * WARP) route_launch<8>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
+    else route_launch<16>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
+}
+
+namespace {
+
+// CUDA's route_consensus_kernel: a work-group of up to 16 rows, a sub-group of 32 a row.  Pass 1 picks each row's
+// unbiased Top-k0 and gathers every row's cold picks (no VRAM slot) into one set; pass 2 picks the rest of each row
+// on the unbiased score plus vram_bias for an expert in VRAM or consensus_bias for one in that set; the tail is then
+// sorted again by unbiased score, and the weights are the softmax over the chosen experts' unbiased scores.
+template <int PER>
+void route_consensus_launch(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                            float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                            float w_scale, int32_t* ids, float* w, void* stream) {
+    q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> forced(sycl::range<1>(32), h);   // up to 1024 experts
+        h.parallel_for(grid(1, 1, 1, unsigned(rows) * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const int tid = int(it.get_local_id(2));
+            uint32_t* s_forced = forced.get_multi_ptr<sycl::access::decorated::no>().get();
+            if (tid < 32) s_forced[tid] = 0u;
+            sycl::group_barrier(it.get_group());
+            const int row = tid / WARP, lane = tid % WARP;
+            const int k0 = bias_from_rank < 0 ? 0 : (bias_from_rank < n_used ? bias_from_rank : n_used);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const float* lg = row < rows ? logits + size_t(row) * n_expert : nullptr;
+            float p[PER], raw_p[PER];
+            uint32_t picked_bits = 0u;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int e = lane + k * WARP;
+                float v = (row < rows && e < n_expert) ? lg[e] * in_scale : ninf;
+                float rp = v;
+                // as CUDA's: NaN and -inf stay pickable in p (never the sentinel id) with weight 0 in raw_p; +inf is
+                // FLT_MAX in both, so the final softmax gives it 1; finite scores are untouched
+                if (row < rows && e < n_expert) {
+                    if (nan_or_ninf(v)) v = -FLT_MAX, rp = ninf;
+                    else if (!finite_bits(v)) v = FLT_MAX, rp = FLT_MAX;
+                }
+                p[k] = v;
+                raw_p[k] = rp;
+            }
+            float mine = 0.0f;
+            int my_id = 0;
+            for (int j = 0; j < k0; ++j) {
+                float best = ninf;
+                int at = n_expert;
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (p[k] > best) best = p[k], at = lane + k * WARP;
+#pragma unroll
+                for (int o = WARP / 2; o > 0; o >>= 1) {
+                    const float b = shfl_xor(best, o);
+                    const int a = shfl_xor(at, o);
+                    if (b > best || (b == best && a < at)) best = b, at = a;
+                }
+                if (at >= n_expert) at = j < n_expert ? j : 0;
+                float pw = ninf;
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = raw_p[k], p[k] = ninf, picked_bits |= (1u << k);
+                pw = shfl(pw, at % WARP);
+                if (lane == j) mine = pw, my_id = at;
+                if (lane == 0 && row < rows && at < n_expert && !(slots != nullptr && slots[at] != nullptr))
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(s_forced[at >> 5])
+                        .fetch_or(1u << (at & 31));
+            }
+            sycl::group_barrier(it.get_group());
+            float pick[PER];
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int e = lane + k * WARP;
+                if (row < rows && e < n_expert && !(picked_bits & (1u << k))) {
+                    const bool in_vram = slots != nullptr && slots[e] != nullptr;
+                    float bonus = 0.0f;
+                    if (in_vram) bonus = vram_bias;
+                    else if ((s_forced[e >> 5] >> (e & 31)) & 1u) bonus = consensus_bias;
+                    float pk = raw_p[k] + bonus;
+                    if (nan_or_ninf(pk)) pk = -FLT_MAX;
+                    pick[k] = pk;
+                } else {
+                    pick[k] = ninf;
+                }
+            }
+            for (int j = k0; j < n_used; ++j) {
+                float best = ninf;
+                int at = n_expert;
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+                for (int o = WARP / 2; o > 0; o >>= 1) {
+                    const float b = shfl_xor(best, o);
+                    const int a = shfl_xor(at, o);
+                    if (b > best || (b == best && a < at)) best = b, at = a;
+                }
+                if (at >= n_expert) at = j < n_expert ? j : 0;
+                float pw = ninf;
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = raw_p[k], pick[k] = ninf;
+                pw = shfl(pw, at % WARP);
+                if (lane == j) mine = pw, my_id = at;
+            }
+            if (k0 < n_used) {
+                float rem_v = (lane >= k0 && lane < n_used) ? mine : ninf;
+                int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+                float out_v = mine;
+                int out_id = my_id;
+                for (int s = k0; s < n_used; ++s) {
+                    float best = rem_v;
+                    int at = rem_id;
+#pragma unroll
+                    for (int o = WARP / 2; o > 0; o >>= 1) {
+                        const float b = shfl_xor(best, o);
+                        const int a = shfl_xor(at, o);
+                        if (b > best || (b == best && a < at)) best = b, at = a;
+                    }
+                    if (lane == s) out_v = best, out_id = at;
+                    if (rem_id == at) rem_v = ninf, rem_id = n_expert;
+                }
+                mine = out_v;
+                my_id = out_id;
+            }
+            if (row >= rows) return;   // whole sub-groups
+            const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && finite_bits(mine);
+            float mx_c = ok ? mine : ninf;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) mx_c = sycl::fmax(mx_c, shfl_xor(mx_c, o));
+            const float wc = ok && finite_bits(mx_c) ? sycl::exp(mine - mx_c) : 0.0f;
+            const float sum_c = warp_sum(wc);
+            if (lane >= n_used) return;
+            if (my_id < 0 || my_id >= n_expert) {   // a degenerate row: an id in range with weight 0
+                ids[size_t(row) * n_used + lane] = 0;
+                w[size_t(row) * n_used + lane] = 0.0f;
+                return;
+            }
+            float v = wc;
+            if (norm) v /= sycl::fmax(sum_c, 6.103515625e-5f);
+            if (w_scale != 0.0f) v *= w_scale;
+            ids[size_t(row) * n_used + lane] = my_id;
+            w[size_t(row) * n_used + lane] = v;
+        });
+    });
+}
+
+}  // namespace
+
+void route_rows_consensus(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* w, void* stream) {
+    if (rows <= 0) return;
+    if (n_expert < 1 || n_expert > 16 * WARP || n_used < 1 || n_used > WARP || n_used > n_expert ||
+        bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows_consensus: invalid expert routing shape");
+    constexpr int chunk = 16;   // CUDA's min(16, 1024 / WARP)
+    for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int m = std::min(chunk, rows - r0);
+        const float* lg = logits + size_t(r0) * size_t(n_expert);
+        int32_t* out_ids = ids + size_t(r0) * size_t(n_used);
+        float* out_w = w + size_t(r0) * size_t(n_used);
+        if (n_expert <= 2 * WARP) route_consensus_launch<2>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias, bias_from_rank, norm, w_scale, out_ids, out_w, stream);
+        else if (n_expert <= 4 * WARP) route_consensus_launch<4>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias, bias_from_rank, norm, w_scale, out_ids, out_w, stream);
+        else if (n_expert <= 8 * WARP) route_consensus_launch<8>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias, bias_from_rank, norm, w_scale, out_ids, out_w, stream);
+        else route_consensus_launch<16>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias, bias_from_rank, norm, w_scale, out_ids, out_w, stream);
+    }
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {

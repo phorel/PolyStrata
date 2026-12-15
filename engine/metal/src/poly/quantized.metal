@@ -1908,12 +1908,15 @@ kernel void poly_mul_q8_0_k4(constant QArgs& a [[buffer(0)]],uint3 group [[threa
     for(int start=int(tid)*16; start<a.ni; start+=128*16) {
         device const uchar* xb=x+ulong(start>>5)*36ul;
         const float dx=float(*reinterpret_cast<device const half*>(xb));
-        device const char4* xq=reinterpret_cast<device const char4*>(xb+4+(start&16));
+        const uint4 xu=uint4(*reinterpret_cast<device const packed_uint4*>(xb+4+(start&16)));
         device const block_q8_0* wb=row_w+(start>>5);
-        device const ushort* wq=reinterpret_cast<device const ushort*>(wb->qs+(start&16));
-        const float s=dot(load_q8_float4(wq+0),float4(xq[0]))+dot(load_q8_float4(wq+2),float4(xq[1]))+
-                      dot(load_q8_float4(wq+4),float4(xq[2]))+dot(load_q8_float4(wq+6),float4(xq[3]));
-        acc=fma(float(wb->d)*dx,s,acc);
+        device const packed_ushort4* wp=reinterpret_cast<device const packed_ushort4*>(wb->qs+(start&16));
+        const ushort4 u0=ushort4(wp[0]), u1=ushort4(wp[1]);
+        const int4 p=int4(short4(as_type<char4>(u0.xy))*short4(as_type<char4>(xu.x)))
+                    +int4(short4(as_type<char4>(u0.zw))*short4(as_type<char4>(xu.y)))
+                    +int4(short4(as_type<char4>(u1.xy))*short4(as_type<char4>(xu.z)))
+                    +int4(short4(as_type<char4>(u1.zw))*short4(as_type<char4>(xu.w)));
+        acc=fma(float(wb->d)*dx,float((p.x+p.y)+(p.z+p.w)),acc);
     }
     const float ws=simd_sum(acc);
     if(lane==0u) partial[warp]=ws;
@@ -1948,18 +1951,21 @@ kernel void poly_mulr2_q8_0_k4_t(constant QArgs& a [[buffer(0)]],uint3 group [[t
     for(int t=0;t<MAXR;++t) acc[t]=0.0f;
     for(int start=int(tid)*16; start<a.ni; start+=128*16) {
         device const block_q8_0* wb=row_w+(start>>5);
-        device const ushort* wq=reinterpret_cast<device const ushort*>(wb->qs+(start&16));
-        const float4 w0v=load_q8_float4(wq+0), w1v=load_q8_float4(wq+2),
-                     w2v=load_q8_float4(wq+4), w3v=load_q8_float4(wq+6);
+        device const packed_ushort4* wp=reinterpret_cast<device const packed_ushort4*>(wb->qs+(start&16));
+        const ushort4 u0=ushort4(wp[0]), u1=ushort4(wp[1]);
+        const short4 w0v=short4(as_type<char4>(u0.xy)), w1v=short4(as_type<char4>(u0.zw)),
+                     w2v=short4(as_type<char4>(u1.xy)), w3v=short4(as_type<char4>(u1.zw));
         const float dw=float(wb->d);
         for(int t=0;t<MAXR;++t) {
             if(t>=rows) break;
             device const uchar* xb=x0+ulong(t)*xstride+ulong(start>>5)*36ul;
             const float dx=float(*reinterpret_cast<device const half*>(xb));
-            device const char4* xq=reinterpret_cast<device const char4*>(xb+4+(start&16));
-            const float s=dot(w0v,float4(xq[0]))+dot(w1v,float4(xq[1]))+
-                          dot(w2v,float4(xq[2]))+dot(w3v,float4(xq[3]));
-            acc[t]=fma(dw*dx,s,acc[t]);
+            const uint4 xu=uint4(*reinterpret_cast<device const packed_uint4*>(xb+4+(start&16)));
+            const int4 p=int4(w0v*short4(as_type<char4>(xu.x)))
+                        +int4(w1v*short4(as_type<char4>(xu.y)))
+                        +int4(w2v*short4(as_type<char4>(xu.z)))
+                        +int4(w3v*short4(as_type<char4>(xu.w)));
+            acc[t]=fma(dw*dx,float((p.x+p.y)+(p.z+p.w)),acc[t]);
         }
     }
     for(int t=0;t<MAXR;++t) {
