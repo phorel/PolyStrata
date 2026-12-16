@@ -1359,10 +1359,12 @@ struct Session {
                     const int max_sam = std::max(most - 1, aimd_cap - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
                     // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
-                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10),
+                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10)
+                    // at temperature 0 only: a sampled token leaves the copy often, and the rejected M=15 verifies
+                    // cost ~4% decode on an 8 GB card (Qwen4 K3LITE at 0.85: 36% of their drafts accepted),
                     // or ramp 15 -> 31 -> 63 on verified copy streaks (100% lossless greedy equivalence).
                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
-                    const bool instant_sam15 = (sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15);
+                    const bool instant_sam15 = s.temperature <= 0.0f && sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15;
                     const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
                     if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
                         eff_burst_win > most && engine.can_burst_window()) {
