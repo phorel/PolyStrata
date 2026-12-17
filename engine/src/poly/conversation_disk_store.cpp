@@ -840,28 +840,34 @@ ReadStatus read_parts(const std::vector<ReadSource>& files, const std::vector<Re
     return fault.load(std::memory_order_relaxed) ? ReadStatus::kFault : ReadStatus::kStopped;
 }
 
-// Keep root checkpoint (explicitly marked is_root, or shortest checkpoint) + last kDiskTurnStates checkpoints.
+// Keep all root/required checkpoints (explicitly marked is_root, or shortest checkpoint if none) +
+// last kDiskTurnStates remaining checkpoints.
 std::vector<size_t> select_checkpoints(const std::vector<DiskCheckpointSnapshot>& checks) {
     if (checks.empty()) return {};
-    size_t root = SIZE_MAX;
+    std::vector<uint8_t> is_kept(checks.size(), 0);
+    std::vector<size_t> kept;
+    kept.reserve(checks.size());
     for (size_t i = 0; i < checks.size(); ++i) {
-        if (checks[i].is_root && (root == SIZE_MAX || checks[i].pos < checks[root].pos)) root = i;
+        if (checks[i].is_root) {
+            is_kept[i] = 1;
+            kept.push_back(i);
+        }
     }
-    if (root == SIZE_MAX) {
-        root = 0;
+    if (kept.empty()) {
+        size_t root = 0;
         for (size_t i = 1; i < checks.size(); ++i) {
             if (checks[i].pos < checks[root].pos) root = i;
         }
+        is_kept[root] = 1;
+        kept.push_back(root);
     }
     std::vector<size_t> order;
     order.reserve(checks.size());
     for (size_t i = 0; i < checks.size(); ++i) {
-        if (i != root) order.push_back(i);
+        if (!is_kept[i]) order.push_back(i);
     }
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return checks[a].pos > checks[b].pos; });
     if (order.size() > (size_t) kDiskTurnStates) order.resize((size_t) kDiskTurnStates);
-    std::vector<size_t> kept;
-    kept.push_back(root);
     for (size_t idx : order) kept.push_back(idx);
     std::sort(kept.begin(), kept.end(), [&](size_t a, size_t b) { return checks[a].pos < checks[b].pos; });
     return kept;
@@ -1451,12 +1457,22 @@ DiskMatch DiskConversationStore::best(const int32_t* prompt, size_t n) const {
     return best_m;
 }
 
-bool DiskConversationStore::holds(const std::vector<int32_t>& ids) const {
+bool DiskConversationStore::holds(const std::vector<int32_t>& ids,
+                                  const std::vector<int64_t>* required_checks) const {
     if (!open_.load(std::memory_order_acquire) || ids.empty()) return false;
     const uint64_t key = disk_prefix_key(ids.data(), ids.size(), opts_.identity);
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_) {
-        if (e->mine && e->key == key && e->tokens == ids) return true;
+        if (!e->mine || e->key != key || e->tokens != ids) continue;
+        if (!required_checks || required_checks->empty()) return true;
+        bool all_found = true;
+        for (int64_t cp : *required_checks) {
+            if (std::find(e->checks.begin(), e->checks.end(), cp) == e->checks.end()) {
+                all_found = false;
+                break;
+            }
+        }
+        if (all_found) return true;
     }
     return false;
 }
@@ -1771,6 +1787,12 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
             registered_reading = true;
         }
     }  // release publish_mu_ before reading payloads!
+
+    // Ensure `reading_` registrations are ALWAYS released even if `row_sink` throws (e.g. KvFull / BasinKvBlockLost).
+    struct ReadingGuard {
+        const decltype(release_reading)& fn;
+        ~ReadingGuard() noexcept { fn(); }
+    } reading_guard{release_reading};
 
     // Now read states and stream KV blocks & tail spans while writers are unblocked!
     const int64_t P = m.tokens;

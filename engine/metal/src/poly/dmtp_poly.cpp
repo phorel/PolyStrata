@@ -8,6 +8,7 @@
 //   - Single-stream Metal ICB graph capture for draft rounds (zero per-round host sync inside graph).
 #include "dmtp_poly.hpp"
 #include "dflash2_poly.hpp"
+#include "draft_head_q4.hpp"
 
 #include "launch.hpp"
 #include "strata/gpu/metal.hpp"
@@ -429,6 +430,7 @@ struct DmtpDrafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     bool head_bound = false;
+    bool head_indexed = false;
     bool head_timing = false;
 
     // MTP device sources
@@ -1205,7 +1207,17 @@ struct DmtpDrafter::Impl {
             gemv_bf16(static_cast<const uint16_t*>(head_w), hidden, logits, N, (int) n_dvocab, (int) n_dvocab, Dn, st);
         } else {
             kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
-            kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st);
+            if (head_indexed) {
+                const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                for (int r0 = 0; r0 < Dn; r0 += 8) {
+                    const int rc = std::min(8, Dn - r0);
+                    mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                      static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                      logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                }
+            } else {
+                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st);
+            }
         }
         if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (Dn * n_dvocab), false, st);
 
@@ -2037,6 +2049,8 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
         return false;
     }
     impl_->drop_graphs();
+    impl_->head_bound = false;
+    impl_->head_w = nullptr;
 
     const int N = impl_->cfg.hidden_size;
     const int Dn = impl_->cfg.scored_last - impl_->cfg.scored_first + 1;
@@ -2045,10 +2059,17 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
     impl_->head_scale = head_scale;
     impl_->head_sub = nullptr;
     impl_->dvocab = nullptr;
+    impl_->head_indexed = false;
 
     const int64_t active_rows = !draft_vocab.empty() ? (int64_t) draft_vocab.size() : head_rows;
     impl_->n_dvocab = active_rows;
     if (!draft_vocab.empty()) {
+        for (int32_t id : draft_vocab) {
+            if (id < 0 || id >= head_rows) {
+                err = "dmtp_poly: draft_vocab id out of range";
+                return false;
+            }
+        }
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
         impl_->dvocab = (int32_t*) impl_->dmalloc(dv_bytes, err, "dmtp dvocab");
         if (!impl_->dvocab ||
@@ -2056,28 +2077,32 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
             if (err.empty()) err = "dmtp_poly: failed to upload draft_vocab";
             return false;
         }
-        const size_t row_bytes = (head_type == 0u) ? (size_t(N) * 4u)
-                               : (head_type == 1u || head_type == 30u) ? (size_t(N) * 2u)
-                               : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
-        impl_->head_sub = impl_->dmalloc(size_t(active_rows) * row_bytes, err, "dmtp head sub");
-        if (!impl_->head_sub) return false;
-        try {
-            DmtpArgs a;
-            a.p[0] = head_w_dev;
-            a.p[1] = impl_->dvocab;
-            a.p[2] = impl_->head_sub;
-            a.i64[0] = (int64_t) row_bytes;
-            a.i64[1] = active_rows;
-            const gpu::metal::Access acc[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-            const size_t sz[3] = {0u, dv_bytes, size_t(active_rows) * row_bytes};
-            run_dmtp("dmtp_gather_rows", a, impl_->cs, {uint32_t(active_rows), 1, 1}, 256,
-                     {a.p, 3, true, nullptr, acc, sz});
-            cudaStreamSynchronize(impl_->cs);
-        } catch (const std::exception& ex) {
-            err = std::string("dmtp_poly: head row gather failed: ") + ex.what();
-            return false;
+        if (head_type != 0u && head_type != 30u) {
+            // In-place zero-copy indexed head via mmvq_rows_indexed() (saves 170-415 MiB vs gathering head_sub).
+            impl_->head_w = head_w_dev;
+            impl_->head_indexed = true;
+        } else {
+            const size_t row_bytes = (head_type == 0u) ? (size_t(N) * 4u) : (size_t(N) * 2u);
+            impl_->head_sub = impl_->dmalloc(size_t(active_rows) * row_bytes, err, "dmtp head sub");
+            if (!impl_->head_sub) return false;
+            try {
+                DmtpArgs a;
+                a.p[0] = head_w_dev;
+                a.p[1] = impl_->dvocab;
+                a.p[2] = impl_->head_sub;
+                a.i64[0] = (int64_t) row_bytes;
+                a.i64[1] = active_rows;
+                const gpu::metal::Access acc[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sz[3] = {0u, dv_bytes, size_t(active_rows) * row_bytes};
+                run_dmtp("dmtp_gather_rows", a, impl_->cs, {uint32_t(active_rows), 1, 1}, 256,
+                         {a.p, 3, true, nullptr, acc, sz});
+                cudaStreamSynchronize(impl_->cs);
+            } catch (const std::exception& ex) {
+                err = std::string("dmtp_poly: head row gather failed: ") + ex.what();
+                return false;
+            }
+            impl_->head_w = impl_->head_sub;
         }
-        impl_->head_w = impl_->head_sub;
     } else {
         impl_->head_w = head_w_dev;
     }

@@ -117,14 +117,24 @@ const char* type_name(int type) {
     return "?";
 }
 
-void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, bool check_graph = false) {
-    std::mt19937 rng(1000 + type * 17 + ncols * 31 + n_in + n_out);
-    std::normal_distribution<float> dist(0.0f, 0.4f);
+bool fast_kq_enabled() {
+    const char* v = std::getenv("STRATA_POLY_WIDE_MMA_FAST");
+    return !(v != nullptr && v[0] == '0');
+}
+
+void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, bool check_graph = false,
+                     size_t w_align_off = 0, float x_mean = 0.0f, float x_std = 0.4f) {
+    std::mt19937 rng(1000 + type * 17 + ncols * 31 + n_in + n_out + int(w_align_off) * 13);
+    std::normal_distribution<float> w_dist(0.0f, 0.4f);
+    std::normal_distribution<float> x_dist(x_mean, x_std);
 
     std::vector<float> hw(static_cast<size_t>(n_out) * n_in);
     std::vector<float> hx(static_cast<size_t>(ncols) * n_in);
-    for (float& v : hw) v = dist(rng);
-    for (float& v : hx) v = dist(rng);
+    for (float& v : hw) v = w_dist(rng);
+    for (size_t i = 0; i < hx.size(); ++i) {
+        hx[i] = x_dist(rng);
+        if (x_std > 1.0f && (i % 97 == 0)) hx[i] *= 8.0f;  // outlier stress
+    }
 
     const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(n_out);
     std::vector<uint8_t> hq(w_bytes);
@@ -134,9 +144,10 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
     const size_t xq_bytes = static_cast<size_t>(ncols) * xq_row;
     const size_t y_bytes = static_cast<size_t>(ncols) * static_cast<size_t>(n_out) * sizeof(float);
 
-    void *d_w = nullptr, *d_xq = nullptr;
+    void *d_w_raw = nullptr, *d_xq = nullptr;
     float *d_x = nullptr, *d_y_ref = nullptr, *d_y_got = nullptr;
-    ck(cudaMalloc(&d_w, w_bytes), "d_w");
+    ck(cudaMalloc(&d_w_raw, w_bytes + w_align_off), "d_w");
+    void* d_w = static_cast<uint8_t*>(d_w_raw) + w_align_off;
     ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "d_x");
     ck(cudaMalloc(&d_xq, xq_bytes), "d_xq");
     ck(cudaMalloc(&d_y_ref, y_bytes), "d_y_ref");
@@ -152,10 +163,22 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
                                      d_y_ref + static_cast<size_t>(c) * n_out, n_in, n_out, 1, st);
     }
 
-    // Wide MMA (or 8-block Q8_0 MMA for ncols <= 8)
+    const bool expected_launch =
+        (ncols > 8) || (type == 8 && ncols >= 4) ||
+        (fast_kq_enabled() && ncols >= 3 && (type == 12 || type == 13 || type == 14));
+
+    // Wide MMA (or 8-block Q8_0 MMA / fast K-quant MMA for ncols <= 8)
     const bool launched = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_got, n_in, n_out, ncols, st, true);
     ck(cudaStreamSynchronize(st), "sync parity");
-    expect(launched, "wide_mmvq::run launched");
+    expect(launched == expected_launch, "wide_mmvq::run launch expectation");
+    if (!launched) {
+        cudaFree(d_w_raw);
+        cudaFree(d_x);
+        cudaFree(d_xq);
+        cudaFree(d_y_ref);
+        cudaFree(d_y_got);
+        return;
+    }
 
     std::vector<float> y_ref(static_cast<size_t>(ncols) * n_out);
     std::vector<float> y_got(static_cast<size_t>(ncols) * n_out);
@@ -175,9 +198,13 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
         ref_l2 += static_cast<double>(y_ref[i]) * static_cast<double>(y_ref[i]);
     }
     const double rel_l2 = (ref_l2 > 0.0) ? std::sqrt(diff_l2 / ref_l2) : std::sqrt(diff_l2);
-    std::printf("[wide_mmvq] %-4s %4dx%-4d ncols=%2d: bit_diffs=%d max_abs=%.3e rel_l2=%.3e\n",
-                type_name(type), n_out, n_in, ncols, bit_diffs, max_abs, rel_l2);
-    expect(max_abs < 1e-4 && rel_l2 < 1e-5, "wide_mmvq matches single-col native_mmvq");
+    const double abs_tol = (x_std > 1.0f) ? 2e-3 : 1e-4;
+    std::printf("[wide_mmvq] %-4s %4dx%-4d ncols=%2d off=%zu: bit_diffs=%d max_abs=%.3e rel_l2=%.3e\n",
+                type_name(type), n_out, n_in, ncols, w_align_off, bit_diffs, max_abs, rel_l2);
+    expect(max_abs < abs_tol && rel_l2 < 1e-5, "wide_mmvq matches single-col native_mmvq");
+    if (ncols > 8 || type == 8) {
+        expect(bit_diffs == 0, "wide_mmvq exact masked-MMA / 8blk Q8_0 is bit-exact vs single-col native_mmvq");
+    }
 
     if (check_graph) {
         ck(cudaMemsetAsync(d_y_got, 0, y_bytes, st), "zero y_got");
@@ -200,7 +227,7 @@ void run_parity_case(int type, int n_in, int n_out, int ncols, cudaStream_t st, 
         cudaGraphDestroy(g);
     }
 
-    cudaFree(d_w);
+    cudaFree(d_w_raw);
     cudaFree(d_x);
     cudaFree(d_xq);
     cudaFree(d_y_ref);
@@ -261,7 +288,11 @@ void run_microbench(int type, int n_in, int n_out, int ncols, cudaStream_t st) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-bench") == 0) run_bench = false;
+    }
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         std::printf("wide_mmvq_test: no CUDA device; skipping\n");
@@ -269,8 +300,9 @@ int main() {
     }
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, 0), "props");
-    std::printf("wide_mmvq_test: GPU %s (sm_%d%d), supported=%d\n",
-                prop.name, prop.major, prop.minor, strata::poly::wide_mmvq::device_supported() ? 1 : 0);
+    std::printf("wide_mmvq_test: GPU %s (sm_%d%d), supported=%d, fast_kq=%d\n",
+                prop.name, prop.major, prop.minor, strata::poly::wide_mmvq::device_supported() ? 1 : 0,
+                fast_kq_enabled() ? 1 : 0);
     if (!strata::poly::wide_mmvq::device_supported()) {
         std::printf("wide_mmvq_test: device < sm_80; skipping wide MMA checks cleanly\n");
         return 0;
@@ -285,9 +317,9 @@ int main() {
     run_parity_case(8, 2048, 260, 8, st, true);
     run_parity_case(8, 160, 51, 6, st, false);   // non-8-block-aligned nb=5, non-16 n_out=51
 
-    // 2. Fast-MMA (ncols=4,8) + Wide masked-MMA parity across Q8_0, Q6_K, Q5_K, Q4_K for ncols = 4, 8, 9, 12, 16, 24, 32
+    // 2. Full ncols sweep across Q8_0, Q6_K, Q5_K, Q4_K: ncols = 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 24, 32, 48, 64
     const int types[] = {8, 14, 13, 12};
-    const int cols_list[] = {4, 8, 9, 12, 16, 24, 32};
+    const int cols_list[] = {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 24, 32, 48, 64};
     for (int tp : types) {
         for (int nc : cols_list) {
             const bool graph_chk = (nc == 8 || nc == 16 || nc == 32);
@@ -297,10 +329,37 @@ int main() {
         run_parity_case(tp, 1024, 260, 15, st, false);
     }
 
-    // 3. Microbench on Qwen4 dense shapes (2048 -> 6144)
+    // 3. Gemma 4 shapes (including odd nb=11 at n_in=2816, small nb=3 at n_in=768, unaligned w, biased/outlier x)
+    const int gemma_shapes[][2] = {
+        {2816, 2816},
+        {2816, 2048},
+        {2816, 704},
+        {2560, 2816},
+        {768, 2816},
+    };
     for (int tp : types) {
-        for (int nc : {4, 8, 12, 16}) {
-            run_microbench(tp, 2048, 6144, nc, st);
+        for (const auto& sh : gemma_shapes) {
+            for (int nc : {3, 4, 5, 7, 8, 9, 16, 32}) {
+                run_parity_case(tp, sh[0], sh[1], nc, st, false);
+            }
+        }
+        // Unaligned w pointer (4-byte aligned, non-16-byte aligned, exercising non-cp.async fallback)
+        const size_t unalign_off = 4u;
+        for (int nc : {4, 5, 8, 12}) {
+            run_parity_case(tp, 2816, 704, nc, st, false, unalign_off);
+        }
+        // Biased + outlier activations (stresses Q4_K/Q5_K min-sum and Q8_1 scaling)
+        for (int nc : {4, 8, 12, 24}) {
+            run_parity_case(tp, 2816, 2048, nc, st, false, 0u, 2.5f, 3.5f);
+        }
+    }
+
+    // 4. Microbench on Qwen4 dense shapes (2048 -> 6144)
+    if (run_bench) {
+        for (int tp : types) {
+            for (int nc : {4, 8, 12, 16}) {
+                run_microbench(tp, 2048, 6144, nc, st);
+            }
         }
     }
 

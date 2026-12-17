@@ -332,7 +332,7 @@ const char* prof_cat_name(metal::ProfCat c) {
 metal::ProfCat classify_kernel(const char* fn) {
     if (!fn) return metal::ProfCat::Other;
     auto sw = [fn](const char* p) { return std::strncmp(fn, p, std::strlen(p)) == 0; };
-    if (sw("poly_mm_") || sw("poly_gemm_")) return metal::ProfCat::GemmPrefill;
+    if (sw("poly_mm_") || sw("poly_gemm_") || sw("poly_moe_gu") || sw("poly_moe_down")) return metal::ProfCat::GemmPrefill;
     if (sw("poly_mul_") || sw("poly_mulr_") || sw("poly_mulr2_") || sw("poly_gemv") || sw("ink_gemv_set"))
         return metal::ProfCat::GemvDecode;
     if (sw("poly_quantize") || sw("poly_tohalf") || sw("poly_dq_") || sw("ink_norm_q8")) return metal::ProfCat::Quantize;
@@ -348,7 +348,8 @@ metal::ProfCat classify_kernel(const char* fn) {
         return metal::ProfCat::ConvMix;
     if (sw("poly_norm") || sw("poly_elementwise") || sw("poly_rope") || sw("poly_route") || sw("poly_expert_rows") ||
         sw("poly_likeliest") || sw("poly_scaled") || sw("poly_hc_") || sw("poly_idx_") || sw("poly_select") ||
-        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("ink_elem") || sw("ink_cat_norm") ||
+        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("poly_moe_combine") || sw("ink_elem") ||
+        sw("ink_cat_norm") ||
         sw("ink_gate") || sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") ||
         sw("ink_moe_sum"))
         return metal::ProfCat::NormElem;
@@ -1303,6 +1304,17 @@ void* host_view(const void* p) {
     return a ? a->cpu + off : nullptr;
 }
 
+void* metal_host_ptr(void* host, size_t bytes) {
+    if (!host || !bytes || !caps().unified_memory) return nullptr;
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lk(r.mu);
+    size_t off = 0;
+    const Alloc* a = find_unlocked(r, host, &off);
+    if (!a || !a->host || a->purged || a->retired || a->cpu + off != host || bytes > a->bytes - off)
+        return nullptr;
+    return reinterpret_cast<void*>(uintptr_t(a->gpu + off));
+}
+
 // The Metal decode window reads the model itself; the device copies of the weights the shared host code uploads for
 // the CUDA-shaped kernels (the pack's dense pool, the native head, ...) are never read on Metal.  On a small Mac their
 // memory is worth more as expert arena: every device (not host) allocation of min_bytes or more is made purgeable-empty
@@ -1615,6 +1627,11 @@ Error end_capture(Stream st, Graph* g) {
     *g = s->rec;
     s->rec = nullptr;
     return kSuccess;
+}
+bool stream_capturing(Stream st) {
+    StreamImpl* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    return s->rec != nullptr;
 }
 Error graph_node_count(Graph g, size_t* n) { *n = g ? g->ops.size() : 0; return kSuccess; }
 namespace {

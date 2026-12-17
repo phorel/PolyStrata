@@ -452,8 +452,9 @@ reference](#switch-reference).
 
 `strata-poly` runs Qwen4-35B-A3B on SYCL too. It was checked only in Unsloth's UD-Q4_K_XL (both files of the split
 GGUF) and only on an Arc B390 (Panther Lake, 64 GB). The model's draft block (MTP) guesses ahead by default, as on
-the other GPUs; `--no-draft` turns it off. A DFlash2 drafter has no SYCL code yet: `--draft-model` is ignored there,
-and the draft block guesses instead. Guesses from earlier repeats (`--lookup`) work as on the other GPUs. It writes
+the other GPUs; `--no-draft` turns it off. The DFlash2 drafter (`--draft-model` with the folder of
+`Qwen4-35B-A3B-Dflash2`) guesses instead of the draft block, as on the other GPUs. Its tree mode and the DMTP drafter
+have no SYCL code yet. Guesses from earlier repeats (`--lookup`) work as on the other GPUs. It writes
 one answer at a time: `--batch` is refused on SYCL. Build it as [above](#qwen36-35b-a3b-on-strata-poly-experimental). The
 server takes the first file of the model:
 
@@ -492,6 +493,25 @@ At temperature 0 the answers were the same tokens with and without the draft blo
 probabilities of every token (256 tokens out of a 4K prompt in UD-Q4_K_XL, UD-IQ4_XS and UD-Q2_K_XL, and of a 32K
 prompt in UD-Q4_K_XL).
 
+**With the DFlash2 drafter.** The same machine and script on 2026-12-15, UD-Q4_K_XL, 4 rounds for each setting (two
+server runs of 2 rounds, each running the draft block, then `--no-draft`, then DFlash2). Medians of 8 answers at 4K and 4 at 32K, with the lowest and
+highest. "Guesses kept" counts every answer of the row together.
+
+| Setting | Prompt | Temperature | Prompt tokens/s | First token | Answer tokens/s | Guesses kept |
+| --- | --- | --- | --- | --- | --- | --- |
+| Draft block (the default) | 4K | 0 | 1,006 (1,004 to 1,009) | 4.04 s | 37.5 (36.3 to 39.9) | 673 of 1,021 |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 0 | 988 (985 to 990) | 4.12 s | 39.3 (36.7 to 42.7) | 877 of 1,704 |
+| Draft block (the default) | 4K | 0.7 | 1,005 (1,002 to 1,007) | 4.04 s | 36.5 (34.4 to 38.6) | 687 of 981 |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 0.7 | 989 (984 to 991) | 4.11 s | 39.0 (35.8 to 41.5) | 893 of 1,752 |
+| Draft block (the default) | 32K | 0 | 793 (793 to 794) | 40.4 s | 38.0 (36.9 to 39.1) | 497 of 746 |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 0 | 783 (781 to 786) | 41.0 s | 39.0 (35.7 to 41.5) | 559 of 1,061 |
+| Draft block (the default) | 32K | 0.7 | 820 (818 to 820) | 39.1 s | 36.9 (35.4 to 38.1) | 402 of 562 |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 0.7 | 809 (809 to 810) | 39.6 s | 36.0 (34.8 to 44.6) | 516 of 1,047 |
+
+The drafter reads the prompt too, so the first token comes about 2% later. Its window is 2,048 tokens, and at 32K it
+guessed less well than at 4K. At temperature 0 its answers were the same tokens as without guesses, and so were the
+top 5 probabilities of every token (256 tokens out of a 4K and a 32K prompt).
+
 **Accuracy.** The engine's logits (`poly_logits_dump`) against llama.cpp's on the CPU for the same tokens: a
 4,096- or 32,768-token prompt, then 512 tokens of the same text fed in, 512 predictions. The loss is the mean negative
 log-likelihood of those 512 tokens; lower is better. The difference is paired over the 512 tokens, with its standard
@@ -520,11 +540,18 @@ the bits.
 | `STRATA_SYCL_MMQ_SWIGLU` | On | `=0`: the experts' gate/up product and SwiGLU are two launches |
 | `STRATA_SYCL_MMQ_PRE` | On | `=0`: the XMX expert products read their weights two blocks ahead in every format |
 | `STRATA_SYCL_GEMV_SG` | On | `=0`: one token's BF16 and F32 products on the work-group kernel |
+| `STRATA_SYCL_Q4_SPLIT_VIEW` | On | `=0`: a prompt's delta-net layers copy the two parts of their projection apart before reading them |
+| `STRATA_SYCL_Q4_IDX_BATCH` | On | `=0`: a prompt's QSA indexer scores one token and block at a time, not 8 tokens at once |
+| `STRATA_SYCL_GEMV_PICK` | On | `=0`: the BF16 and F32 products of several tokens on the work-group kernel, and of one token with fewer than 256 outputs too |
+| `STRATA_SYCL_MMVQ_SPLIT` | On | `=0`: a guess window's dense products keep all of its tokens in one work-group |
+| `STRATA_SYCL_DF2_ATTN_PAIR` | On | `=0`: the DFlash2 drafter's attention loads its keys once for each group of 4 heads, not once for 8 |
+| `STRATA_POLY_DF2_BATCH_TC` | On | `=0`: the DFlash2 drafter's products for a prompt on the vector units, not the XMX engines (other guesses, the same text) |
 | `STRATA_SYCL_Q4_GDN_CHUNK` | Off | `=1`: a prompt's delta-net layers in chunks |
 | `STRATA_SYCL_Q4_PATTN` | Off | `=1`: a prompt's QSA attention on FP16 XMX products |
 | `STRATA_SYCL_MOE_HALF` | Off | `=1`: the experts' down products write halves |
 
-**Not run.** DFlash2 on SYCL, the speed of the other Qwen4 files, other Intel GPUs, Windows, and oneAPI 2026.1.
+**Not run.** The speed of the other Qwen4 files, DFlash2 with the other Qwen4 files, other Intel GPUs, Windows, and
+oneAPI 2026.1.
 
 ## Inkling 2 Mini on `strata-poly` (experimental)
 

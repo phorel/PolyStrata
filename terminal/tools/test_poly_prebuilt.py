@@ -428,6 +428,41 @@ class FromARelease(unittest.TestCase):
         self.assertIn("git checkout v0.2.20-poly.12", text)
         self.assertIn("./setup.sh", text)
 
+    def test_404_during_update_recommends_update_command_not_plain_start(self):
+        """#797: during update_poly_engine() (`--update`), recommend `START-HERE.bat --update` / `./setup.sh --update`
+        rather than plain `START-HERE.bat`, because starting an installed model runs under acquisition.forbidden()."""
+        import urllib.error
+        latest_url = "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/"
+
+        def head_404(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+        def api_latest(req, timeout=None):
+            r = mock.MagicMock()
+            r.__enter__.return_value.read.return_value = json.dumps({"tag_name": "v0.2.20-poly.15"}).encode()
+            return r
+
+        self.eng.mkdir(exist_ok=True)
+        (self.eng / setup.POLY_EXE).write_text("old-engine")
+        (self.eng / "BUILD.json").write_text(json.dumps({"source": "release", "archs": [89], "src": "older"}))
+        cfg = {"exe": str(self.eng / setup.POLY_EXE), "gpu": 0, "args": []}
+
+        for windows, want_cmd in ((True, "START-HERE.bat --update"), (False, "./setup.sh --update")):
+            out = io.StringIO()
+            with mock.patch.object(setup, "WIN", windows), \
+                    mock.patch("sys.platform", "win32" if windows else "linux"), \
+                    mock.patch.object(setup, "is_arm64", lambda: False), \
+                    mock.patch.object(setup, "POLY_PREBUILT_URL", latest_url), \
+                    mock.patch.object(setup, "gpu_info", lambda i=None: GPU), \
+                    mock.patch("urllib.request.urlopen", head_404), \
+                    mock.patch.object(setup, "_urlopen", api_latest), \
+                    contextlib.redirect_stdout(out):
+                setup.update_poly_engine(dict(cfg))
+            text = out.getvalue()
+            self.assertIn("git checkout v0.2.20-poly.15", text)
+            self.assertIn(want_cmd, text)
+            self.assertFalse(setup._IN_POLY_UPDATE)
+
 
 def hip_release_zip(folder: Path, family="rdna3", src=SRC, archs=None, backend="hip", extra_members=()) -> Path:
     archs = list(archs if archs is not None else setup.POLY_HIP_FAMILIES[family])

@@ -21,6 +21,7 @@ on:
       - tests/**
       - terminal/tests/**
       - terminal/serve/**
+      - terminal/polystrata.py
       - terminal/strata.py
       - terminal/setup.py
       - terminal/strata_cli/**
@@ -45,6 +46,7 @@ on:
       - tests/**
       - terminal/tests/**
       - terminal/serve/**
+      - terminal/polystrata.py
       - terminal/strata.py
       - terminal/setup.py
       - terminal/strata_cli/**

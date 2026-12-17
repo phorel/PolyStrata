@@ -348,13 +348,17 @@ with tempfile.TemporaryDirectory() as tmp:
         _, err = run_cli(model, LONG, '--batch', '2', '--check-batch', '2', '--check-stagger', *opts)
         assert_check_batch(err, 12)
 
-    # 4b) --batch-mtp with BasinKV graph capture (default, without --basinkv-qsa) at 16-token block boundaries
-    #     (plen % 16 == 15): anchor selection must run before appending the speculative guess so graph capture and
-    #     eager (--no-graphs) emit identical tokens across both sequences and match their solo runs.
+    # 4b) --batch-mtp with BasinKV graph capture and eager (--no-graphs) at 16-token block and resident boundaries
+    #     (plen % 16 == 15): anchor selection must isolate the sparse working set from the speculative guess row
+    #     (including rotated blocks) so graph capture and eager emit identical tokens and match their solo runs.
     for plen, max_new, extra in (
         (303, 12, ('--basinkv-kv-quant', 'int8')),
         (287, 30, ('--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4', '--basinkv-cap', '2')),
         (287, 30, ('--basinkv-kv-quant', 'wht_int4', '--basinkv-cap', '2')),
+        (255, 20, ('--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4', '--basinkv-hot-quant', 'q8_0',
+                   '--basinkv-cap', '2')),
+        (287, 20, ('--basinkv-qsa', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4',
+                   '--basinkv-hot-quant', 'q8_0', '--basinkv-cap', '2')),
     ):
         p0 = [((i * 19 + 7) % 240) + 1 for i in range(plen)]
         p1 = [((i * 17 + 3) % 240) + 1 for i in range(plen)]

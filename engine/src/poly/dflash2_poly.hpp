@@ -116,7 +116,7 @@ public:
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
     /// allocating a duplicate 151.6 MiB table when shared across drafters.
     void set_shared_screen_table(const void* tbl);
@@ -200,7 +200,7 @@ public:
     }
 #endif
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     /// Opt-in STRATA_POLY_MEGA_GRAPH=1 API: device metadata already written on GPU by verify-tail kernel;
     /// waits on `verify_ev` + any in-flight early commit on `stream()` and launches the captured mega draft graph
     /// with zero host round-trip. Call `draft_finish()` (or `draft_discard_inflight()`) afterwards.
@@ -243,7 +243,7 @@ public:
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
     bool codebook_q4() const;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     bool head_screen() const;
 #else
     bool head_screen() const { return false; }

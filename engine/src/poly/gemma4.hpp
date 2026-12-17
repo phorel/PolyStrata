@@ -50,6 +50,7 @@ protected:
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
+    void save_extra_only(uint8_t* dst) override;
     void load_drafter() override;
     void draft_step(int32_t token, int i) override;
     int head_key(int il, int n) const override;
@@ -57,6 +58,7 @@ protected:
 
 private:
     void mlp(const Layer& L, int il, int n, float* out);
+    void save_ring(int il, int64_t pos, uint8_t* rings);
 
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {

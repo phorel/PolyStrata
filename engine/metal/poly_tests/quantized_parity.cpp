@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #include "mmq.hpp"
 #include "draft_head_q4.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
@@ -99,6 +100,17 @@ int main(){
                 ref[ids[r]*stride+o]=sum;
             }
             bad+=compare(got,ref,units_used?"compact empty/nonzero/stride, matrix units":"compact empty/nonzero/stride",1e-4f);
+            if (units_used) {
+                for (int mode : {0, 1}) {
+                    p::metal_detail::set_mm_16x32_mode(mode);
+                    ck(g::memset_async(out.ptr, 0, rows2 * stride * 4, stream));
+                    mmq.mul(dw.ptr, type, no2, ni2, wb, 2, qx.ptr, bd.as<int32_t>(), id.as<int32_t>(),
+                            rows2, 4, out.as(), stride, stream);
+                    ck(g::stream_synchronize(stream));
+                    bad += compare(out.read(rows2 * stride), ref, mode ? "16x32" : "16x64", 1e-4f);
+                }
+                p::metal_detail::set_mm_16x32_mode(-1);
+            }
             if(!units_used){if(!optimized)old=got;else bad+=compare(got,old,"compact against plain",0);}
         }
     }
@@ -189,6 +201,16 @@ int main(){
             }
             char label[64];std::snprintf(label,sizeof label,"gemm_bf16 %d outputs",no6);
             bad+=compare(out.read(size_t(rows6)*no6),ref,label,1e-2f);
+            if (no6 == 256) {
+                // Reuse the FP16 input and exercise topology-based tiling on older GPUs too.
+                p::metal_detail::set_gemm_auto_tile_mode(1, true);
+                ck(g::memset_async(out.ptr, 0, ref.size() * sizeof(float), stream));
+                if (!p::gemm_bf16(dw.as<uint16_t>(), nullptr, xh.ptr, nullptr, 0, out.as(),
+                                  ni6, no6, no6, rows6, stream)) ++bad;
+                ck(g::stream_synchronize(stream));
+                bad += compare(out.read(ref.size()), ref, "gemm_bf16 auto tile, shared X", 1e-2f);
+                p::metal_detail::set_gemm_auto_tile_mode(-1);
+            }
         }
     }
     // Fused half-output activations (situ_half_rows, swiglu_clamp_half_rows, geglu_half_rows)
@@ -1001,15 +1023,21 @@ int main(){
             return mism;
         };
 
-        const char* iq3s_env = std::getenv("STRATA_METAL_IQ3S_K1");
-        const bool want_iq3s = iq3s_env && std::string(iq3s_env) == "1";
-        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_iq3s ||
-            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_iq3s) {
-            std::printf("FAIL: STRATA_METAL_IQ3S_K1 opt-in gate mismatch (want=%d)\n", want_iq3s);
-            ++bad;
-        }
         g::DeviceProp dp{};
         const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
+        const bool autotune = p::metal_detail::metal_autotune_enabled();
+        const int iq3s_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
+        const bool want_iq3s_k1 = (iq3s_env >= 0) ? (iq3s_env != 0) : autotune;
+        const int iq3_mma_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3_MMA");
+        const bool want_iq3_mma = is_a10 && ((iq3_mma_env >= 0) ? (iq3_mma_env != 0) : autotune);
+        const bool want_t21 = want_iq3_mma || want_iq3s_k1;
+        const bool want_t16 = want_iq3s_k1;
+        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_t21 ||
+            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_t16) {
+            std::printf("FAIL: STRATA_METAL_IQ3S_K1/IQ3_MMA gate mismatch (want_t21=%d want_t16=%d)\n",
+                        int(want_t21), int(want_t16));
+            ++bad;
+        }
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
         const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
@@ -1020,7 +1048,8 @@ int main(){
         }
         std::vector<int> ftypes = {12, 17, 18, 22, 40};
         if (want_q568) { ftypes.push_back(13); ftypes.push_back(14); ftypes.push_back(8); }
-        if (want_iq3s) { ftypes.push_back(21); ftypes.push_back(16); }
+        if (want_t21) ftypes.push_back(21);
+        if (want_t16) ftypes.push_back(16);
         for (int ftype : ftypes) {
             auto ft = ggml_type(ftype);
             ggml_quantize_init(ft);
@@ -1360,8 +1389,7 @@ int main(){
         g::metal::set_optimize(true);
         p::metal_detail::allow_mm_rows(false);
 
-        const char* dedup256_env = std::getenv("STRATA_METAL_DEDUP_256");
-        const bool dedup256_on = dedup256_env && std::string(dedup256_env) == "1";
+        const bool dedup256_on = p::metal_detail::metal_dedup_max_count() >= 256;
 
         // (1) MmvqIdsGroup count = 128 and 256 (when STRATA_METAL_DEDUP_256=1)
         if (dedup256_on) {
@@ -1816,6 +1844,269 @@ int main(){
         for(size_t r=0;r<in.size();++r)
             if(got[r].token!=want[r] || got[r].prob!=in[r].prob){std::printf("likeliest_remap_ids row %zu: %d\n",r,got[r].token);++bad;}
     }
+
+    // Indexed poly_mm_idx (from != nullptr) parity across TM=16 (rows<=16), TM=32 (rows=24), and TM=64 (rows=40)
+    // on representative quantized weight formats (q4_K, q8_0, iq2_xs, iq3_xxs).
+    {
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(true);
+        const int ini = 256, ino = 70, n_exp = 2, n_tok = 64;
+        if (p::metal_detail::mm_rows(ini)) {
+            auto ix = values(size_t(n_tok) * ini, 0.7f);
+            auto iwf = values(size_t(n_exp) * ino * ini, 0.5f);
+            std::vector<float> iimp(ini, 1.0f);
+            Buffer dix(ix), iqx(p::Mmq::q8_bytes(n_tok, ini));
+            p::Mmq::quantize(dix.as(), nullptr, iqx.ptr, 8, ini, ini, n_tok, stream);
+            ck(g::stream_synchronize(stream));
+            auto ix_in = mmq_rows(iqx, ix, ini, n_tok);
+            for (int type : {12, 8, 17, 18, 21}) {   // q4_K, q8_0, iq2_xs, iq3_xxs, iq3_s
+                auto ty = ggml_type(type);
+                ggml_quantize_init(ty);
+                const size_t wb = k::native_mmvq_weight_bytes(type, ini, ino);
+                std::vector<uint8_t> packed(wb * n_exp);
+                ggml_quantize_chunk(ty, iwf.data(), packed.data(), 0, n_exp * ino, ini, iimp.data());
+                std::vector<float> dwf(iwf.size());
+                ggml_get_type_traits(ty)->to_float(packed.data(), dwf.data(), dwf.size());
+                Buffer dw(packed.size());
+                dw.put(packed.data(), packed.size());
+                for (int max_r : {1, 7, 16, 24, 40}) {
+                    const int r_e0 = max_r;
+                    const int r_e1 = std::max(1, max_r - 3);
+                    const int total_routed = r_e0 + r_e1;
+                    std::vector<int32_t> bounds = {0, r_e0, total_routed};
+                    std::vector<int32_t> from(static_cast<size_t>(total_routed));
+                    std::vector<int32_t> ids(static_cast<size_t>(total_routed));
+                    for (int r = 0; r < total_routed; ++r) {
+                        from[size_t(r)] = (r * 13 + 5) % n_tok;
+                        ids[size_t(r)] = (total_routed - 1 - r);
+                    }
+                    Buffer db(bounds.size() * 4), df(from.size() * 4), di(ids.size() * 4);
+                    Buffer dy(size_t(total_routed) * ino * 4);
+                    db.put(bounds.data(), bounds.size() * 4);
+                    df.put(from.data(), from.size() * 4);
+                    di.put(ids.data(), ids.size() * 4);
+                    ck(g::memset_async(dy.ptr, 0, size_t(total_routed) * ino * 4, stream));
+                    p::Mmq mmq;
+                    mmq.mul(dw.ptr, type, ino, ini, wb, n_exp, iqx.ptr, db.as<int32_t>(), di.as<int32_t>(),
+                            n_tok, max_r, dy.as(), ino, stream, df.as<int32_t>());
+                    ck(g::stream_synchronize(stream));
+                    std::vector<float> ref(size_t(total_routed) * ino, 0.0f);
+                    for (int r = 0; r < total_routed; ++r) {
+                        const int e = r < r_e0 ? 0 : 1;
+                        const int src = from[size_t(r)];
+                        const int dst = ids[size_t(r)];
+                        for (int o = 0; o < ino; ++o) {
+                            double sum = 0.0;
+                            for (int i = 0; i < ini; ++i) {
+                                const float wv = float(_Float16(dwf[(size_t(e) * ino + o) * ini + i]));
+                                sum += double(wv) * double(ix_in[size_t(src) * ini + i]);
+                            }
+                            ref[size_t(dst) * ino + o] = float(sum);
+                        }
+                    }
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "poly_mm_idx %s max_r=%d", ggml_type_name(ty), max_r);
+                    bad += compare(dy.read(ref.size()), ref, lbl, 1e-4f);
+                }
+            }
+        }
+    }
+
+    // Layer-local bounded dense FP16 DqCache (STRATA_METAL_DQ_CACHE=1): HIT skips poly_dq, pause/resume/begin_layer
+    // WAR reuse across layers, and invalid env fail-fast.
+    if (p::metal_detail::mm_rows(256)) {
+        struct EnvRestore {
+            const char* name;
+            std::string prev;
+            bool had;
+            explicit EnvRestore(const char* n) : name(n), had(std::getenv(n) != nullptr) {
+                if (had) prev = std::getenv(n);
+            }
+            ~EnvRestore() {
+                if (had) setenv(name, prev.c_str(), 1);
+                else unsetenv(name);
+            }
+        } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB"), r_i8("STRATA_METAL_DQ_CACHE_I8");
+
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(true);
+
+        // Fail-fast on invalid env values
+        setenv("STRATA_METAL_DQ_CACHE", "maybe", 1);
+        bool threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE did not throw\n"); ++bad; }
+        setenv("STRATA_METAL_DQ_CACHE", "1", 1);
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "-4", 1);
+        threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_MIB did not throw\n"); ++bad; }
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        setenv("STRATA_METAL_DQ_CACHE_I8", "maybe", 1);
+        threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_I8 did not throw\n"); ++bad; }
+        unsetenv("STRATA_METAL_DQ_CACHE_I8");
+
+        setenv("STRATA_METAL_DQ_CACHE", "1", 1);
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        p::dq_cache_validate_env();
+
+        const int cni = 256, cno = 512, crows = 128;
+        auto cw1f = values(size_t(cno) * cni, 0.4f);
+        auto cw2f = values(size_t(cno) * cni, 0.6f);
+        auto cx1 = values(size_t(crows) * cni, 0.5f);
+        auto cx2 = values(size_t(crows) * cni, 0.8f);
+        std::vector<float> cimp(cni, 1.0f);
+        const size_t cwb = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, cni, cno);
+        std::vector<uint8_t> cp1(cwb), cp2(cwb);
+        ggml_quantize_init(GGML_TYPE_Q8_0);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, cw1f.data(), cp1.data(), 0, cno, cni, cimp.data());
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, cw2f.data(), cp2.data(), 0, cno, cni, cimp.data());
+        Buffer dw1(cwb), dw2(cwb), dx1(cx1), dx2(cx2);
+        dw1.put(cp1.data(), cwb);
+        dw2.put(cp2.data(), cwb);
+        Buffer qx1(p::Mmq::q8_bytes(crows, cni)), qx2(p::Mmq::q8_bytes(crows, cni));
+        p::Mmq::quantize(dx1.as(), nullptr, qx1.ptr, GGML_TYPE_Q8_0, cni, cni, crows, stream);
+        p::Mmq::quantize(dx2.as(), nullptr, qx2.ptr, GGML_TYPE_Q8_0, cni, cni, crows, stream);
+
+        p::Mmq mmq;
+        Buffer ref1(size_t(crows) * cno * 4), ref2(size_t(crows) * cno * 4), ref3(size_t(crows) * cno * 4);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, ref1.as(), cno, stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, ref2.as(), cno, stream);
+        mmq.mul(dw2.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, ref3.as(), cno, stream);
+        ck(g::stream_synchronize(stream));
+
+        // Verify --no-metal-optimize skips DqCache arena allocation completely
+        g::metal::set_optimize(false);
+        p::dq_cache_begin_layer(stream);
+        auto st_noopt = p::metal_detail::dq_cache_stats();
+        if (st_noopt.active || st_noopt.arena_bytes != 0) {
+            std::printf("FAIL: dq_cache allocated under optimize=false active=%d arena_bytes=%zu\n",
+                        int(st_noopt.active), st_noopt.arena_bytes);
+            ++bad;
+        }
+        g::metal::set_optimize(true);
+
+        p::metal_detail::dq_cache_reset_stats();
+        p::dq_cache_begin_layer(stream);
+        Buffer y1(size_t(crows) * cno * 4), y2(size_t(crows) * cno * 4), y_pause(size_t(crows) * cno * 4);
+        Buffer y_resume(size_t(crows) * cno * 4), y_next_layer(size_t(crows) * cno * 4);
+        Buffer y_other_stream(size_t(crows) * cno * 4);
+
+        // Layer 0 pack 0 (MISS) + pack 1 (HIT)
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y1.as(), cno, stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, y2.as(), cno, stream);
+        auto st1 = p::metal_detail::dq_cache_stats();
+        if (!st1.i8_enabled) {
+            std::printf("FAIL: dq_cache INT8 format support defaults off\n");
+            ++bad;
+        }
+        if (st1.misses != 1 || st1.hits != 1) {
+            std::printf("FAIL: dq_cache expected misses=1 hits=1, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st1.misses, (unsigned long long) st1.hits);
+            ++bad;
+        }
+        // Cross-stream isolation: a different stream must NOT hit/steal/pause/free the owner's active cache.
+        {
+            g::Stream stream2 = nullptr;
+            ck(g::stream_create(&stream2));
+            p::dq_cache_begin_layer(stream2);
+            p::dq_cache_pause(stream2);
+            p::dq_cache_free(stream2);
+            mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows,
+                    y_other_stream.as(), cno, stream2);
+            ck(g::stream_synchronize(stream2));
+            ck(g::stream_destroy(stream2));
+            auto st_other = p::metal_detail::dq_cache_stats();
+            if (st_other.misses != 1 || st_other.hits != 1 || !st_other.active || st_other.arena_bytes == 0) {
+                std::printf("FAIL: dq_cache cross-stream isolation broken misses=%llu hits=%llu active=%d arena=%zu\n",
+                            (unsigned long long) st_other.misses, (unsigned long long) st_other.hits,
+                            int(st_other.active), st_other.arena_bytes);
+                ++bad;
+            }
+        }
+        // Pause (Phase B MoE): must not hit or miss
+        p::dq_cache_pause(stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y_pause.as(), cno, stream);
+        auto st2 = p::metal_detail::dq_cache_stats();
+        if (st2.misses != 1 || st2.hits != 1 || st2.active) {
+            std::printf("FAIL: dq_cache pause mismatch misses=%llu hits=%llu active=%d\n",
+                        (unsigned long long) st2.misses, (unsigned long long) st2.hits, int(st2.active));
+            ++bad;
+        }
+        // Resume: must HIT existing entry
+        p::dq_cache_resume(stream);
+        mmq.mul(dw1.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx2.ptr, nullptr, nullptr, crows, crows, y_resume.as(), cno, stream);
+        auto st3 = p::metal_detail::dq_cache_stats();
+        if (st3.misses != 1 || st3.hits != 2) {
+            std::printf("FAIL: dq_cache resume expected misses=1 hits=2, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st3.misses, (unsigned long long) st3.hits);
+            ++bad;
+        }
+        // Layer 1 (cursor resets to 0 on same arena without stream sync -> WAR hazard on arena[0..])
+        p::dq_cache_begin_layer(stream);
+        mmq.mul(dw2.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, y_next_layer.as(), cno, stream);
+        auto st4 = p::metal_detail::dq_cache_stats();
+        if (st4.misses != 2 || st4.hits != 2) {
+            std::printf("FAIL: dq_cache layer1 expected misses=2 hits=2, got misses=%llu hits=%llu\n",
+                        (unsigned long long) st4.misses, (unsigned long long) st4.hits);
+            ++bad;
+        }
+        ck(g::stream_synchronize(stream));
+        bad += compare(y1.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache layer0 miss", 1e-5f);
+        bad += compare(y2.read(size_t(crows) * cno), ref2.read(size_t(crows) * cno), "dq_cache layer0 hit", 1e-5f);
+        bad += compare(y_other_stream.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache other stream", 1e-5f);
+        bad += compare(y_pause.read(size_t(crows) * cno), ref1.read(size_t(crows) * cno), "dq_cache paused", 1e-5f);
+        bad += compare(y_resume.read(size_t(crows) * cno), ref2.read(size_t(crows) * cno), "dq_cache resumed hit", 1e-5f);
+        bad += compare(y_next_layer.read(size_t(crows) * cno), ref3.read(size_t(crows) * cno), "dq_cache layer1 reuse", 1e-5f);
+
+        p::dq_cache_end_read(stream);
+        p::dq_cache_free(stream);
+        auto st5 = p::metal_detail::dq_cache_stats();
+        if (st5.active || st5.arena_bytes != 0) {
+            std::printf("FAIL: dq_cache_free left active=%d arena_bytes=%zu\n", int(st5.active), st5.arena_bytes);
+            ++bad;
+        }
+        setenv("STRATA_METAL_DQ_CACHE_I8", "0", 1);
+        p::dq_cache_begin_layer(stream);
+        if (p::metal_detail::dq_cache_stats().i8_enabled) {
+            std::printf("FAIL: dq_cache ignored INT8 format opt-out\n");
+            ++bad;
+        }
+        p::dq_cache_end_read(stream);
+        p::dq_cache_free(stream);
+        // Check power-of-two growth without forcing a full 64 MiB allocation on small Macs.
+        const size_t mib = size_t(1) << 20;
+        const size_t cap = p::metal_detail::dq_store_cap_bytes();
+        const size_t retired = p::metal_detail::dq_store_retired_bytes();
+        if (!cap || (cap & (cap - 1)) || cap < mib || cap > 64 * mib || retired >= cap ||
+            p::metal_detail::dq_store_ensure(64 * mib + 1) != nullptr ||
+            (cap < 8 * mib && (!p::metal_detail::dq_store_ensure(cap + 1) ||
+                              p::metal_detail::dq_store_cap_bytes() != 2 * cap ||
+                              p::metal_detail::dq_store_retired_bytes() != retired + cap))) {
+            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu\n", cap, retired);
+            ++bad;
+        }
+        // Verify 8-12 GB Mac tier defaults LayerDqCache arena to 64 MiB (instead of 96/128 MiB)
+        {
+            unsetenv("STRATA_METAL_DQ_CACHE_MIB");
+            auto fake_8gb = p::metal_detail::hw_topo();
+            fake_8gb.host_ram_bytes = uint64_t(8) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&fake_8gb);
+            p::dq_cache_begin_layer(stream);
+            auto st_8gb = p::metal_detail::dq_cache_stats();
+            if (!st_8gb.active || st_8gb.arena_bytes != (size_t(64) << 20)) {
+                std::printf("FAIL: 8GB dq_cache default expected 64 MiB, got active=%d arena_bytes=%zu\n",
+                            int(st_8gb.active), st_8gb.arena_bytes);
+                ++bad;
+            }
+            p::dq_cache_end_read(stream);
+            p::dq_cache_free(stream);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+    }
+
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

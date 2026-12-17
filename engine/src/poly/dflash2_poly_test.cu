@@ -12,6 +12,9 @@
 #include "gguf_types.hpp"
 
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -795,6 +798,172 @@ bool run_synthetic_suite() {
                 cudaFree(d_taps);
                 return false;
             }
+            // Verify multi-column batched context() (n=100 > 64, non-multiple of 64) under Q8_0 matches CPU ref
+            {
+#if defined(STRATA_GPU_METAL)
+                const bool prev_opt = strata::gpu::metal::optimize();
+                strata::gpu::metal::set_optimize(true);
+                struct OptGuard {
+                    bool prev;
+                    ~OptGuard() { strata::gpu::metal::set_optimize(prev); }
+                } opt_guard{prev_opt};
+#endif
+                const int n_big = 100;
+                std::vector<float> big_taps((size_t) n_big * TAP_N);
+                for (float& x : big_taps) x = rng.uniform(-0.35f, 0.35f);
+                std::vector<float> big_ref_fn, big_ref_p;
+                std::vector<int32_t> big_ref_tok;
+                ref.run(big_taps, n_big, anchor, big_ref_fn, big_ref_tok, big_ref_p);
+
+                float* d_big_taps = nullptr;
+                cudaMalloc(&d_big_taps, big_taps.size() * sizeof(float));
+                cudaMemcpy(d_big_taps, big_taps.data(), big_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                DFlash2Drafter df_ctx;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kQ8_0;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = ref.V;
+                int32_t bt[7] = {};
+                float bp[7] = {};
+                std::vector<float> big_gpu_fn;
+                const bool ok_ctx = df_ctx.load(tmpdir.string(), 0, err, opt) &&
+                                    df_ctx.bind_device_embed(d_emb, 0u, ref.V, err) &&
+                                    df_ctx.bind_head(d_head, 0u, ref.V, {}, err) &&
+                                    df_ctx.context(d_big_taps, n_big, 0, err) &&
+                                    df_ctx.draft(nullptr, 0, n_big, anchor, bt, bp, err) &&
+                                    df_ctx.debug_final_hidden(big_gpu_fn, err);
+                cudaFree(d_big_taps);
+                if (!ok_ctx) {
+                    std::fprintf(stderr, "FAIL batched_ctx_q8_0(n=%d): %s\n", n_big, err.c_str());
+                    cudaFree(d_phead);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                double mse = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < big_ref_fn.size(); ++i) {
+                    const double a = big_gpu_fn[i], b = big_ref_fn[i];
+                    mse += (a - b) * (a - b);
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                }
+                const double rmse = std::sqrt(mse / (double) big_ref_fn.size());
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                std::fprintf(stderr, "[PASS] batched_ctx_q8_0(n=%d): cos=%.6f rmse=%.6f\n", n_big, cos_sim, rmse);
+                if (rmse > 5e-2 || cos_sim < 0.995) {
+                    std::fprintf(stderr, "FAIL batched_ctx_q8_0(n=%d): cos=%.6f rmse=%.6f\n", n_big, cos_sim, rmse);
+                    cudaFree(d_phead);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+            }
+#if defined(STRATA_GPU_METAL)
+            // Verify Metal zero-copy indexed quantized head (Q8_0 + curated draft_vocab): 7/7 high-ID match & 0 head copy VRAM
+            {
+                const bool prev_opt = strata::gpu::metal::optimize();
+                strata::gpu::metal::set_optimize(true);
+                struct OptGuard {
+                    bool prev;
+                    ~OptGuard() { strata::gpu::metal::set_optimize(prev); }
+                } opt_guard{prev_opt};
+                auto f32_to_f16 = [](float f) -> uint16_t {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &f, 4);
+                    const uint32_t s = (u >> 16) & 0x8000u;
+                    int e = (int) ((u >> 23) & 0xffu) - 127 + 15;
+                    uint32_t m = u & 0x7fffffu;
+                    if (e <= 0) return (uint16_t) s;
+                    if (e >= 31) return (uint16_t) (s | 0x7c00u);
+                    return (uint16_t) (s | ((uint32_t) e << 10) | ((m + 0x1000u) >> 13));
+                };
+                const size_t nblk_row = (size_t) N / 32u;
+                std::vector<uint8_t> q8_head((size_t) ref.V * nblk_row * 34u, 0u);
+                for (int r = 0; r < ref.V; ++r) {
+                    const float* src = planted_head.data() + (size_t) r * (size_t) N;
+                    uint8_t* dst = q8_head.data() + (size_t) r * nblk_row * 34u;
+                    for (size_t b = 0; b < nblk_row; ++b) {
+                        float amax = 0.0f;
+                        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32u + (size_t) j]));
+                        const float d = amax / 127.0f;
+                        const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+                        const uint16_t dh = f32_to_f16(d);
+                        std::memcpy(dst + b * 34u, &dh, 2);
+                        int8_t* qs = reinterpret_cast<int8_t*>(dst + b * 34u + 2u);
+                        for (int j = 0; j < 32; ++j) {
+                            const int q = (int) std::lrintf(src[b * 32u + (size_t) j] * inv);
+                            qs[j] = (int8_t) std::max(-127, std::min(127, q));
+                        }
+                    }
+                }
+                void* d_q8_head = nullptr;
+                cudaMalloc(&d_q8_head, q8_head.size());
+                cudaMemcpy(d_q8_head, q8_head.data(), q8_head.size(), cudaMemcpyHostToDevice);
+
+                DFlash2Drafter df_idx;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = ref.V;
+                int32_t gt[7] = {}, ngt[7] = {};
+                float gp[7] = {}, ngp[7] = {};
+                bool ok_idx = df_idx.load(tmpdir.string(), 0, err, opt) &&
+                              df_idx.bind_device_embed(d_emb, 0u, ref.V, err) &&
+                              df_idx.bind_head(d_q8_head, 8u, ref.V, curated, err) &&
+                              df_idx.context(d_taps, n_pre, 0, err);
+                const uint64_t vram_q8_idx = df_idx.vram_bytes();
+                if (ok_idx) {
+                    cudaMemcpy(df_idx.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                               cudaMemcpyHostToDevice);
+                    ok_idx = df_idx.draft(df_idx.landing(), n_new, n_pre, anchor, gt, gp, err);
+                }
+                if (ok_idx) {
+                    df_idx.reset();
+                    df_idx.set_graphs_enabled(false);
+                    ok_idx = df_idx.context(d_taps, n_pre, 0, err) &&
+                             df_idx.draft(df_idx.landing(), n_new, n_pre, anchor, ngt, ngp, err);
+                }
+                cudaFree(d_q8_head);
+                if (!ok_idx) {
+                    std::fprintf(stderr, "FAIL curated_vocab_q8_indexed: %s\n", err.c_str());
+                    cudaFree(d_phead);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                for (int i = 0; i < 7; ++i) {
+                    if (gt[i] != planted_hi[(size_t) i] || gt[i] != ngt[i]) {
+                        std::fprintf(stderr, "FAIL curated_vocab_q8_indexed pos %d: got=%d ng=%d want=%d\n",
+                                     i, gt[i], ngt[i], planted_hi[(size_t) i]);
+                        cudaFree(d_phead);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+                if (!(vram_q8_idx < vram_native)) {
+                    std::fprintf(stderr, "FAIL: expected zero-copy Q8 indexed VRAM (%llu) < F32 gather VRAM (%llu)\n",
+                                 (unsigned long long) vram_q8_idx, (unsigned long long) vram_native);
+                    cudaFree(d_phead);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr, "[PASS] curated_vocab_q8_indexed: 7/7 high-ID tokens matched, graph==non-graph, zero-copy vram=%.2f MiB (vs F32 gather %.2f MiB)\n",
+                             (double) vram_q8_idx / 1048576.0, (double) vram_native / 1048576.0);
+            }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             uint64_t vram_q4 = 0;
             if (!check_curated_arm(true, "curated_vocab_head_q4", vram_q4)) {
@@ -1578,7 +1747,7 @@ int run_real_mode(const std::string& model_dir, const std::string& gguf_path, co
 
 int main(int argc, char** argv) {
     std::string model_dir, gguf_path, parity_path, quant_str = "all", draft_vocab_file;
-    bool cb_q4 = false, head_q4 = false;
+    bool cb_q4 = false, head_q4 = false, metal_optimize = false;
     int draft_vocab = 0, ctx_len = 512, n_new = 4, iters = 200, target_n_layer = 40;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1595,6 +1764,7 @@ int main(int argc, char** argv) {
         else if (a == "--quant") quant_str = next();
         else if (a == "--cb-q4") cb_q4 = true;
         else if (a == "--head-q4") head_q4 = true;
+        else if (a == "--metal-optimize") metal_optimize = true;
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());
         else if (a == "--draft-vocab-file") draft_vocab_file = next();
         else if (a == "--ctx-len") ctx_len = std::atoi(next().c_str());
@@ -1612,6 +1782,13 @@ int main(int argc, char** argv) {
         if (ok) std::fprintf(stderr, "poly_dflash2_test: ALL SYNTHETIC TESTS PASSED\n");
         return ok ? 0 : 1;
     }
+#if defined(STRATA_GPU_METAL)
+    if (metal_optimize) {
+        strata::gpu::metal::set_optimize(true);
+    }
+#else
+    (void) metal_optimize;
+#endif
     return run_real_mode(model_dir, gguf_path, parity_path, quant_str, cb_q4, head_q4, draft_vocab, draft_vocab_file,
                          ctx_len, n_new, iters, target_n_layer);
 }

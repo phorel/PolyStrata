@@ -594,11 +594,7 @@ inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, i
         for (int j = 0; j < MAX_COLS; ++j)
             if (j < cols) acc[j] += F::dot(wv, x + size_t(j) * x_col_blocks + size_t(b) * XB);
     }
-    for (int j = 0; j < MAX_COLS; ++j)
-        if (j < cols) {
-            const float sum = warp_sum(acc[j]);
-            if (lane == 0) y[size_t(j) * n_out + row] = sum;
-        }
+    warp_sums_store(acc, cols, [&](int j, float sum) { y[size_t(j) * n_out + row] = sum; });   // warp_sum()'s bits
 }
 
 // A launch of groups_x x groups_y work-groups of ROWS sub-groups.  The formats that look codes up in a table (IQ3_XXS's
@@ -651,17 +647,22 @@ inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, 
     }
 #pragma unroll
     for (int r = 0; r < RPS; ++r)
-#pragma unroll
-        for (int j = 0; j < MAX_COLS; ++j)
-            if (j < cols) {
-                const float sum = warp_sum(acc[r][j]);
-                if (lane == 0) y[size_t(j) * n_out + r0 + r] = sum;
-            }
+        warp_sums_store(acc[r], cols, [&](int j, float sum) { y[size_t(j) * n_out + r0 + r] = sum; });   // warp_sum()'s bits
 }
 
 // Rows a sub-group of a product of rows longer than 1024 takes at once (rows_dot), 0 for rows_per_sg()'s loop.  On an
 // Arc B390 (Q8_0, Inkling 2 Mini's shapes): 2 rows for 1024 rows (2304 x 1024: 32.6 -> 27.5 us, 8 columns 43.5 ->
 // 31.6), 4 for 6 columns or more of 2048 rows or more (2304 x 3072, 8 columns: 95.8 -> 85.2 us), else 1.
+// Columns a sub-group takes when launch() splits them (0: no split).  STRATA_SYCL_MMVQ_SPLIT=0 turns it off.
+inline int split_cols(int n_in, int n_out, int cols) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_MMVQ_SPLIT"); return !(e && e[0] == '0'); }();
+    if (!on || cols < 2) return 0;
+    // on an Arc B390, Q8_0 (cache-cold weights): 8192 x 260 at 3 / 4 columns 30.7 / 34.4 -> 27.4 / 29.4 us; 256 x 8192 at
+    // 6 / 8 columns 56.6 / 58.6 -> 44.9 / 50.7 us.  2048 x 512 is slower split (14.7 -> 16.8 us at 4 columns).
+    if (n_in >= 4096 && n_out <= 512) return cols <= 4 ? 2 : 4;
+    if (n_in <= 1024 && cols > 4) return 4;
+    return 0;
+}
 inline int dense_rows(int n_in, int n_out, int cols) {
     if (n_in <= 1024) return 0;
     if (n_out > 512 && n_out <= 1024 && n_out % 2 == 0) return 2;
@@ -674,6 +675,20 @@ template <int TYPE> void launch(const void* w, const void* x, float* y, int n_in
     const auto* xb = static_cast<const block_q8_1*>(x);
     const size_t xcb = size_t(n_in / 32);
     Q qq = q(stream);
+    // Few rows of many inputs (n_out <= 512: 260 x 8192 HC down-injects, 2 columns or more), or short rows of more than 4
+    // columns: the columns split over sub-groups, `cpg` each, the work-groups' second index the column group.  A column's
+    // sums are row_dot()'s whatever columns share its sub-group (the same blocks, lanes and order), so the same bits; the
+    // matrix is read once a column group (from the cache after the first).
+    if (const int cpg = split_cols(n_in, n_out, cols)) {
+        const int ncg = (cols + cpg - 1) / cpg, rps = rows_per_sg(n_in), per_wg = ROWS * rps;
+        run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, ncg, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+            const int c0 = int(it.get_group(1)) * cpg, cc = sycl::min(cpg, cols - c0);
+            const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
+            for (int row = r0; row < r0 + rps && row < n_out; ++row)
+                row_dot<TYPE>(wb, xb + size_t(c0) * xcb, y + size_t(c0) * n_out, n_in, n_out, cc, row, xcb, tab);
+        });
+        return;
+    }
     if (const int dr = dense_rows(n_in, n_out, cols)) {
         auto go = [&](auto rc) {
             constexpr int RPS = decltype(rc)::value, per_wg = ROWS * RPS;

@@ -130,6 +130,10 @@ int test_planar_mmvq_and_many_parity(g::Stream stream) {
         {"wk_wv_shgu",  2048,  1024},
         {"beta_alpha",  2048,    64},
         {"hc_down_inj", 8192,   260},
+        // Output counts around the 10-core planar NR4 threshold (640).
+        {"below_nr4",    512,   639},
+        {"at_nr4",       512,   640},
+        {"above_nr4",    512,   641},
         {"odd_no",       512,   257},
     };
     const int row_counts[] = {1, 2, 3, 4, 5, 8};

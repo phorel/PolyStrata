@@ -13,6 +13,7 @@
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
@@ -57,7 +58,7 @@ protected:
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     void curated_head(float* logits, int rows);
 #endif
     void load_block_drafter() override;
@@ -73,15 +74,15 @@ protected:
     bool can_draft_extend() const override;
     int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
     bool is_dmtp_active() const override { return dmtp_ != nullptr; }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
     void clear_fused_draft() override;
 #endif
-#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+#if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet (its kernels have no SYCL code)
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
@@ -106,11 +107,13 @@ protected:
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
     bool can_direct_bell(int n) const override;
+    void on_before_direct_bell(const int* seqs, int n, int tokens_per_seq = 2) override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
     void on_whole_window_graph_launch() override;
     void on_loaded() override;
+    size_t shrink_arch_host_ram(size_t target_bytes) override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -201,12 +204,17 @@ protected:
     size_t cow_prefix_bytes(uint64_t id) const override;
     void release_cow_prefix(uint64_t id) override;
     void reserve_cold(const int* seqs, const int* tokens, int n) override;
+    bool supports_moe_agg() const override { return true; }
+    int agg_tail_state_floats() const override { return hc_; }
+    float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
     void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) override;
 #if !defined(STRATA_GPU_METAL)
     void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) override;
+#else
+    void metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) override;
 #endif
     int next_layer(int il) override;
     int current_pass() const override { return pass_; }
@@ -506,6 +514,7 @@ private:
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
     void stop_ple_warmer();
+    size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
@@ -513,7 +522,8 @@ private:
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
-    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1);
+    bool attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out);
+    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1, bool idx_q_ready = false);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
@@ -632,8 +642,7 @@ private:
     bool gr_deferred_moe_combine_ = false;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
-    std::atomic<bool> ple_warm_stop_{false};
-    std::thread ple_warmer_;
+    PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
@@ -767,6 +776,10 @@ private:
     // planes live inside BasinKvPool so background selection across layers never aliases)
     float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
     int basin_bscore_blocks_ = 0;
+    float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] opt-in QSA-sparse BasinKV prefill probes
+    float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] opt-in QSA-sparse BasinKV prefill scores
+    int32_t* basin_qsa_sel_blks_ = nullptr;    ///< [basin_stage_rows_ / block_size] selected past block IDs (device)
+    int basin_qsa_max_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
@@ -864,7 +877,6 @@ private:
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
 #endif
-#if !defined(STRATA_GPU_SYCL)
     bool ro_verify_en_ = true;
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
@@ -872,6 +884,7 @@ private:
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
     float* ple_ro_in_ = nullptr;
+#if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet
     bool tree_en_ = false;
     bool tree_force_ = false;
     float tree_temp_ = 1.0f;

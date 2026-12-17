@@ -1,6 +1,6 @@
-// src/poly/wide_mmvq.hpp - Opt-in zero-spill 8-block cp.async.ca Q8_0 MMA (4a0b1317) and wide (ncols > 8)
-// exact masked-MMA MMVQ kernels for Q8_0, Q6_K, Q5_K, and Q4_K (48ccd3a5), gated by STRATA_POLY_WIDE_MMA=1
-// (default OFF; byte-identical default path when 0).
+// src/poly/wide_mmvq.hpp - Zero-spill 8-block cp.async.ca Q8_0 MMA (4a0b1317), fast unmasked K-quant MMA
+// (ncols=3..8), and wide (ncols > 8) exact masked-MMA MMVQ kernels for Q8_0, Q6_K, Q5_K, and Q4_K (48ccd3a5).
+// Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 //
 // Works on CUDA SM80+ (Ada sm_89 and Blackwell sm_120+); cleanly no-ops on < sm_80, HIP, Metal, and SYCL.
 // Calls cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...) during warm() BEFORE
@@ -12,7 +12,7 @@
 
 namespace strata::poly::wide_mmvq {
 
-/// True when STRATA_POLY_WIDE_MMA=1 is set in the environment (or overridden via set_override for tests).
+/// True unless STRATA_POLY_WIDE_MMA=0 is set in the environment on CUDA (or overridden via set_override for tests).
 bool enabled() noexcept;
 
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.

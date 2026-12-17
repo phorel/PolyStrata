@@ -1,5 +1,6 @@
 // engine/metal/src/poly/repack.cpp - Load-time Planar Q8_0 repack, registry, hard guards, and Metal dispatchers.
 #include "repack.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -67,14 +68,6 @@ const std::string& repack_source() {
 bool env_is_one(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v && std::string_view(v) == "1";
-}
-
-bool is_apple10_device() {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
 }
 
 uint32_t planar_fast_grid_x(const PlanarQ8Args& a, uint32_t nr, uint32_t nsg) {
@@ -292,7 +285,7 @@ namespace {
 
 void dispatch_planar_q8_impl(const PlanarQ8Args& a, uint64_t total_outputs, const gpu::metal::Resources& res,
                              void* stream, bool fast_math) {
-    const uint64_t nr4_thresh = is_apple10_device() ? 4096ULL : 512ULL;
+    const uint64_t nr4_thresh = metal_detail::topo_planar_q8_nr4_min(metal_detail::hw_topo().gpu_cores);
     const char* kname = nullptr;
     uint32_t gx = 1;
     uint32_t threads = 32;

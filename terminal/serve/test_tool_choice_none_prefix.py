@@ -334,8 +334,10 @@ class ToolChoiceNoneQwen4Tests(unittest.TestCase):
                     self.assertIn("Search the repository", none_prompt)
                     # Common prefix covers at least the system + tools + prior turns up to the trailing assistant prompt
                     prefix_cut = prior_prompt.rfind("<|im_start|>assistant\n")
-                    if effort_end and extra:
-                        prefix_cut = prior_prompt.rfind("<|im_start|>system\nReasoning effort is set to")
+                    if effort_end:
+                        tail_eff = prior_prompt.rfind("<|im_start|>system\nReasoning effort is set to")
+                        if tail_eff > 0:
+                            prefix_cut = tail_eff
                     self.assertTrue(none_prompt.startswith(prior_prompt[:prefix_cut]))
 
                     # tool_choice="auto" leaves logit_bias unset; tool_choice="none" bans only <tool_call>

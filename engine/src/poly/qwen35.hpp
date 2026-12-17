@@ -42,6 +42,7 @@ protected:
 #endif
     int widest() const override;
     int streams() const override { return 1; }
+    bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void prefetch_layer(int il, int n) override;

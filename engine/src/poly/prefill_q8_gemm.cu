@@ -30,6 +30,13 @@
 #define STRATA_PREFILL_Q8_CUDA 1
 #endif
 
+// Local patch: __grid_constant__ needs compute_70+; drop it for Pascal (sm_6x) device passes.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define STRATA_GRID_CONST
+#else
+#define STRATA_GRID_CONST __grid_constant__
+#endif
+
 namespace strata::poly::prefill_q8 {
 
 namespace {
@@ -311,7 +318,7 @@ __device__ __forceinline__ void store_pair(float* dst_f, int64_t tk, int64_t ld,
 //   - RAW_MODE == 2: general direct Q8_0 edge fallback (any K % 32 == 0, any alignment)
 template <int BT, int BR, int RAW_MODE>
 __global__ void __launch_bounds__((BT / 32) * (BR / 32) * 32, BT == 128 ? 1 : 2)
-gemm_cpasync_kernel(const __grid_constant__ CpArgs p) {
+gemm_cpasync_kernel(const STRATA_GRID_CONST CpArgs p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool IS_RAW = (RAW_MODE != 0);
     constexpr int WT = BT / 32;
@@ -728,7 +735,7 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
 #endif
 
 __global__ void __launch_bounds__(512, 1)
-gemm_128x128_tma_kernel(const __grid_constant__ TmaArgs p) {
+gemm_128x128_tma_kernel(const STRATA_GRID_CONST TmaArgs p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int BT = 128, BR = 128, WR = 4, WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;

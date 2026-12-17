@@ -23,6 +23,9 @@ from pathlib import Path
 
 SERVE_DIR = Path(__file__).resolve().parent
 SRC_PATH = SERVE_DIR / "_fast_stream.c"
+if str(SERVE_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SERVE_DIR.parent))
+from strata_control.childenv import windows_no_window_kwargs  # noqa: E402
 
 
 def extension_path() -> Path:
@@ -67,7 +70,7 @@ def build_fast_stream(*, force: bool = False, quiet: bool = False) -> tuple[bool
                 return True, f"up to date: {out}"
         except OSError:
             pass
-    if sys.platform == "win32":
+    if os.name == "nt" or sys.platform == "win32":
         return False, "automatic cc build skipped on Windows (pure-Python fallback active)"
     cc = _find_compiler()
     if not cc:
@@ -82,7 +85,7 @@ def build_fast_stream(*, force: bool = False, quiet: bool = False) -> tuple[bool
         cmd += ["-undefined", "dynamic_lookup"]
     cmd += [str(SRC_PATH), "-o", str(tmp)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, **windows_no_window_kwargs())
         if proc.returncode != 0 or not tmp.is_file():
             err = (proc.stderr or proc.stdout or "").strip()
             return False, f"compile failed ({cc}): {err[:300]}"

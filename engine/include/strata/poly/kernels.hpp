@@ -36,6 +36,16 @@ bool mm_rows_active(int64_t cols);
 bool gemm_bf16(const uint16_t* w, const float* x, const void* x_h, void* scratch_h, size_t scratch_bytes,
                float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows, void* stream);
+bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept;
+bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
+                       size_t up_off, size_t down_off, int n_expert, int n_used,
+                       int n_embd, int n_ff, int n, float clamp_limit,
+                       const float* xn, const int32_t* ids, float* dx, void* stream,
+                       const float* d_wts = nullptr, float* fo = nullptr, bool* combined = nullptr);
+bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
+                              size_t up_off, size_t down_off, int n_expert, int n_used,
+                              int n_embd, int n_ff, int n, float clamp_limit,
+                              const float* xn, const int32_t* ids, float* dx, void* stream);
 #else
 inline bool mm_rows_active(int64_t) { return false; }
 #endif
@@ -256,6 +266,7 @@ void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float
 #if defined(STRATA_GPU_METAL)
 bool situ_half_rows(const float* gate_up, void* out_h, int n, int rows, float beta, float lb, void* stream,
                     const ExpertScales* scales = nullptr);
+bool swiglu_clamp_half(const float* gate, const float* up, void* out_h, int n, float limit, void* stream);
 bool swiglu_clamp_half_rows(const float* gate_up, void* out_h, int n, int rows, float limit, void* stream,
                             const ExpertScales* scales = nullptr);
 bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* stream,
@@ -263,10 +274,23 @@ bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* s
 /// Fused unclamped SwiGLU + Q8_1 quantization over interleaved [rows, 2*n] gate|up rows (n a multiple of 32),
 /// writing contiguous Q8_1 blocks into `q` (identical to swiglu_clamp_rows(..., 0) + native_quantize_q8_1).
 void swiglu_rows_quantize_q8_1(const float* gate_up, void* q, int n, int rows, void* stream);
+/// Layer-local bounded FP16 dense dequant cache (STRATA_METAL_DQ_CACHE=1, STRATA_METAL_DQ_CACHE_MIB).
+void dq_cache_validate_env();
+void dq_cache_begin_layer(void* stream);
+void dq_cache_pause(void* stream);
+void dq_cache_resume(void* stream);
+void dq_cache_end_read(void* stream);
+void dq_cache_free(void* stream = nullptr);
 #else
 inline bool situ_half_rows(const float*, void*, int, int, float, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool swiglu_clamp_half_rows(const float*, void*, int, int, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertScales* = nullptr) { return false; }
+inline void dq_cache_validate_env() {}
+inline void dq_cache_begin_layer(void*) {}
+inline void dq_cache_pause(void*) {}
+inline void dq_cache_resume(void*) {}
+inline void dq_cache_end_read(void*) {}
+inline void dq_cache_free(void* = nullptr) {}
 #endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
@@ -320,6 +344,17 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
 #if defined(STRATA_GPU_SYCL)
 /// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
 void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#endif
+#if defined(STRATA_GPU_METAL)
+/// Race-free gather-accumulate across unique token rows `tok_ids[0..n_tok)`:
+///   acc[tok_ids[i]][c] += sum_{p = tok_off[i]}^{tok_off[i+1]-1} row_w[p] * dx[row_idx[p]][c]
+/// Every `tok_ids[i]` must be unique in `[0, acc_rows)`, eliminating atomics and write races.
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream);
+/// Gathers `n_rows` FP16 rows of length `n_embd` from `src_f16[row_ids[r]]` into contiguous `dst_f16[r]`.
+void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
+                 int n_embd, int n_rows, int src_rows, void* stream);
 #endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
@@ -432,6 +467,12 @@ void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, c
 /// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
 void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,
                     const MetalBellSlot* prev_slot = nullptr, const float* prev_bell_cpu_def = nullptr);
+/// Qwen4 deferred doorbell merge: adds `bell_cpu` into `fo` when slot->has_cpu != 0, and scatters
+/// `prev_bell_cpu_def` directly into `r` using `prev_inj` (previous layer's saved `gr_inj_ffn_`) when
+/// prev_slot != nullptr && prev_slot->has_def_cpu != 0.
+void metal_bell_add_q4_defer(const MetalBellSlot* slot, const float* bell_cpu, float* fo,
+                             const MetalBellSlot* prev_slot, const float* prev_bell_cpu_def,
+                             float* r, const float* prev_inj, int n_embd, int hc, int rows, void* stream);
 #endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
@@ -805,3 +846,13 @@ inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int,
 #endif
 
 }  // namespace strata::poly
+
+#if defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+/// The most columns one native_mmvq() call reads the weights once for: 16 where Apple10's 16-row kernels take the
+/// type and shape (STRATA_METAL_MULR16: =1 the large Q8_0 and Q6_K matrices they measured faster on, =all
+/// every shape they have a kernel for; 0 off, unset follows autotune), 8 otherwise.  A call of more columns than this still
+/// gives the right result, launched once per column.
+int native_mmvq_max_rows(int ggml_type, int n_in, int n_out);
+}  // namespace strata::kernels
+#endif

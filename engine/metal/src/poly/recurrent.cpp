@@ -1,4 +1,5 @@
 #include "strata/poly/kernels.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -8,13 +9,6 @@
 #include <vector>
 namespace strata::poly {
 namespace {
-bool gdn_is_apple10() {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
-}
 const std::string& gdn_mpp_source() {
     static const std::string src = []() -> std::string {
         try {
@@ -42,7 +36,7 @@ bool gdn_mpp_ready() {
 bool gdn_mpp_enabled() {
     const char* v = std::getenv("STRATA_METAL_GDN_MPP");
     if (v && *v) return std::string_view(v) != "0";
-    return gdn_is_apple10();
+    return metal_detail::hw_topo().is_apple10;
 }
 struct GdnMppStore {
     std::mutex mu;

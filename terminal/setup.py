@@ -7931,7 +7931,10 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
             run(build)
 
 
-ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml")
+ENGINE_SOURCES = (
+    "CMakeLists.txt", "cmake", "src", "include", "third_party/ggml", "third_party/strata-ggml",
+    "third_party/xgrammar",
+)
 VISION_SOURCES = ("tools/vision", "third_party/stb")     # the reader's own tower and the picture decoder it compiles
 
 
@@ -9493,6 +9496,83 @@ def detached_head(git: str, repo: Path) -> bool:
     return r.returncode == 1
 
 
+_POLY_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-poly\.(\d+)(?:-[A-Za-z0-9.]+)?$")
+_POLY_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-poly\.(\d+)$")
+
+
+def poly_release_tag_key(tag: str) -> tuple[int, int, int, int, int] | None:
+    """Sortable version tuple for a PolyStrata release tag (e.g. `v0.2.20-poly.15`), or None.
+    Stable tags sort ahead of pre-release tags of the same number (e.g. `-poly.16` > `-poly.16-rc.2`)."""
+    m = _POLY_RELEASE_TAG_RE.match(tag.strip())
+    if not m:
+        return None
+    stable = 1 if _POLY_STABLE_TAG_RE.match(tag.strip()) else 0
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), stable)
+
+
+def current_poly_release_tag(git: str, repo: Path) -> str | None:
+    """Highest PolyStrata release tag pointing at HEAD (e.g. `v0.2.20-poly.15`), or None."""
+    tags = [t.strip() for t in git_out(git, repo, "tag", "--points-at", "HEAD").splitlines() if t.strip()]
+    matched = [(poly_release_tag_key(t), t) for t in tags]
+    matched = [(k, t) for k, t in matched if k is not None]
+    if not matched:
+        return None
+    matched.sort()
+    return matched[-1][1]
+
+
+def latest_local_poly_release_tag(git: str, repo: Path) -> str | None:
+    """Highest stable PolyStrata release tag (`vX.Y.Z-poly.N`, excluding pre-releases like `-rc.1`) in local git refs."""
+    tags = [t.strip() for t in git_out(git, repo, "tag", "-l", "v*-poly.*").splitlines() if t.strip()]
+    matched = [(poly_release_tag_key(t), t) for t in tags if _POLY_STABLE_TAG_RE.match(t)]
+    matched = [(k, t) for k, t in matched if k is not None]
+    if not matched:
+        return None
+    matched.sort()
+    return matched[-1][1]
+
+
+def update_pull_release_tag(git: str, repo: Path, tag: str, argv: list) -> int | None:
+    """#797: when a clone is checked out on a PolyStrata release tag (as setup advises when `main` is ahead of the
+    latest release), `--update` fetches tags, advances to any newer stable release tag, and lets update_install()
+    proceed instead of bouncing the user back to `main` in a loop."""
+    say(f"  Checking for newer PolyStrata releases (currently on {tag}) ...")
+    r = subprocess.run([git, "-C", str(repo), "fetch", "-q", "--tags", "origin"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        for line in ((r.stdout or "") + (r.stderr or "")).splitlines():
+            if line.strip():
+                say("  " + line.rstrip())
+        warn("could not check for newer releases; checking this release's engine and settings ...")
+        return None
+    latest = poly_latest_release_tag(POLY_PREBUILT_URL)
+    if not latest or not _POLY_STABLE_TAG_RE.match(latest) or not git_out(git, repo, "rev-parse", "--verify", "-q", f"refs/tags/{latest}^{{commit}}"):
+        latest = latest_local_poly_release_tag(git, repo)
+    cur_key = poly_release_tag_key(tag)
+    new_key = poly_release_tag_key(latest) if latest else None
+    if latest and cur_key is not None and new_key is not None and new_key > cur_key:
+        if git_out(git, repo, "status", "--porcelain", "--untracked-files=no"):
+            say()
+            say(f"  Newer release {latest} is available, but you have local changes to tracked files here:")
+            say('  nothing was updated. "git status" lists them.')
+            return 1
+        before = git_out(git, repo, "rev-parse", "HEAD")
+        co = subprocess.run([git, "-C", str(repo), "checkout", "-q", "--detach", f"refs/tags/{latest}"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if co.returncode != 0:
+            for line in ((co.stdout or "") + (co.stderr or "")).splitlines():
+                if line.strip():
+                    say("  " + line.rstrip())
+            say(f"  Could not switch to release {latest}: nothing was updated.")
+            return 1
+        say(f"  Got PolyStrata release {latest}" + pull_summary(git, repo, before) + ".")
+        here = Path(__file__).resolve()
+        new = here if here.is_file() else repo / "terminal" / "setup.py"
+        return subprocess.call([sys.executable, str(new), *argv], cwd=str(new.parent), env={**os.environ, PULLED_ENV: "1"})
+    say(f"  PolyStrata is up to date on release {tag}.")
+    return None
+
+
 def pull_onto_new_history(git: str, repo: Path) -> int:
     """`git pull --ff-only` failed. A clone made before the history was rewritten on 2026-10-06 (#1276) has no commit in common with
     origin/main: it is moved to the new history when nothing tracked was changed, its old commits kept in a backup branch.  Any other
@@ -9572,6 +9652,9 @@ def update_pull(argv: list) -> int | None:
         say(f'  "git pull" here yourself, then run {"START-HERE.bat --update" if WIN else "./setup.sh --update"} again.')
         return 1
     if detached_head(git, repo):
+        poly_tag = current_poly_release_tag(git, repo)
+        if poly_tag:
+            return update_pull_release_tag(git, repo, poly_tag, argv)
         say()
         say("  This folder is on a fixed release, not a branch: run  git checkout main  here, then the update again")
         say(f"  ({'START-HERE.bat --update' if WIN else './setup.sh --update'}). Nothing was updated.")
@@ -10814,24 +10897,35 @@ def poly_latest_release_tag(base: str) -> str | None:
         return None
 
 
-def poly_prebuilt_miss_note(base: str, err: BaseException) -> None:
-    """#516: when a GitHub release returns HTTP 404 for this checkout's source hash (e.g. `main` has commits ahead
-    of the latest release), explain why and print the 1-command release checkout before offering a local compile."""
+_IN_POLY_UPDATE = False
+
+
+def poly_prebuilt_miss_note(base: str, err: BaseException, *, for_update: bool | None = None) -> None:
+    """#516/#797: when a GitHub release returns HTTP 404 for this checkout's source hash (e.g. `main` has commits ahead
+    of the latest release), explain why and print the release checkout command before offering a local compile.
+    During `--update` (existing installs), name `--update` rather than plain `START-HERE.bat` because starting an
+    installed model forbids downloads (acquisition.forbidden())."""
     if not (isinstance(err, urllib.error.HTTPError) and err.code == 404):
         return
     if release_of(base) is None:
         return
     tag = poly_latest_release_tag(base)
-    run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+    updating = _IN_POLY_UPDATE if for_update is None else bool(for_update)
+    if updating:
+        run_cmd = "START-HERE.bat --update" if WIN else "./setup.sh --update"
+        action = "re-run the update"
+    else:
+        run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+        action = "re-run setup"
     if tag:
         say(f"  This checkout has engine changes newer than the latest release ({tag}).")
-        say("  To use the ready-made engine instead of compiling locally, switch to that release and re-run setup:")
+        say(f"  To use the ready-made engine instead of compiling locally, switch to that release and {action}:")
         say(f"    git checkout {tag}")
         say(f"    {run_cmd}")
     else:
         say("  This checkout has engine changes newer than the latest release.")
         say("  To use the ready-made engine instead of compiling locally, check out the latest release tag")
-        say(f"  (https://github.com/simplexai-labs/PolyStrata/releases/latest) and re-run {run_cmd}.")
+        say(f"  (https://github.com/simplexai-labs/PolyStrata/releases/latest) and {action} ({run_cmd}).")
 
 
 def get_poly_prebuilt(gpu) -> bool:
@@ -11249,6 +11343,7 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
     renamed has the old engine in its config: the engine is compiled under its new name and, with cfg_path, the
     config is moved to it."""
     eng = Path(cfg["exe"]).parent
+    global _IN_POLY_UPDATE
     renamed = eng == ROOT / OLD_ENGINE_POLY_DIR and Path(cfg["exe"]).name == OLD_POLY_EXE
     if renamed:
         eng = ROOT / ENGINE_POLY_DIR
@@ -11280,7 +11375,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                     miss_key = (str(eng), "hip", tuple(hip_archs))
                     if fits and missed is not None and miss_key in missed:
                         return
-                    if not get_poly_prebuilt_hip(hip_gpu):
+                    prev_update = _IN_POLY_UPDATE
+                    _IN_POLY_UPDATE = True
+                    try:
+                        got_hip = get_poly_prebuilt_hip(hip_gpu)
+                    finally:
+                        _IN_POLY_UPDATE = prev_update
+                    if not got_hip:
                         if fits:
                             if missed is not None:
                                 missed.add(miss_key)
@@ -11314,7 +11415,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                 miss_key = (str(eng), "cuda", tuple(gpu["archs"]))
                 if fits and missed is not None and miss_key in missed:
                     return
-                if not get_poly_prebuilt(gpu) and fits:
+                prev_update = _IN_POLY_UPDATE
+                _IN_POLY_UPDATE = True
+                try:
+                    got_cuda = get_poly_prebuilt(gpu)
+                finally:
+                    _IN_POLY_UPDATE = prev_update
+                if not got_cuda and fits:
                     if missed is not None:
                         missed.add(miss_key)
                     warn("the latest release has no ready-made strata-poly of this source: the one installed starts "

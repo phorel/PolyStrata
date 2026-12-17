@@ -14,7 +14,7 @@
 // two tokens, as with the auto window, and the cap rises one token after kRaise rounds in a row in which the
 // block sent all the cap allows and every guess was right.  It falls back to two when the wide rounds' hits drop
 // (their mean share right below kAccFloor) or when two wide rounds in a row ran far more experts on the CPU per row
-// than the two-token rounds do (kSpike times their mean, plus one).  A fall waits kHold0 rounds before the next
+// than the two-token rounds do (kSpike times their mean, plus kSpikeAdd).  A fall waits kHold0 rounds before the next
 // rise, twice as long after each fall up to kHoldMax, and kHold0 again after kCalm rounds past the hold without
 // a fall.  Lookup
 // windows and rounds of one token teach it nothing.  Nothing here knows the model or the engine.
@@ -69,7 +69,11 @@ public:
     static constexpr double kAccFloor = 0.5;   ///< the wide rounds' mean share of right guesses below which it falls
     static constexpr double kAccKeep = 0.875;  ///< that mean's weight of the rounds before
     static constexpr double kSpike = 2.0;      ///< CPU experts per row against the two-token rounds' mean ...
+#if defined(STRATA_GPU_METAL)
+    static constexpr double kSpikeAdd = 4.0;   ///< ... times kSpike plus this: a cold spike (Metal)
+#else
     static constexpr double kSpikeAdd = 1.0;   ///< ... times kSpike plus this: a cold spike
+#endif
     static constexpr double kBaseKeep = 0.9;   ///< the two-token rounds' mean's weight of the rounds before
 
     /// `hi`: the widest the block's guesses may go (window tokens); a cap is kept only above kLo.
@@ -85,11 +89,14 @@ public:
     double acceptance() const { return acc_; }
     double base_cold() const { return base_; }
 
-    /// An answer begins: the cap is kLo again.  The hold, the means and the falls are the machine's and stay.
+    /// An answer begins: the cap is kLo again; cross-request hold decays and caps to kHold0 so one noisy
+    /// turn cannot permanently stall subsequent requests.
     void start() {
         cap_ = kLo;
         streak_ = 0;
         spikes_ = 0;
+        hold_ = std::min(hold_ / 2, kHold0);
+        next_hold_ = kHold0;
     }
 
     /// A round is over.  `lookup`: its guesses came from a repeat.  `t`: its window's tokens.  `sent`: the block's

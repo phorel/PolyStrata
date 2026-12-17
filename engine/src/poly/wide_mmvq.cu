@@ -1,7 +1,8 @@
 // src/poly/wide_mmvq.cu - Zero-spill 8-block cp.async.ca Q8_0 MMA (Basalt 4a0b1317) + wide (ncols > 8) exact
 // masked-MMA MMVQ kernels for Q8_0, Q6_K, Q5_K, and Q4_K (Basalt 48ccd3a5).
 //
-// Strictly opt-in via STRATA_POLY_WIDE_MMA=1 (default 0). Compiles cleanly on sm_75, sm_89, sm_120, and HIP.
+// Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
+// Compiles cleanly on sm_75, sm_89, sm_120, and HIP (no-op on < sm_80 and HIP).
 #include "wide_mmvq.hpp"
 
 #include "strata/kernels/dp4a.hpp"

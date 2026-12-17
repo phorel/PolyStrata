@@ -840,11 +840,73 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
     });
 }
 
+namespace {
+// q4_qsa_score_batch_force() (poly_tests/qsa_score_test.cpp): 1 or 0 whatever STRATA_SYCL_Q4_IDX_BATCH says and
+// however many rows, -1 follows the switch.  Below 8 rows (a verify window) the 8-token kernel leaves lanes idle and
+// is slower on an Arc B390 (2 rows over 8,192 blocks: 149 us against 47), so those keep a sub-group a block and token.
+int g_idx_batch_force = -1;
+bool idx_batch_on(int rows) {
+    if (g_idx_batch_force >= 0) return g_idx_batch_force != 0;
+    if (rows < 8) return false;
+    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_Q4_IDX_BATCH"); return !(e && e[0] == '0'); }();
+    return on;
+}
+}  // namespace
+void q4_qsa_score_batch_force(int v) { g_idx_batch_force = v; }
+
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                   int max_blocks, int idx_heads, int idx_dim, int idx_block,
                   int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0 || max_blocks <= 0) return;
     const long long pos_l = (long long) pos;
+    if (idx_dim == 128 && idx_heads == 4 && rows > 1 && idx_batch_on(rows)) {
+        // A prompt's scores (Qwen4: 4 heads of 128): a sub-group a block and 8 tokens, the 32 dots of the 8 tokens' 4
+        // heads summed at once by warp_sums<32>() (31 exchanges in place of 160).  Each lane's part of a dot is the
+        // kernel below's expression, each dot's sum warp_sum()'s additions, a token's heads added in the same order
+        // from 0: the same bits as a sub-group a block and token.  On an Arc B390 a 1,024-token batch scored 8,192
+        // blocks in 20.9 ms instead of 23.7 (STRATA_SYCL_Q4_IDX_BATCH=0 takes the kernel below).  Keeping 2
+        // tokens' queries in registers for 16 blocks instead (a tenth of the loads) took 27.1 ms.
+        constexpr int TT = 8;
+        q(stream).parallel_for(grid(groups(max_blocks, 8), groups(rows, TT), 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu cu{it};
+            const int warp = cu.tx() >> 5;
+            const int lane = cu.tx() & 31;
+            const int b = cu.bx() * 8 + warp;
+            const int t0 = cu.by() * TT;
+            if (b >= max_blocks) return;
+            const float* k4 = idx_pool + (size_t) b * 128 + lane * 4;
+            const float kx = k4[0], ky = k4[1], kz = k4[2], kw = k4[3];
+            float v[TT * 4];
+#pragma unroll
+            for (int tt = 0; tt < TT; ++tt) {
+                const int t = sycl::min(t0 + tt, rows - 1);
+                const float* qt = idx_q + (size_t) t * 4 * 128 + lane * 4;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float* q4 = qt + h * 128;
+                    v[tt * 4 + h] = kx * q4[0] + ky * q4[1] + kz * q4[2] + kw * q4[3];
+                }
+            }
+            int col;
+            const float d = warp_sums<TT * 4>(v, lane, col);   // col == lane: token lane / 4, head lane % 4
+            const float rl = d > 0.0f ? d : 0.0f;
+            const int first = lane & ~3;
+            const float r0 = shfl(rl, first), r1 = shfl(rl, first + 1), r2 = shfl(rl, first + 2), r3 = shfl(rl, first + 3);
+            if ((lane & 3) != 0) return;
+            const int t = t0 + (lane >> 2);
+            if (t >= rows) return;
+            const long long p = (at ? at[0] : pos_l) + t;
+            const long long nv = (p + 1) / idx_block;
+            float total = 0.0f;
+            total += r0;
+            total += r1;
+            total += r2;
+            total += r3;
+            score[(size_t) t * score_stride + b] =
+                b >= nv ? -std::numeric_limits<float>::infinity() : total * sycl::rsqrt(float(idx_dim));
+        });
+        return;
+    }
     // q4_qsa_score_kernel: a sub-group a block, score = (1/sqrt(idx_dim)) * sum_h relu(q[t, h] . pool[b])
     q(stream).parallel_for(grid(groups(max_blocks, 8), rows, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
         const Cu cu{it};

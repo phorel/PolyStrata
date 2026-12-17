@@ -104,7 +104,6 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
 /// Commit row mapping for read-only verify (linear 0..n_keep-1 when path==nullptr, or tree path idx[0..n_keep-1]).
 using Q4CommitPath = PolyCommitPath;
 
-#if !defined(STRATA_GPU_SYCL)
 /// Per-layer read-only GDN verify descriptor (zero writes to live past/state during verify).
 struct Q4GdnRoLayer {
     float* past;      ///< [conv_dim * 3] live conv state
@@ -124,6 +123,7 @@ void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w
 void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
                         int n_keep, const Q4CommitPath* path, void* stream);
 
+#if !defined(STRATA_GPU_SYCL)
 /// Per-layer KV pointers for single-launch tree KV compaction in keep().
 struct Q4KvCompactLayer {
     void* k_primary;  ///< keys (FP16) / k_codes (Q8_0/Q4_0) / k_nvfp4 (NVFP4)
@@ -269,7 +269,6 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          size_t stride = 0, unsigned snaps = 0,
                          int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
-#if !defined(STRATA_GPU_SYCL)
 /// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
 /// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
 void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -284,6 +283,7 @@ void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
                               const Q4CommitPath* path, void* stream);
 
+#if !defined(STRATA_GPU_SYCL)
 /// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
 void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
@@ -386,6 +386,19 @@ bool q4_metal_parallel_waves_enabled() noexcept;
 /// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
 bool q4_metal_fused_epilogue_enabled() noexcept;
 
+/// Metal decode optimization toggles (0 = off, 1 = force on, unset = autotune && m5_decode, i.e. auto-ON on apple10):
+/// - STRATA_METAL_GR_V2: single-pass FP32 GR norm_stage_f + pipelined down_direct + 4-stream-parallel up_v2 (rows == 1).
+/// - STRATA_METAL_QSA_TOPK_SMALL: register-cached parallel QSA top-K for score_stride <= 4096.
+/// - STRATA_METAL_QSA_MERGE_GATE_Q8: fuse QSA split-attend merge + sigmoid gate + Q8_1 quantization.
+bool q4_metal_gr_v2_enabled() noexcept;
+bool q4_metal_qsa_topk_small_enabled() noexcept;
+bool q4_metal_qsa_merge_gate_q8_enabled() noexcept;
+
+/// Test overrides (-1 = env default, 0 = force off, 1 = force on).
+void set_gr_v2_for_test(int mode) noexcept;
+void set_qsa_topk_small_for_test(int mode) noexcept;
+void set_qsa_merge_gate_q8_for_test(int mode) noexcept;
+
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
 /// for up to `max_rows` (<= 8; chunks of up to 4 reuse the same scratch).
 struct Q4GrFusedScratch {
@@ -422,6 +435,13 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
                            const float* xn, float* rl_out, float* sg_out,
                            int n_embd, int n_expert, int rows, void* stream);
+
+/// Fused QSA split-attend + merge + sigmoid gate + Q8_1 quantization (optional FP32 `out` when non-null).
+/// Returns true if launched via either the Union-MPP split path or standard split path; false to fall back unfused.
+bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                             const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                             float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 #else
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
 /// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).

@@ -509,4 +509,264 @@ void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64
 bool q4_batch_kv_f16_enabled() { return false; }
 void q4_qsa_score_tiled(bool) {}
 
+// ---- MTP Leviathan top-16 sampler (qwen4.cu's q4_mtp_logits_topk16_*): the exact 16 best of the head's logits
+// (64 work-groups of 256, each the 16 best of its slice; then one work-group merges), then with draw_temp > 0 a
+// draw from their softmax at that temperature by the "MTPQ" Philox stream, else the best and its probability among
+// the 16.  The same candidates, order of ties and draw as CUDA; exp is sycl::exp (CUDA's __expf is an approximation),
+// so a probability may differ in its last bits.  The proposal written to out_q_ids / out_q_p is the one drawn from.
+namespace {
+constexpr int kMtpTopBlocks = 64;
+constexpr int kMtpTopK = 16;
+
+inline bool better_cand(float va, int ia, float vb, int ib) { return (va > vb) || (va == vb && ia < ib); }
+
+template <int OFF> inline void topk_step3(float& v, int& id, int& who) {
+    const float ov = shfl_xor(v, OFF);
+    const int oi = shfl_xor(id, OFF);
+    const int ow = shfl_xor(who, OFF);
+    if (better_cand(ov, oi, v, id)) {
+        v = ov;
+        id = oi;
+        who = ow;
+    }
+}
+
+inline float mtp_philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) (counter & 0xffffffffull);
+    uint32_t c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = 0x4D545051u;   // "MTPQ" stream tag
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t) (seed & 0xffffffffull);
+    uint32_t k1 = (uint32_t) (seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) c0 * 0xD2511F53ull;
+        const uint64_t p1 = (uint64_t) c2 * 0xCD9E8D57ull;
+        const uint32_t lo0 = (uint32_t) p0, hi0 = (uint32_t) (p0 >> 32);
+        const uint32_t lo1 = (uint32_t) p1, hi1 = (uint32_t) (p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+}  // namespace
+
+size_t q4_mtp_logits_topk16_scratch_bytes() {
+    return (size_t) kMtpTopBlocks * (size_t) kMtpTopK * (sizeof(float) + sizeof(int32_t));
+}
+
+void q4_mtp_logits_topk16_sample(const float* logits, const int32_t* idx_map, int64_t n_vocab, float draw_temp,
+                                 uint64_t seed, uint64_t counter, void* scratch, Likeliest* out, int32_t* out_q_ids,
+                                 float* out_q_p, void* stream) {
+    if (!logits || !scratch || n_vocab <= 0) throw std::invalid_argument("q4_mtp_logits_topk16_sample: invalid args");
+    float* cval = static_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(cval + kMtpTopBlocks * kMtpTopK);
+    const int n = (int) n_vocab;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lsv(sycl::range<1>(256 * (kMtpTopK + 1)), h), lwv(sycl::range<1>(8), h);
+        sycl::local_accessor<int32_t, 1> lsi(sycl::range<1>(256 * (kMtpTopK + 1)), h), lwi(sycl::range<1>(8), h),
+            lwt(sycl::range<1>(8), h);
+        h.parallel_for(grid(kMtpTopBlocks, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const int blk = (int) it.get_group(2), tid = (int) it.get_local_id(2);
+            const int lane = tid & 31, warp = tid >> 5;
+            float* sv = &lsv[tid * (kMtpTopK + 1)];
+            int32_t* si = &lsi[tid * (kMtpTopK + 1)];
+            const int cs = (n + kMtpTopBlocks - 1) / kMtpTopBlocks;
+            const int c0 = blk * cs, c1 = sycl::min(c0 + cs, n);
+            for (int j = 0; j < kMtpTopK; ++j) {
+                sv[j] = ninf;
+                si[j] = 0x7fffffff;
+            }
+            for (int i = c0 + tid; i < c1; i += 256) {
+                float v = logits[i];
+                int id = i;
+                if (!sycl::isfinite(v) || !(v > sv[kMtpTopK - 1])) continue;
+                for (int j = 0; j < kMtpTopK; ++j) {
+                    if (v > sv[j]) {
+                        const float tv = sv[j];
+                        const int ti = si[j];
+                        sv[j] = v;
+                        si[j] = id;
+                        v = tv;
+                        id = ti;
+                    }
+                }
+            }
+            int head = 0;
+            for (int k = 0; k < kMtpTopK; ++k) {
+                float v = (head < kMtpTopK) ? sv[head] : ninf;
+                int id = (head < kMtpTopK) ? si[head] : 0x7fffffff;
+                int who = tid;
+                topk_step3<16>(v, id, who);
+                topk_step3<8>(v, id, who);
+                topk_step3<4>(v, id, who);
+                topk_step3<2>(v, id, who);
+                topk_step3<1>(v, id, who);
+                if (lane == 0) {
+                    lwv[warp] = v;
+                    lwi[warp] = id;
+                    lwt[warp] = who;
+                }
+                sycl::group_barrier(it.get_group());
+                float bv = lwv[0];
+                int bi = lwi[0], bw = lwt[0];
+                for (int w = 1; w < 8; ++w) {
+                    if (better_cand(lwv[w], lwi[w], bv, bi)) {
+                        bv = lwv[w];
+                        bi = lwi[w];
+                        bw = lwt[w];
+                    }
+                }
+                if (tid == 0) {
+                    const int o = blk * kMtpTopK + k;
+                    cval[o] = bv;
+                    cidx[o] = (bv > ninf) ? bi : -1;
+                }
+                if (tid == bw) ++head;
+                sycl::group_barrier(it.get_group());
+            }
+        });
+    });
+    q(stream).submit([&](sycl::handler& h) {
+        constexpr int kNC = kMtpTopBlocks * kMtpTopK;
+        sycl::local_accessor<float, 1> lsv(sycl::range<1>(kNC), h), lwv(sycl::range<1>(8), h),
+            ltv(sycl::range<1>(kMtpTopK), h), ltp(sycl::range<1>(kMtpTopK), h);
+        sycl::local_accessor<int32_t, 1> lsi(sycl::range<1>(kNC), h), lwi(sycl::range<1>(8), h),
+            lwp(sycl::range<1>(8), h), ltt(sycl::range<1>(kMtpTopK), h);
+        h.parallel_for(grid(1, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const int tid = (int) it.get_local_id(2);
+            for (int i = tid; i < kNC; i += 256) {
+                lsv[i] = cval[i];
+                lsi[i] = cidx[i];
+            }
+            sycl::group_barrier(it.get_group());
+            for (int k = 0; k < kMtpTopK; ++k) {
+                float bv = ninf;
+                int bi = 0x7fffffff, bp = -1;
+                for (int i = tid; i < kNC; i += 256) {
+                    if (lsi[i] >= 0 && better_cand(lsv[i], lsi[i], bv, bi)) {
+                        bv = lsv[i];
+                        bi = lsi[i];
+                        bp = i;
+                    }
+                }
+                topk_step3<16>(bv, bi, bp);
+                topk_step3<8>(bv, bi, bp);
+                topk_step3<4>(bv, bi, bp);
+                topk_step3<2>(bv, bi, bp);
+                topk_step3<1>(bv, bi, bp);
+                if ((tid & 31) == 0) {
+                    lwv[tid >> 5] = bv;
+                    lwi[tid >> 5] = bi;
+                    lwp[tid >> 5] = bp;
+                }
+                sycl::group_barrier(it.get_group());
+                if (tid == 0) {
+                    float v = lwv[0];
+                    int ix = lwi[0], p = lwp[0];
+                    for (int w = 1; w < 8; ++w) {
+                        if (better_cand(lwv[w], lwi[w], v, ix)) {
+                            v = lwv[w];
+                            ix = lwi[w];
+                            p = lwp[w];
+                        }
+                    }
+                    if (p >= 0) lsi[p] = -1;
+                    ltv[k] = (p >= 0) ? v : ninf;
+                    ltt[k] = (p >= 0) ? (idx_map ? idx_map[ix] : ix) : -1;
+                    ltp[k] = 0.0f;
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (tid == 0) {
+                int bj = 0;
+                float bv = ltv[0];
+                for (int j = 1; j < kMtpTopK; ++j) {
+                    if (ltv[j] > bv || (ltv[j] == bv && ltt[j] >= 0 && (ltt[bj] < 0 || ltt[j] < ltt[bj]))) {
+                        bv = ltv[j];
+                        bj = j;
+                    }
+                }
+                int pick = bj;
+                float pick_p = 1.0f;
+                if (draw_temp > 0.0f && bv > ninf) {
+                    const float inv_t = 1.0f / draw_temp;
+                    float zt = 0.0f;
+                    for (int j = 0; j < kMtpTopK; ++j) {
+                        const float e = (ltv[j] > ninf) ? ((ltv[j] == bv) ? 1.0f : sycl::exp((ltv[j] - bv) * inv_t)) : 0.0f;
+                        ltp[j] = e;
+                        zt += e;
+                    }
+                    if (zt > 0.0f) {
+                        const float inv_zt = 1.0f / zt;
+                        const float u = mtp_philox_uniform(seed, counter);
+                        float cum = 0.0f;
+                        int chosen = -1, last_pos = bj;
+                        for (int j = 0; j < kMtpTopK; ++j) {
+                            const float pj = ltp[j] * inv_zt;
+                            ltp[j] = pj;
+                            if (pj > 0.0f) {
+                                last_pos = j;
+                                cum += pj;
+                                if (chosen < 0 && u < cum) chosen = j;
+                            }
+                        }
+                        pick = (chosen >= 0) ? chosen : last_pos;
+                        pick_p = ltp[pick];
+                    } else {
+                        ltp[bj] = 1.0f;
+                    }
+                } else if (bv > ninf) {
+                    float z = 0.0f;
+                    for (int j = 0; j < kMtpTopK; ++j) {
+                        const float e = (ltv[j] > ninf) ? sycl::exp(ltv[j] - bv) : 0.0f;
+                        ltp[j] = e;
+                        z += e;
+                    }
+                    const float inv_z = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                    for (int j = 0; j < kMtpTopK; ++j) ltp[j] *= inv_z;
+                    pick_p = ltp[bj];
+                }
+                if (out) {
+                    out->token = (ltt[pick] >= 0) ? ltt[pick] : 0;
+                    out->prob = pick_p;
+                }
+                if (out_q_ids && out_q_p) {
+                    for (int j = 0; j < kMtpTopK; ++j) {
+                        out_q_ids[j] = ltt[j];
+                        out_q_p[j] = ltp[j];
+                    }
+                }
+            }
+        });
+    });
+}
+
+// q4_mega_accept_df2_kernel (STRATA_POLY_MEGA_GRAPH=1 with DFlash2): after the verify window's picks, the greedy
+// acceptance count, the next anchor and position written straight into DFlash2's 32-int metadata on the card, so the
+// draft's graph runs with no host round trip.  One work-item, as CUDA's thread 0.
+void q4_mega_accept_df2(const Likeliest* w_pick, Q4MegaTokens cand, int t, int64_t pos0, int32_t epoch,
+                        int32_t mask_id, int block_size, int32_t* df2_d_meta, void* stream) {
+    if (!w_pick || !df2_d_meta || t < 1 || t > 8) return;
+    (void) block_size;   // CUDA's `(i < block_size) ? mask_id : mask_id`
+    q(stream).parallel_for(sycl::range<1>(1), [=](sycl::id<1>) {
+        int right = 0;
+        while (right + 1 < t && w_pick[right].token == cand.tok[right + 1]) ++right;
+        const int32_t anchor = w_pick[right].token;
+        const int32_t next_s = (int32_t) (pos0 + right + 1);
+        for (int i = 0; i < 8; ++i) df2_d_meta[i] = 0;
+        for (int i = 0; i < 8; ++i) df2_d_meta[8 + i] = next_s + i;
+        df2_d_meta[16] = anchor;
+        df2_d_meta[17] = next_s;
+        df2_d_meta[18] = epoch;
+        for (int i = 19; i <= 23; ++i) df2_d_meta[i] = 0;
+        df2_d_meta[24] = anchor;
+        for (int i = 1; i < 8; ++i) df2_d_meta[24 + i] = mask_id;
+    });
+}
+
 }  // namespace strata::poly

@@ -6,8 +6,10 @@
 //   - Zero-copy reuse of target output.weight LM head via strata::kernels::native_mmvq.
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
+#include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
 
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -394,7 +396,7 @@ struct DFlash2Drafter::Impl {
     };
 
     struct CtxBatch {
-        static constexpr int kB = 64;
+        static constexpr int kB = 256;
         int32_t* pos = nullptr;
         float* rt = nullptr;
         uint8_t* xqc = nullptr;
@@ -440,8 +442,12 @@ struct DFlash2Drafter::Impl {
     uint32_t head_type = 0;
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
+    bool head_indexed = false;
     int32_t* dvocab = nullptr;
     uint8_t* dhead = nullptr;
+    size_t dvocab_bytes = 0;
+    size_t dhead_bytes = 0;
+    size_t logits_bytes = 0;
 
     cudaStream_t cs = nullptr;
     cudaStream_t commit_cs = nullptr;
@@ -609,6 +615,9 @@ struct DFlash2Drafter::Impl {
         loaded = false;
         bound_embed = false;
         bound_head = false;
+        dvocab_bytes = 0;
+        dhead_bytes = 0;
+        logits_bytes = 0;
         device = -1;
         vram = 0;
     }
@@ -747,7 +756,9 @@ struct DFlash2Drafter::Impl {
         if (n_mats < 1 || n_mats > 3 || ncols < 1) throw std::invalid_argument("dflash2_poly: bad gemm args");
         const int n_in = mats[0]->n_in;
         const WeightQuant fmt = mats[0]->fmt;
-        if (ncols > 8) {
+        const bool use_ctx_mma =
+            (ncols > 8 && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && (n_in & 63) == 0);
+        if (ncols > 8 && !use_ctx_mma) {
             const int nb = n_in >> 5;
             for (int c0 = 0; c0 < ncols; c0 += 8) {
                 const int nc = std::min(8, ncols - c0);
@@ -813,12 +824,26 @@ struct DFlash2Drafter::Impl {
             sizes[10] = size_t(ncols) * size_t(nb) * 4u;
         }
 
-        static const bool df2_mma = [] {
+        if (use_ctx_mma) {
+            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                uint64_t wb = 0;
+                for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
+                gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
+                                            2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
+            }
+            run_df2("df2_gemm_q8_ctx_mma", a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
+                    {a.p, 11u, true, nullptr, modes, sizes});
+            return;
+        }
+
+        static const int df2_mma_env = [] {
             const char* v = std::getenv("STRATA_METAL_DF2_MMA");
-            if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-            gpu::DeviceProp p{};
-            return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+            if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+            return -1;
         }();
+        const bool df2_mma = df2_mma_env >= 0
+                                 ? (df2_mma_env != 0)
+                                 : (metal_detail::hw_topo().is_apple10 && metal_detail::metal_autotune_enabled());
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
@@ -1150,7 +1175,17 @@ struct DFlash2Drafter::Impl {
                           ndraft, st);
             } else {
                 kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                if (head_indexed) {
+                    const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                    for (int r0 = 0; r0 < ndraft; r0 += 8) {
+                        const int rc = std::min(8, ndraft - r0);
+                        mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                          static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                          logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                    }
+                } else {
+                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                }
             }
             if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
 
@@ -2072,18 +2107,34 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     }
 
     impl_->drop_graphs();
-    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-    if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
-    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
+    impl_->bound_head = false;
+    impl_->head_w = nullptr;
+    impl_->head_indexed = false;
+    impl_->n_dvocab = 0;
+    if (impl_->dvocab) {
+        cudaFree(impl_->dvocab);
+        impl_->dvocab = nullptr;
+        impl_->vram -= impl_->dvocab_bytes;
+        impl_->dvocab_bytes = 0;
+    }
+    if (impl_->dhead) {
+        cudaFree(impl_->dhead);
+        impl_->dhead = nullptr;
+        impl_->vram -= impl_->dhead_bytes;
+        impl_->dhead_bytes = 0;
+    }
+    if (impl_->logits) {
+        cudaFree(impl_->logits);
+        impl_->logits = nullptr;
+        impl_->vram -= impl_->logits_bytes;
+        impl_->logits_bytes = 0;
+    }
 
     const int N = impl_->cfg.hidden_size;
     const void* active_head = head_w_dev;
     int64_t active_rows = head_rows;
 
     if (!draft_vocab.empty()) {
-        const size_t row_bytes = (head_type == 0u)    ? ((size_t) N * 4u)
-                                 : (head_type == 30u) ? ((size_t) N * 2u)
-                                                      : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
         for (int32_t id : draft_vocab) {
             if (id < 0 || id >= head_rows) {
                 err = "dflash2_poly: draft_vocab id out of range";
@@ -2091,34 +2142,49 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
             }
         }
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
-        const size_t dh_bytes = draft_vocab.size() * row_bytes;
-        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess ||
-            cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
-            if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-            if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
-            err = "dflash2_poly: draft head subset does not fit in VRAM";
+        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess) {
+            err = "dflash2_poly: failed allocating draft_vocab index buffer";
             return false;
         }
         cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice);
-        try {
-            Df2Args a;
-            a.p[0] = head_w_dev;
-            a.p[1] = impl_->dvocab;
-            a.p[2] = impl_->dhead;
-            a.i64[0] = (int64_t) row_bytes;
-            a.i64[1] = (int64_t) draft_vocab.size();
-            const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-            const size_t sz[3] = {0u, dv_bytes, dh_bytes};
-            run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
-                    {a.p, 3, true, nullptr, m, sz});
-            cudaStreamSynchronize(impl_->cs);
-        } catch (const std::exception& ex) {
-            err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
-            return false;
-        }
-        impl_->vram += dv_bytes + dh_bytes;
-        active_head = impl_->dhead;
+        impl_->vram += dv_bytes;
+        impl_->dvocab_bytes = dv_bytes;
         active_rows = (int64_t) draft_vocab.size();
+        if (head_type != 0u && head_type != 30u) {
+            // In-place zero-copy indexed head via mmvq_rows_indexed() (saves 170-415 MiB vs gathering dhead).
+            active_head = head_w_dev;
+            impl_->head_indexed = true;
+        } else {
+            const size_t row_bytes = (head_type == 0u) ? ((size_t) N * 4u) : ((size_t) N * 2u);
+            const size_t dh_bytes = draft_vocab.size() * row_bytes;
+            if (cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
+                cudaFree(impl_->dvocab);
+                impl_->dvocab = nullptr;
+                impl_->vram -= impl_->dvocab_bytes;
+                impl_->dvocab_bytes = 0;
+                err = "dflash2_poly: draft head subset does not fit in VRAM";
+                return false;
+            }
+            impl_->vram += dh_bytes;
+            impl_->dhead_bytes = dh_bytes;
+            try {
+                Df2Args a;
+                a.p[0] = head_w_dev;
+                a.p[1] = impl_->dvocab;
+                a.p[2] = impl_->dhead;
+                a.i64[0] = (int64_t) row_bytes;
+                a.i64[1] = (int64_t) draft_vocab.size();
+                const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sz[3] = {0u, dv_bytes, dh_bytes};
+                run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
+                        {a.p, 3, true, nullptr, m, sz});
+                cudaStreamSynchronize(impl_->cs);
+            } catch (const std::exception& ex) {
+                err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
+                return false;
+            }
+            active_head = impl_->dhead;
+        }
     }
 
     if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
@@ -2131,6 +2197,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         return false;
     }
     impl_->vram += logits_bytes;
+    impl_->logits_bytes = logits_bytes;
     impl_->head_w = active_head;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;
@@ -2722,7 +2789,11 @@ void DFlash2Drafter::tap_copy_rows(const float* src, int64_t src_stride, float* 
     const gpu::metal::Access m[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sz[2] = {(size_t(rows - 1) * size_t(src_stride) + size_t(n_embd)) * 4u,
                           (size_t(rows - 1) * size_t(out_stride) + size_t(n_embd)) * 4u};
-    run_df2("df2_tap_copy_rows", a, stream, {grid_div(n_embd, 256), uint32_t(rows), 1}, 256,
+    const bool vec4 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u &&
+                      (n_embd & 3) == 0 && (src_stride & 3) == 0 && (out_stride & 3) == 0;
+    a.n[1] = vec4 ? 1 : 0;
+    const uint32_t gx = vec4 ? grid_div(n_embd >> 2, 256) : grid_div(n_embd, 256);
+    run_df2("df2_tap_copy_rows", a, stream, {gx, uint32_t(rows), 1}, 256,
             {a.p, 2, true, nullptr, m, sz});
 }
 

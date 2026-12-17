@@ -24,7 +24,29 @@ constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
 constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
-constexpr int64_t kMetalMidGenShrinkCooldownMs = 15000;
+constexpr uint64_t kMetalNormalPressureSwapCeilingBytes = uint64_t(12) << 30;
+constexpr uint64_t kMetalNormalCalmSwapMaxTrimBytes = uint64_t(1024) << 20;     // 1 GiB gentle trim in [6.5, 12) GiB under non-critical pressure
+constexpr uint64_t kMetalPressureCriticalMinTrimBytes = uint64_t(1024) << 20;   // 1 GiB min trim under XNU CRITICAL pressure
+constexpr uint32_t kMetalVmPressureNormal = 1;
+constexpr uint32_t kMetalVmPressureWarn = 2;
+constexpr uint32_t kMetalVmPressureCritical = 4;
+
+// On 16 GiB Macs with a ~7 GiB Metal working set, XNU routinely reports WARN (2) as normal steady-state
+// immediately after model load; only CRITICAL (4) (or active swapout/wired/compressor growth) is an emergency.
+constexpr bool metal_pressure_is_non_critical(uint32_t pressure_level) noexcept {
+    return pressure_level == kMetalVmPressureNormal || pressure_level == kMetalVmPressureWarn;
+}
+
+constexpr uint64_t metal_calm_swap_ceiling(uint32_t pressure_level) noexcept {
+    if (pressure_level >= kMetalVmPressureCritical) return 0;
+    if (metal_pressure_is_non_critical(pressure_level)) return kMetalNormalPressureSwapCeilingBytes;
+    return kMetalCalmSwapCeilingBytes;
+}
+
+constexpr uint32_t metal_effective_pressure(uint32_t pressure_level, bool valid) noexcept {
+    if (pressure_level >= kMetalVmPressureCritical) return pressure_level;
+    return valid ? pressure_level : 0u;
+}
 
 struct MetalVmSample {
     uint64_t wired_bytes = 0;
@@ -32,6 +54,8 @@ struct MetalVmSample {
     uint64_t reclaimable_bytes = 0;
     uint64_t swap_used_bytes = 0;
     bool valid = false;
+    uint32_t pressure_level = 0;   // macOS kern.memorystatus_vm_pressure_level: 0=unknown, 1=normal, 2=warn, 4=critical
+    uint64_t swapout_bytes = 0;    // cumulative vm_statistics64.swapouts * page_size
 };
 
 struct MetalPendingFreeSnapshot {
@@ -81,37 +105,49 @@ inline std::optional<uint64_t> metal_small_ram_avail_from_vm_calc(
     uint64_t wired_bytes,
     uint64_t reclaimable_bytes,
     uint64_t compressor_bytes = 0,
-    uint64_t swap_used_bytes = 0) noexcept {
+    uint64_t swap_used_bytes = 0,
+    uint32_t pressure_level = 0) noexcept {
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
-    // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
-    // or swap >= 6.5 GiB (aligned with metal_small_ram_cap_for's calm-swap ceiling) falls back strictly to
-    // conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
+    // Hard OOM / swap-thrash / external-GPU-pressure guard: XNU CRITICAL memory pressure (4),
+    // wired alone > 55% (unpageable kernel/GPU pressure), wired + compressor > 65% (macOS routinely holds
+    // 35-55% in idle compressed pages on 16 GiB dev Macs), or swap >= pressure-aware calm ceiling (12 GiB
+    // under non-critical XNU NORMAL/WARN pressure, 6.5 GiB when pressure level is unknown) falls back strictly
+    // to conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
     const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
     const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const uint64_t pinned_or_compressed =
         wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
-    if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
-        swap_used_bytes >= kMetalCalmSwapCeilingBytes)
+    if (pressure_level >= kMetalVmPressureCritical || wired_bytes > wired_limit ||
+        pinned_or_compressed > pressure_limit ||
+        swap_used_bytes >= metal_calm_swap_ceiling(pressure_level))
         return file_backed_avail;
     const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
     const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
     return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
 }
 
-inline size_t metal_small_ram_cap_for_calc(uint64_t total_ram,
-                                           uint64_t swap_used_bytes,
-                                           bool swap_growing = false) noexcept {
+inline size_t metal_small_ram_cap_for_calc(uint64_t total_ram, uint64_t swap_used_bytes,
+                                           bool swap_growing = false, uint32_t pressure_level = 0) noexcept {
     if (total_ram == 0 || total_ram > kMetalSmallRamThresholdBytes) return SIZE_MAX;
     const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
-    if (swap_used_bytes < kMetalSevereSwapBytes) return base;
     const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
-    // Calm static desktop swap in [4, 6.5) GiB (flat/falling): trim gently by up to 768 MiB so 16 GiB Macs
-    // retain ~3,900-4,100 VRAM experts (~95% decode hit) instead of slashing -2 GiB down to ~3,000 experts.
-    // Actively growing swap OR severe >= 6.5 GiB swap keeps the full aggressive 1..2 GiB trim down to 30%.
+    // Under XNU CRITICAL pressure (4), immediately trim >= 1 GiB (up to 2 GiB with high swap).
+    // Calm static desktop swap in [4, 6.5) GiB trims gently by up to 768 MiB; in [6.5, 12) GiB under non-critical
+    // XNU NORMAL/WARN pressure trims gently by 1 GiB so 16 GiB Macs with idle background swap retain VRAM experts.
+    // Actively growing swap/swapout OR swap at/above the calm ceiling keeps the aggressive 1..2 GiB trim.
     uint64_t trim = 0;
-    if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
+    if (pressure_level >= kMetalVmPressureCritical) {
+        const uint64_t swap_trim = swap_used_bytes > (uint64_t(3) << 30)
+                                       ? std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30)
+                                       : 0;
+        trim = std::max(kMetalPressureCriticalMinTrimBytes, swap_trim);
+    } else if (swap_used_bytes < kMetalSevereSwapBytes) {
+        return base;
+    } else if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
         trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
+    } else if (!swap_growing && metal_pressure_is_non_critical(pressure_level) &&
+               swap_used_bytes < kMetalNormalPressureSwapCeilingBytes) {
+        trim = kMetalNormalCalmSwapMaxTrimBytes;
     } else {
         trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
     }
@@ -121,14 +157,19 @@ inline size_t metal_small_ram_cap_for_calc(uint64_t total_ram,
 
 inline bool metal_swap_is_growing_calc(const MetalVmSample& vm,
                                        uint64_t prev_swap_bytes,
-                                       uint64_t low_swap_bytes) noexcept {
-    const bool has_prev = vm.valid && prev_swap_bytes != UINT64_MAX;
-    if (!has_prev || vm.swap_used_bytes < kMetalSwapPressureBytes) return false;
-    const bool jumped = vm.swap_used_bytes > prev_swap_bytes &&
-                        (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
-    const bool crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
-                       (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
-    return jumped || crept;
+                                       uint64_t low_swap_bytes, uint64_t prev_swapout_bytes = UINT64_MAX) noexcept {
+    if (!vm.valid) return false;
+    bool jumped = false;
+    bool crept = false;
+    if (prev_swap_bytes != UINT64_MAX && vm.swap_used_bytes >= kMetalSwapPressureBytes) {
+        jumped = vm.swap_used_bytes > prev_swap_bytes &&
+                 (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
+        crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
+                (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
+    }
+    const bool thrashing = prev_swapout_bytes != UINT64_MAX && vm.swapout_bytes > prev_swapout_bytes &&
+                           (vm.swapout_bytes - prev_swapout_bytes) > kMetalSwapJumpBytes;
+    return jumped || crept || thrashing;
 }
 
 // Compute how much of a just-freed expert cache XNU has not yet reflected in host_statistics64 / available_host_bytes.
@@ -174,7 +215,7 @@ inline std::optional<uint64_t> metal_avail_with_pending_free_calc(
     const uint64_t eff_reclaim = sat_add(post_vm.reclaimable_bytes, unreturned);
     return metal_small_ram_avail_from_vm_calc(
         eff_file_backed, total_ram, eff_wired, eff_reclaim,
-        post_vm.compressor_bytes, post_vm.swap_used_bytes);
+        post_vm.compressor_bytes, post_vm.swap_used_bytes, post_vm.pressure_level);
 }
 
 enum class MetalMindAction {
@@ -197,7 +238,8 @@ struct MetalMindInput {
     bool all_cached = false;
     bool allow_grow = true;
     bool swap_growing = false;
-    bool in_midgen_shrink_cooldown = false;
+    bool growth_cooldown = false;
+    bool growth_sample_due = true;
     unsigned growth_samples = 0;
 };
 
@@ -214,7 +256,9 @@ struct MetalMindResult {
 
 inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexcept {
     MetalMindResult res{};
-    const size_t small_cap = metal_small_ram_cap_for_calc(in.total_ram_bytes, in.vm.swap_used_bytes, in.swap_growing);
+    const uint32_t pressure = metal_effective_pressure(in.vm.pressure_level, in.vm.valid);
+    const size_t small_cap = metal_small_ram_cap_for_calc(
+        in.total_ram_bytes, in.vm.swap_used_bytes, in.swap_growing, pressure);
     res.eff_small_cap = metal_effective_small_cap_calc(small_cap, in.external_reserve_bytes);
     res.host_reserve_bytes = metal_effective_host_reserve_calc(
         in.base_host_reserve_bytes, in.external_reserve_bytes, small_cap, /*for_runtime_mind=*/true);
@@ -247,9 +291,8 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
         // Shrink hysteresis (512 MiB deadband): avoid freeing and re-reading 4-5 GiB of experts from SSD
         // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
         if (target > 0 && (held - target) < kMetalShrinkHysteresisBytes) return res;
-        // Mid-generation (!allow_grow): hold off non-zero shrinks briefly right after a load/resize while XNU
-        // wires the new buffer and flushes SSD page-cache/compressor spikes; target == 0 still shrinks immediately.
-        if (!in.allow_grow && target > 0 && in.in_midgen_shrink_cooldown) return res;
+        // Only a hard reserve deficit or CRITICAL pressure warrants rebuilding during a request.
+        if (!in.allow_grow && target > 0 && pressure < kMetalVmPressureCritical) return res;
         res.action = MetalMindAction::Shrink;
         return res;
     }
@@ -264,17 +307,19 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
                                                                 : in.vm.wired_bytes + in.vm.compressor_bytes;
     const uint64_t growth_pressure_limit =
         (in.total_ram_bytes / 100) * 65 + ((in.total_ram_bytes % 100) * 65) / 100;
+    const uint64_t wired_limit = (in.total_ram_bytes / 100) * 55 + ((in.total_ram_bytes % 100) * 55) / 100;
     const bool swap_or_comp_pressure =
-        in.swap_growing ||
-        in.vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes ||
-        (in.total_ram_bytes > 0 && in.vm.valid && pinned_or_compressed > growth_pressure_limit);
+        in.growth_cooldown || !in.vm.valid || in.swap_growing ||
+        in.vm.swap_used_bytes >= metal_calm_swap_ceiling(pressure) ||
+        (in.total_ram_bytes > 0 &&
+         (in.vm.wired_bytes > wired_limit || pinned_or_compressed > growth_pressure_limit));
     if (swap_or_comp_pressure) {
         res.next_growth_samples = 0;
         return res;
     }
 
     const size_t growth_delta = target - held;
-    if (in.all_cached || growth_delta < kMetalGrowthMarginBytes + kMetalRefillCushionBytes ||
+    if (in.all_cached || growth_delta < kMetalGrowthMarginBytes ||
         (in.host_avail_bytes &&
          (*in.host_avail_bytes < res.host_reserve_bytes ||
           size_t(*in.host_avail_bytes - res.host_reserve_bytes) < kMetalGrowthMarginBytes))) {
@@ -289,9 +334,8 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
         (!in.host_avail_bytes ||
          (*in.host_avail_bytes >= res.host_reserve_bytes &&
           size_t(*in.host_avail_bytes - res.host_reserve_bytes) >= kMetalFastGrowthDeltaBytes));
-    const unsigned samples = in.growth_samples + 1;
-    if (!severe_underfill && samples < 2) {
-        res.next_growth_samples = samples;
+    if (!severe_underfill && (!in.growth_samples || !in.growth_sample_due)) {
+        res.next_growth_samples = 1;
         return res;
     }
     res.next_growth_samples = 0;

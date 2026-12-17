@@ -7,6 +7,7 @@
 // sums in the same order.  A row quantized here has the bytes native_quantize_q8_1() gives it (mmvq.cpp's
 // quantize_one()), as on CUDA.  Also the B6 mode of native_mmvq.hpp, which Qwen4 sets.
 #include "dev.hpp"
+#include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -272,14 +273,73 @@ void gdn_norm_gates(float* qkv, float* alpha, float* beta, const float* dt, cons
 // value head
 void gdn_out_sigmoid(float* out, const float* z, const float* o_norm, int dim, int n_head, int rows, float norm_eps,
                      void* stream) {
+    size_t pitch;   // a prompt's z may lie in q4_split_2d()'s source (q4_split_view.hpp)
+    const float* zs = q4_split_view(z, size_t(n_head) * dim, &pitch);
     with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
         const size_t at = size_t(c.bx()) * dim + c.tx();
         const float o = out[at];
         const float os = block_sum(o * o, part, it, dim);
-        const float gate = z[at];
+        const int row = c.bx() / n_head, h = c.bx() - row * n_head;
+        const float gate = zs[size_t(row) * pitch + size_t(h) * dim + c.tx()];
         out[at] = o / sycl::sqrt(os / float(dim) + norm_eps) * o_norm[c.tx()] * sigmoid(gate);
     });
+}
+
+// state_reg() of a read-only verify window (qwen4.cu's q4_gdn_state_reg_ro_kernel): the same loads, the same fmas and
+// warp_sum()s in the same order, so the outputs have its bits, but the live state is only read and no snapshot is
+// written.  q4_gdn_commit_all_layers() then takes the accepted rows' updates with the same arithmetic.
+template <int PER>
+inline void state_reg_ro(const Cu& c, const float* qkv, const float* decay, const float* share, const float* s,
+                         float* out, int dim, int n_head, int k_heads, int rows) {
+    const int per_head = dim / (c.dx() / WARP);
+    const int h = c.bx() / per_head, hk = h % k_heads;
+    const int j = (c.bx() % per_head) * (c.dx() / WARP) + c.tx() / WARP;
+    const int lane = c.tx() & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+    const size_t mine = (size_t(h) * dim + j) * dim;
+    const float* col = s + mine;
+    float st[PER], qa[PER], ka[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) st[k] = col[lane + k * WARP];
+    auto fetch = [&](int row, float* qq, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + size_t(row) * rn;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            qq[k] = x[size_t(hk) * dim + lane + k * WARP];
+            kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+        }
+        v = x[2 * keys + size_t(h) * dim + j];
+        dc = decay[size_t(row) * n_head + h];
+        sh = share[size_t(row) * n_head + h];
+    };
+    float va = 0.0f, da = 0.0f, sa = 0.0f;
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = sycl::fma(da * st[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = sycl::fma(da, st[k], ka[k] * delta);
+            st[k] = nv;
+            o = sycl::fma(nv, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            qa[k] = qb[k];
+            ka[k] = kb[k];
+        }
+        va = vb, da = db, sa = sb;
+    }
 }
 
 }  // namespace
@@ -386,6 +446,175 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
         const float y = o / sycl::sqrt(os / float(s_dim) + eps) * o_norm[d] * sigmoid(zz);
         out[at] = y;
         if (xq) q8_put(xq + size_t(t) * (d_inner >> 5), h * s_dim + d, y);
+    });
+}
+
+
+// ---- the read-only verify window (qwen4.cu's q4_gdn_decode_fused_ro and q4_gdn_commit_all_layers)
+//
+// q4_gdn_decode_fused() of a verify window that leaves the live `past` and `state` as they are: the short
+// convolution stashes each row's raw input in ro_raw_qkv and its normed output in ro_qkv (with the gates in ro_alpha /
+// ro_beta), and state_reg_ro() only reads the state.  Every output has q4_gdn_decode_fused()'s bits: each kernel below
+// is the one above with its writes of the live state (and the snapshots) taken out.  After the check,
+// q4_gdn_commit_all_layers() takes the accepted rows into every layer's past and state at once, with state_reg()'s
+// arithmetic, so the state is what q4_gdn_decode_fused() leaves after those rows: no copy of the whole state back.
+
+void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                            const float* dt, const float* a, const float* state, const float* o_norm,
+                            float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                            float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_decode_fused_ro: requires s_dim == 128");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+
+    // q4_gdn_conv_l2_gates_ro_kernel: q4_gdn_decode_fused()'s first kernel, the raw inputs stashed, past only read
+    with_local(stream, grid(conv_heads + 1, 1, 1, s_dim), 4, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int b = c.bx(), d = c.tx();
+        if (b == conv_heads) {
+            const int total = rows * v_heads;
+            for (int at = d; at < total; at += c.dx()) {
+                const int t = at / v_heads;
+                const int h = at - t * v_heads;
+                const float* ba = beta_alpha + size_t(t) * size_t(2 * v_heads);
+                const float raw_b = ba[h];
+                const float raw_a = ba[v_heads + h];
+                const float g = raw_a + dt[h];
+                ro_alpha[at] = sycl::exp((g > 20.0f ? g : sycl::log(1.0f + sycl::exp(g))) * a[h]);
+                ro_beta[at] = sigmoid(raw_b);
+            }
+            return;   // the whole work-group: the others' barriers are their own
+        }
+        const int d_inner = v_heads * s_dim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        const int ch = b * s_dim + d;
+        const bool is_q = b < k_heads;
+        const bool is_qk = b < 2 * k_heads;
+        const float q_scale = 1.0f / sycl::sqrt(float(s_dim));
+        const float* wc = conv_w + size_t(ch) * 4;
+        const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        const float* st = past + size_t(ch) * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int t = 0; t < rows; ++t) {
+            const float v = qkv_gate[size_t(t) * qg_stride + ch];
+            ro_raw_qkv[size_t(t) * conv_dim + ch] = v;
+            const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+            float y = sum * sigmoid(sum);
+            if (is_qk) {   // uniform over the work-group (a head of s_dim channels)
+                const float ss = block_sum_128(y * y, part, it);
+                y = y / sycl::sqrt(ss + eps);
+                if (is_q) y *= q_scale;
+            }
+            ro_qkv[size_t(t) * conv_dim + ch] = y;
+        }
+    });
+
+    // q4_gdn_state_reg_ro_kernel<4>: 128 work-items (4 columns) a work-group
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    const float* qkv_c = ro_qkv;
+    const float* decay = ro_alpha;
+    const float* share = ro_beta;
+    q(stream).parallel_for(grid(blocks, 1, 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        state_reg_ro<4>(Cu{it}, qkv_c, decay, share, state, out, s_dim, v_heads, k_heads, rows);
+    });
+
+    // q4_gdn_out_sigmoid_quant_kernel, as q4_gdn_decode_fused() launches it
+    QB* xq = (QB*) out_xq;
+    with_local(stream, grid(rows * v_heads, 1, 1, s_dim), 4, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int bh = c.bx();
+        const int t = bh / v_heads;
+        const int h = bh - t * v_heads;
+        const int d = c.tx();
+        const int d_inner = v_heads * s_dim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        const size_t at = size_t(bh) * s_dim + d;
+        const float o = out[at];
+        const float os = block_sum_128(o * o, part, it);
+        const float zz = qkv_gate[size_t(t) * qg_stride + size_t(conv_dim) + size_t(h) * s_dim + d];
+        const float y = o / sycl::sqrt(os / float(s_dim) + eps) * o_norm[d] * sigmoid(zz);
+        out[at] = y;
+        if (xq) q8_put(xq + size_t(t) * (d_inner >> 5), h * s_dim + d, y);
+    });
+}
+
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream) {
+    if (n_layers <= 0 || n_keep <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
+    constexpr int PER = 4;   // s_dim / WARP values a lane, as q4_gdn_state_reg_kernel<4>
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int threads = columns * WARP;   // 128 == s_dim
+    Q4CommitPath p{};
+    if (path) p = *path;
+    const bool use_path = path != nullptr;
+    // q4_gdn_commit_all_layers_kernel<4>: work-group x < state_blocks 4 columns of a layer's state (state_reg()'s
+    // layout), the rest a head of its conv channels; work-group y the layer
+    q(stream).parallel_for(grid(unsigned(state_blocks + conv_heads), unsigned(n_layers), 1, unsigned(threads)),
+                           [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const Cu c{it};
+        const Q4GdnRoLayer info = d_layers[c.by()];
+        const int bx = c.bx();
+        const int dim = s_dim, n_head = v_heads;
+        if (bx >= state_blocks) {
+            const int conv_dim = conv_heads * dim;
+            const int cb = bx - state_blocks;
+            if (cb >= conv_heads) return;
+            const int ch = cb * dim + c.tx();
+            float* st = info.past + size_t(ch) * 3;
+            float s0 = st[0], s1 = st[1], s2 = st[2];
+            for (int step = 0; step < n_keep; ++step) {
+                const int row = use_path ? (int) p.idx[step] : step;
+                const float v = info.raw_qkv[size_t(row) * conv_dim + ch];
+                s0 = s1;
+                s1 = s2;
+                s2 = v;
+            }
+            st[0] = s0;
+            st[1] = s1;
+            st[2] = s2;
+            return;
+        }
+        const int per_head = dim / (c.dx() / WARP);
+        const int h = bx / per_head, hk = h % k_heads;
+        const int j = (bx % per_head) * (c.dx() / WARP) + c.tx() / WARP;
+        const int lane = c.tx() & (WARP - 1);
+        if (j >= dim) return;
+        const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+        const size_t mine = (size_t(h) * dim + j) * dim;
+        float* col = info.state + mine;
+        float st[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) st[k] = col[lane + k * WARP];
+        for (int step = 0; step < n_keep; ++step) {
+            const int row = use_path ? (int) p.idx[step] : step;
+            const float* x = info.qkv + size_t(row) * rn;
+            float ka[PER];
+#pragma unroll
+            for (int k = 0; k < PER; ++k) ka[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+            const float va = x[2 * keys + size_t(h) * dim + j];
+            const float da = info.alpha[size_t(row) * n_head + h];
+            const float sa = info.beta[size_t(row) * n_head + h];
+            float sk = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) sk = sycl::fma(da * st[k], ka[k], sk);
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) st[k] = sycl::fma(da, st[k], ka[k] * delta);
+        }
+#pragma unroll
+        for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
     });
 }
 

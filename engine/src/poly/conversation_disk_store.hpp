@@ -257,8 +257,9 @@ public:
     /// Longest stored prefix of `prompt[0..n)` up to `n - 1` (live end or stored checkpoint).
     DiskMatch best(const int32_t* prompt, size_t n) const;
 
-    /// Whether a conversation with these exact tokens is stored or queued.
-    bool holds(const std::vector<int32_t>& ids) const;
+    /// Whether a conversation with these exact tokens is stored (and, when `required_checks` is non-empty,
+    /// carries every required checkpoint position).
+    bool holds(const std::vector<int32_t>& ids, const std::vector<int64_t>* required_checks = nullptr) const;
 
     /// Whether a content-addressed 4096-cell block file with `content_key` currently exists in the store index.
     bool has_block(uint64_t content_key) const;

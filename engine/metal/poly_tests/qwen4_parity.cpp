@@ -1,5 +1,7 @@
 // metal/poly_tests/qwen4_parity.cpp - CPU reference parity tests for all Metal Qwen4 kernels + gdn_step_sigmoid.
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -16,6 +18,8 @@
 #include <deque>
 #include <limits>
 #include <numeric>
+#include <random>
+#include <type_traits>
 #include <vector>
 
 namespace p = strata::poly;
@@ -2512,6 +2516,970 @@ int test_qsa_union_mpp_parity(g::Stream s) {
     return bad;
 }
 
+// 9) Regression tests for Apple10 decode optimizations:
+//    - q4_qsa_topk_small_{4,16} (register-cached parallel radix top-K for score_stride <= 4096)
+//    - q4_qsa_attend_gated_try / q4_qsa_merge_gate_q8_kernel (fused merge + sigmoid gate + Q8_1 quant)
+int test_qsa_topk_small_and_attend_gated(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+    std::mt19937 rng(202604);
+
+    // 9a) Verify hw_topo + STRATA_METAL_AUTOTUNE + STRATA_METAL_M5_DECODE default gating when env vars are unset.
+    auto check_auto_gate = [&](const char* env_name, auto set_ov, auto fn) {
+        if (p::metal_detail::parse_optional_bool_env(env_name) >= 0) return;
+        if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_M5_DECODE") >= 0) return;
+        set_ov(-1);
+        p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
+        t.is_apple10 = true;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        p::metal_detail::set_m5_decode_for_test(-1);
+        if (!fn()) {
+            std::printf("FAIL %s gate: expected true on simulated apple10 with autotune=1\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_metal_autotune_override_for_test(0);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false when autotune=0\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        p::metal_detail::set_m5_decode_for_test(0);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false when m5_decode=0\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_m5_decode_for_test(-1);
+        t.is_apple10 = false;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        if (fn()) {
+            std::printf("FAIL %s gate: expected false on simulated non-apple10\n", env_name);
+            ++bad;
+        }
+        p::metal_detail::set_m5_decode_for_test(-1);
+        p::metal_detail::set_metal_autotune_override_for_test(-1);
+        p::metal_detail::set_hw_topo_override_for_test(nullptr);
+    };
+    check_auto_gate("STRATA_METAL_QSA_TOPK_SMALL", p::set_qsa_topk_small_for_test, p::q4_metal_qsa_topk_small_enabled);
+    check_auto_gate("STRATA_METAL_QSA_MERGE_GATE_Q8", p::set_qsa_merge_gate_q8_for_test, p::q4_metal_qsa_merge_gate_q8_enabled);
+
+    // 9b) q4_qsa_topk_small_{4,16} bit-exact parity vs q4_qsa_topk_kernel across shapes, ties, NaN/Inf/-0/+0, at!=null, graph replay.
+    {
+        struct TopkCase {
+            const char* name;
+            int rows;
+            int score_stride;
+            int top_blocks;
+            int idx_block;
+            int64_t pos;
+            bool use_at;
+            int pattern;  // 0=random, 1=heavy_ties, 2=all_equal, 3=nan_inf_signed_zero
+        };
+        const TopkCase cases[] = {
+            {"trivial_small4",     4,  512, 512, 4,  1000, false, 0},
+            {"nv600_small4_r1",    1,  600, 512, 4,  2399, false, 0},
+            {"nv1024_small4_r4",   4, 1024, 512, 4,  4092, false, 0},
+            {"nv1024_ties_r8",     8, 1024, 512, 4,  4088, false, 1},
+            {"nv1024_equal_r2",    2, 1024, 256, 4,  4094, true,  2},
+            {"nv1024_nan_inf_r4",  4, 1024, 512, 4,  4092, true,  3},
+            {"nv1500_small16_r4",  4, 1536, 512, 4,  5996, false, 0},
+            {"nv4096_small16_r4",  4, 4096, 512, 4, 16380, false, 1},
+            {"nv4096_nan_at_r2",   2, 4096, 512, 4, 16382, true,  3},
+        };
+        std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+        for (const auto& tc : cases) {
+            const int sel_cap = tc.top_blocks * tc.idx_block + tc.idx_block;
+            std::vector<float> h_sc(size_t(tc.rows) * size_t(tc.score_stride), -INFINITY);
+            for (int r = 0; r < tc.rows; ++r) {
+                const int nv = int((tc.pos + r + 1) / tc.idx_block);
+                for (int b = 0; b < nv && b < tc.score_stride; ++b) {
+                    float v = dist(rng);
+                    if (tc.pattern == 1) {
+                        // Heavy exact ties near threshold + distinct tails
+                        v = (b % 7 == 0) ? 3.25f : ((b % 13 == 0) ? -1.5f : float((b * 17 + r * 3) % 29) * 0.25f);
+                    } else if (tc.pattern == 2) {
+                        v = 1.75f;
+                    } else if (tc.pattern == 3) {
+                        const int m = (b + r * 5) % 19;
+                        if (m == 0) v = std::numeric_limits<float>::quiet_NaN();
+                        else if (m == 1) v = -INFINITY;
+                        else if (m == 2) v = INFINITY;
+                        else if (m == 3) v = -0.0f;
+                        else if (m == 4) v = +0.0f;
+                    }
+                    h_sc[size_t(r) * size_t(tc.score_stride) + size_t(b)] = v;
+                }
+            }
+            Buffer dsc(h_sc);
+            Buffer dids0(size_t(tc.rows) * size_t(sel_cap) * 4), dcnt0(size_t(tc.rows) * 4);
+            Buffer dids1(size_t(tc.rows) * size_t(sel_cap) * 4), dcnt1(size_t(tc.rows) * 4);
+            Buffer dat(8);
+            const long long h_at = static_cast<long long>(tc.pos);
+            dat.put(&h_at, 8);
+            const long long* at_ptr = tc.use_at ? dat.as<long long>() : nullptr;
+            const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+            p::set_qsa_topk_small_for_test(0);
+            p::q4_qsa_topk(dsc.as(), tc.score_stride, dids0.as<int32_t>(), sel_cap, dcnt0.as<int32_t>(),
+                           tc.top_blocks, tc.idx_block, call_pos, tc.rows, s, at_ptr);
+            p::set_qsa_topk_small_for_test(1);
+            p::q4_qsa_topk(dsc.as(), tc.score_stride, dids1.as<int32_t>(), sel_cap, dcnt1.as<int32_t>(),
+                           tc.top_blocks, tc.idx_block, call_pos, tc.rows, s, at_ptr);
+            ck(g::stream_synchronize(s));
+
+            auto c0 = dcnt0.read<int32_t>(size_t(tc.rows));
+            auto c1 = dcnt1.read<int32_t>(size_t(tc.rows));
+            auto i0 = dids0.read<int32_t>(size_t(tc.rows) * size_t(sel_cap));
+            auto i1 = dids1.read<int32_t>(size_t(tc.rows) * size_t(sel_cap));
+            int mm = 0;
+            for (int r = 0; r < tc.rows; ++r) {
+                if (c0[size_t(r)] != c1[size_t(r)]) {
+                    if (mm < 4) std::printf("FAIL q4_qsa_topk_small %s r=%d cnt=%d ref=%d\n", tc.name, r, c1[size_t(r)], c0[size_t(r)]);
+                    ++mm;
+                    continue;
+                }
+                for (int j = 0; j < c0[size_t(r)]; ++j) {
+                    const size_t idx = size_t(r) * size_t(sel_cap) + size_t(j);
+                    if (i0[idx] != i1[idx]) {
+                        if (mm < 4) std::printf("FAIL q4_qsa_topk_small %s r=%d j=%d id=%d ref=%d\n", tc.name, r, j, i1[idx], i0[idx]);
+                        ++mm;
+                    }
+                }
+            }
+            std::printf("q4_qsa_topk_small %s: %d mismatches\n", tc.name, mm);
+            bad += mm;
+        }
+
+        // Graph capture + 2 replays for q4_qsa_topk_small_4 & q4_qsa_topk_small_16
+        for (int stride : {1024, 4096}) {
+            const int rows = 4, top_blocks = 512, idx_block = 4, sel_cap = top_blocks * idx_block + idx_block;
+            const int64_t pos = int64_t(stride) * idx_block - rows;
+            Buffer dsc(size_t(rows) * size_t(stride) * 4);
+            Buffer dids_g(size_t(rows) * size_t(sel_cap) * 4), dcnt_g(size_t(rows) * 4);
+            Buffer dids_r(size_t(rows) * size_t(sel_cap) * 4), dcnt_r(size_t(rows) * 4);
+
+            p::set_qsa_topk_small_for_test(1);
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_qsa_topk(dsc.as(), stride, dids_g.as<int32_t>(), sel_cap, dcnt_g.as<int32_t>(),
+                           top_blocks, idx_block, pos, rows, s, nullptr);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+
+            int gmm = 0;
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<float> h_sc(size_t(rows) * size_t(stride));
+                for (float& v : h_sc) v = dist(rng);
+                dsc.put(h_sc.data(), h_sc.size() * 4);
+                ck(g::graph_launch(gx, s));
+                p::set_qsa_topk_small_for_test(0);
+                p::q4_qsa_topk(dsc.as(), stride, dids_r.as<int32_t>(), sel_cap, dcnt_r.as<int32_t>(),
+                               top_blocks, idx_block, pos, rows, s, nullptr);
+                ck(g::stream_synchronize(s));
+                auto cg = dcnt_g.read<int32_t>(size_t(rows)), cr = dcnt_r.read<int32_t>(size_t(rows));
+                auto ig = dids_g.read<int32_t>(size_t(rows) * size_t(sel_cap)), ir = dids_r.read<int32_t>(size_t(rows) * size_t(sel_cap));
+                for (int r = 0; r < rows; ++r) {
+                    if (cg[size_t(r)] != cr[size_t(r)]) ++gmm;
+                    else for (int j = 0; j < cr[size_t(r)]; ++j)
+                        if (ig[size_t(r) * size_t(sel_cap) + size_t(j)] != ir[size_t(r) * size_t(sel_cap) + size_t(j)]) ++gmm;
+                }
+            }
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+            std::printf("q4_qsa_topk_small graph stride=%d: %d mismatches\n", stride, gmm);
+            bad += gmm;
+        }
+        p::set_qsa_topk_small_for_test(-1);
+    }
+
+    // 9c) q4_qsa_attend_gated_try / q4_qsa_merge_gate_q8_kernel parity + guards (null_q8_scales, rows>16, small scratch) + graph replay.
+    {
+        struct GateCase {
+            const char* name;
+            int rows;
+            int dim;
+            int n_head;
+            int n_kv;
+            int use_q8;
+            bool write_out;
+            int mpp_mode;  // 0=standard split, 1=union-MPP split if ready
+        };
+        const GateCase cases[] = {
+            {"f16_d128_r1_noout",  1, 128,  8, 2, 0, false, 0},
+            {"q8_d128_r2_out",     2, 128,  8, 2, 1, true,  0},
+            {"f16_d256_r1_noout",  1, 256, 16, 2, 0, false, 0},
+            {"q8_d256_r1_out",     1, 256, 16, 2, 1, true,  0},
+            {"q8_d256_r4_std",     4, 256, 16, 2, 1, false, 0},
+            {"q8_d256_r4_mpp",     4, 256, 16, 2, 1, false, 1},
+            {"f16_d256_r4_mpp",    4, 256, 16, 2, 0, true,  1},
+        };
+        const int n_cache = 256, sel_cap = 160;
+        for (const auto& tc : cases) {
+            setenv("STRATA_METAL_QSA_MPP", tc.mpp_mode ? "1" : "0", 1);
+            const float scale = 1.0f / std::sqrt(float(tc.dim));
+            auto q = values(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim), 0.4f);
+            auto qg = values(size_t(tc.rows) * size_t(tc.n_head) * size_t(2 * tc.dim), 0.7f);
+            auto kf = values(size_t(n_cache) * size_t(tc.n_kv) * size_t(tc.dim), 0.5f);
+            auto vf = values(size_t(n_cache) * size_t(tc.n_kv) * size_t(tc.dim), 0.5f);
+            std::vector<int32_t> h_ids(size_t(tc.rows) * size_t(sel_cap), 0), h_cnt(size_t(tc.rows), 0);
+            for (int r = 0; r < tc.rows; ++r) {
+                h_cnt[size_t(r)] = 96 + (r * 13) % 60;
+                for (int j = 0; j < h_cnt[size_t(r)]; ++j)
+                    h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = (j * 5 + r * 3) % n_cache;
+            }
+            Buffer dq(q), dqg(qg), dkf(kf), dvf(vf), dids(h_ids.size() * 4), dcnt(size_t(tc.rows) * 4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), h_cnt.size() * 4);
+
+            const size_t kv_cols = size_t(tc.n_kv) * size_t(tc.dim);
+            Buffer dk16(tc.use_q8 ? 4 : size_t(n_cache) * kv_cols * 2);
+            Buffer dv16(tc.use_q8 ? 4 : size_t(n_cache) * kv_cols * 2);
+            Buffer dkc(tc.use_q8 ? size_t(n_cache) * kv_cols : 4);
+            Buffer dks(tc.use_q8 ? size_t(n_cache) * (kv_cols / 32) * 2 : 4);
+            Buffer dvc(tc.use_q8 ? size_t(n_cache) * kv_cols : 4);
+            Buffer dvs(tc.use_q8 ? size_t(n_cache) * (kv_cols / 32) * 2 : 4);
+            if (tc.use_q8) {
+                p::store_q8(dkf.as(), dkc.as<int8_t>(), dks.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+                p::store_q8(dvf.as(), dvc.as<int8_t>(), dvs.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            } else {
+                p::store_f16(dkf.as(), dk16.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+                p::store_f16(dvf.as(), dv16.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            }
+
+            const size_t n_chunks = size_t((sel_cap + 63) / 64);
+            const size_t part_floats = size_t(tc.rows) * size_t(tc.n_head) * n_chunks * size_t(tc.dim + 2);
+            const size_t q8_b = k::native_q8_1_bytes(tc.n_head * tc.dim, tc.rows);
+            Buffer dpart(part_floats * 4);
+            Buffer dout_ref(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim) * 4);
+            Buffer dout_got(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim) * 4);
+            Buffer dq8_ref(q8_b), dq8_got(q8_b);
+            std::vector<float> sentinel(size_t(tc.rows) * size_t(tc.n_head) * size_t(tc.dim), 777.0f);
+            dout_got.put(sentinel.data(), sentinel.size() * 4);
+
+            p::Kvq8 kq = tc.use_q8 ? p::Kvq8{dkc.as<int8_t>(), dks.as<uint16_t>()} : p::Kvq8{};
+            p::Kvq8 vq = tc.use_q8 ? p::Kvq8{dvc.as<int8_t>(), dvs.as<uint16_t>()} : p::Kvq8{};
+
+            // Baseline unfused: q4_qsa_attend + q4_mul_sigmoid_q8_1
+            const uint64_t u0 = g::metal::stats().dispatches;
+            p::q4_qsa_attend(dq.as(), tc.use_q8 ? nullptr : dk16.as<uint16_t>(), tc.use_q8 ? nullptr : dv16.as<uint16_t>(),
+                             kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), dout_ref.as(),
+                             dpart.as(), part_floats, tc.dim, tc.n_head, tc.n_kv, tc.rows, scale, 0, s);
+            p::q4_mul_sigmoid_q8_1(dout_ref.as(), dqg.as(), dq8_ref.ptr, tc.dim, tc.n_head, tc.rows, s);
+            const uint64_t u1 = g::metal::stats().dispatches;
+
+            // Fused: q4_qsa_attend_gated_try
+            p::set_qsa_merge_gate_q8_for_test(1);
+            const uint64_t f0 = g::metal::stats().dispatches;
+            const bool ok = p::q4_qsa_attend_gated_try(
+                dq.as(), tc.use_q8 ? nullptr : dk16.as<uint16_t>(), tc.use_q8 ? nullptr : dv16.as<uint16_t>(),
+                kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                tc.write_out ? dout_got.as() : nullptr, dqg.as(), dq8_got.ptr,
+                dpart.as(), part_floats, tc.dim, tc.n_head, tc.n_kv, tc.rows, scale, 0, s);
+            const uint64_t f1 = g::metal::stats().dispatches;
+            ck(g::stream_synchronize(s));
+
+            if (!ok || (f1 - f0) + 1 != (u1 - u0)) {
+                std::printf("FAIL q4_qsa_attend_gated %s: ok=%d fused_disp=%llu unfused_disp=%llu\n",
+                            tc.name, int(ok),
+                            static_cast<unsigned long long>(f1 - f0),
+                            static_cast<unsigned long long>(u1 - u0));
+                ++bad;
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated %s q8", tc.name);
+            bad += compare_q8_bytes(dq8_got, dq8_ref, q8_b, lbl);
+            if (tc.write_out) {
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated %s out", tc.name);
+                bad += compare(dout_got.read(sentinel.size()), dout_ref.read(sentinel.size()), lbl, 1e-5f);
+            } else {
+                auto got_o = dout_got.read(sentinel.size());
+                int touched = 0;
+                for (float v : got_o) if (v != 777.0f) ++touched;
+                if (touched != 0) {
+                    std::printf("FAIL q4_qsa_attend_gated %s: nullptr out unexpectedly modified (%d elems)\n", tc.name, touched);
+                    ++bad;
+                }
+            }
+        }
+
+        // Guard checks (disabled, rows=20, part_floats too small, null_q8_scales) must all return false with 0 dispatches.
+        {
+            setenv("STRATA_METAL_QSA_MPP", "0", 1);
+            const int dim = 256, n_head = 16, n_kv = 2, rows = 2;
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            const size_t part_floats = size_t(rows) * size_t(n_head) * 3u * size_t(dim + 2);
+            Buffer dq(size_t(rows) * n_head * dim * 4), dqg(size_t(rows) * n_head * 2 * dim * 4);
+            Buffer dkc(64 * n_kv * dim), dks(64 * n_kv * (dim / 32) * 2);
+            Buffer dvc(64 * n_kv * dim), dvs(64 * n_kv * (dim / 32) * 2);
+            Buffer dids(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4), dpart(part_floats * 4), dq8(q8_b);
+            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+
+            auto expect_false = [&](const char* lbl, int r_in, size_t pf_in, p::Kvq8 k_in, p::Kvq8 v_in, int en) {
+                p::set_qsa_merge_gate_q8_for_test(en);
+                const uint64_t d0 = g::metal::stats().dispatches;
+                const bool ok = p::q4_qsa_attend_gated_try(
+                    dq.as(), nullptr, nullptr, k_in, v_in, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                    nullptr, dqg.as(), dq8.ptr, dpart.as(), pf_in, dim, n_head, n_kv, r_in, 0.0625f, 0, s);
+                const uint64_t d1 = g::metal::stats().dispatches;
+                if (ok || d1 != d0) {
+                    std::printf("FAIL q4_qsa_attend_gated guard %s: ok=%d dispatches=%llu (want false, 0)\n",
+                                lbl, int(ok), static_cast<unsigned long long>(d1 - d0));
+                    ++bad;
+                }
+            };
+            expect_false("disabled",       rows, part_floats, kq, vq, 0);
+            expect_false("rows_gt_16",     20,   part_floats * 10, kq, vq, 1);
+            expect_false("small_scratch",  rows, 16, kq, vq, 1);
+            expect_false("null_kq8_scale", rows, part_floats, p::Kvq8{dkc.as<int8_t>(), nullptr}, vq, 1);
+            expect_false("null_vq8_scale", rows, part_floats, kq, p::Kvq8{dvc.as<int8_t>(), nullptr}, 1);
+        }
+
+        // Graph capture + 2 replays for q4_qsa_attend_gated_try (Q8_0 KV, rows=1, dim=256)
+        {
+            setenv("STRATA_METAL_QSA_MPP", "0", 1);
+            const int rows = 1, dim = 256, n_head = 16, n_kv = 2;
+            const float scale = 1.0f / std::sqrt(float(dim));
+            const size_t kv_cols = size_t(n_kv) * size_t(dim);
+            auto kf = values(size_t(n_cache) * kv_cols, 0.5f);
+            auto vf = values(size_t(n_cache) * kv_cols, 0.5f);
+            std::vector<int32_t> h_ids(size_t(sel_cap), 0), h_cnt(1, 128);
+            for (int j = 0; j < 128; ++j) h_ids[size_t(j)] = (j * 2) % n_cache;
+            Buffer dkf(kf), dvf(vf), dkc(size_t(n_cache) * kv_cols), dks(size_t(n_cache) * (kv_cols / 32) * 2);
+            Buffer dvc(size_t(n_cache) * kv_cols), dvs(size_t(n_cache) * (kv_cols / 32) * 2);
+            p::store_q8(dkf.as(), dkc.as<int8_t>(), dks.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            p::store_q8(dvf.as(), dvc.as<int8_t>(), dvs.as<uint16_t>(), int(kv_cols), 0, n_cache, s);
+            Buffer dids(size_t(sel_cap) * 4), dcnt(4);
+            dids.put(h_ids.data(), h_ids.size() * 4);
+            dcnt.put(h_cnt.data(), 4);
+            const size_t part_floats = size_t(n_head) * size_t((sel_cap + 63) / 64) * size_t(dim + 2);
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            Buffer dq(size_t(n_head) * size_t(dim) * 4), dqg(size_t(n_head) * size_t(2 * dim) * 4);
+            Buffer dpart(part_floats * 4), dout_ref(size_t(n_head) * size_t(dim) * 4), dq8_g(q8_b), dq8_r(q8_b);
+            p::Kvq8 kq{dkc.as<int8_t>(), dks.as<uint16_t>()}, vq{dvc.as<int8_t>(), dvs.as<uint16_t>()};
+
+            p::set_qsa_merge_gate_q8_for_test(1);
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            const bool cap_ok = p::q4_qsa_attend_gated_try(
+                dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                nullptr, dqg.as(), dq8_g.ptr, dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+            if (!cap_ok) { std::printf("FAIL q4_qsa_attend_gated graph capture returned false\n"); ++bad; }
+
+            for (int rep = 0; rep < 2; ++rep) {
+                auto q = values(size_t(n_head) * size_t(dim), 0.35f + 0.1f * rep);
+                auto qg = values(size_t(n_head) * size_t(2 * dim), 0.6f + 0.15f * rep);
+                dq.put(q.data(), q.size() * 4);
+                dqg.put(qg.data(), qg.size() * 4);
+                ck(g::graph_launch(gx, s));
+                p::q4_qsa_attend(dq.as(), nullptr, nullptr, kq, vq, dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                                 dout_ref.as(), dpart.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, s);
+                p::q4_mul_sigmoid_q8_1(dout_ref.as(), dqg.as(), dq8_r.ptr, dim, n_head, rows, s);
+                ck(g::stream_synchronize(s));
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "q4_qsa_attend_gated graph rep=%d", rep);
+                bad += compare_q8_bytes(dq8_g, dq8_r, q8_b, lbl);
+            }
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+        }
+
+        unsetenv("STRATA_METAL_QSA_MPP");
+        p::set_qsa_merge_gate_q8_for_test(-1);
+    }
+
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
+int test_commit_compact_layer_cache_invalidation(g::Stream s) {
+    int bad = 0;
+
+    auto compare_exact_bytes = [](const Buffer& got, const void* ref, size_t nbytes, const char* label) -> int {
+        auto gv = got.read<uint8_t>(nbytes);
+        const auto* rv = static_cast<const uint8_t*>(ref);
+        int mm = 0;
+        for (size_t i = 0; i < nbytes; ++i) {
+            if (gv[i] != rv[i]) ++mm;
+        }
+        if (mm > 0) std::printf("FAIL %s: %d byte mismatches out of %zu\n", label, mm, nbytes);
+        return mm;
+    };
+
+    auto make_kv_codes = [](uint32_t tag, int n_slots, size_t cs) {
+        std::vector<int8_t> v(size_t(n_slots) * cs);
+        for (int t = 0; t < n_slots; ++t) {
+            for (size_t j = 0; j < cs; ++j) {
+                const uint32_t h = (tag * 37u + uint32_t(t) * 19u + uint32_t(j) * 5u) % 241u;
+                v[size_t(t) * cs + j] = static_cast<int8_t>(int(h) - 120);
+            }
+        }
+        return v;
+    };
+    auto make_kv_scales = [](uint32_t tag, int n_slots, size_t ss) {
+        std::vector<uint16_t> v(size_t(n_slots) * ss);
+        for (int t = 0; t < n_slots; ++t) {
+            for (size_t j = 0; j < ss; ++j) {
+                v[size_t(t) * ss + j] =
+                    static_cast<uint16_t>(0x3000u + ((tag * 41u + uint32_t(t) * 17u + uint32_t(j) * 7u) & 0x0FFFu));
+            }
+        }
+        return v;
+    };
+    auto compact_rows_ref = [](auto& vec, size_t row_elems, int64_t pos0, int n_keep, const p::Q4CommitPath& path) {
+        using Elem = typename std::remove_reference_t<decltype(vec)>::value_type;
+        for (int step = 1; step < n_keep; ++step) {
+            const int src = int(path.idx[step]);
+            if (src == step) continue;
+            std::memcpy(vec.data() + size_t(pos0 + step) * row_elems,
+                        vec.data() + size_t(pos0 + src) * row_elems,
+                        row_elems * sizeof(Elem));
+        }
+    };
+
+    // 1) q4_kv_compact_all_layers: stale-cache + async back-to-back safety + >64-layer growth + capture safety.
+    {
+        const int n_kv = 2, head_dim = 64, n_slots = 12, n_keep = 3;
+        const size_t q8_rs = 128, ss = q8_rs >> 5;
+        const int64_t pos0 = 4;
+        p::Q4CommitPath path{};
+        path.idx[0] = 0;
+        path.idx[1] = 2;
+        path.idx[2] = 4;
+
+        struct KvLayerBufs {
+            std::vector<int8_t> kc_init, vc_init;
+            std::vector<uint16_t> ks_init, vs_init;
+            Buffer kc, vc, ks, vs;
+            KvLayerBufs(std::vector<int8_t> kci, std::vector<int8_t> vci,
+                        std::vector<uint16_t> ksi, std::vector<uint16_t> vsi)
+                : kc_init(std::move(kci)), vc_init(std::move(vci)),
+                  ks_init(std::move(ksi)), vs_init(std::move(vsi)),
+                  kc(kc_init.size()), vc(vc_init.size()),
+                  ks(ks_init.size() * sizeof(uint16_t)), vs(vs_init.size() * sizeof(uint16_t)) {
+                kc.put(kc_init.data(), kc_init.size());
+                vc.put(vc_init.data(), vc_init.size());
+                ks.put(ks_init.data(), ks_init.size() * sizeof(uint16_t));
+                vs.put(vs_init.data(), vs_init.size() * sizeof(uint16_t));
+            }
+            void reset() {
+                kc.put(kc_init.data(), kc_init.size());
+                vc.put(vc_init.data(), vc_init.size());
+                ks.put(ks_init.data(), ks_init.size() * sizeof(uint16_t));
+                vs.put(vs_init.data(), vs_init.size() * sizeof(uint16_t));
+            }
+            p::Q4KvCompactLayer desc() const {
+                return p::Q4KvCompactLayer{kc.ptr, vc.ptr, ks.ptr, vs.ptr, nullptr, nullptr};
+            }
+        };
+
+        // 1a) Back-to-back async calls reusing exact d_layers and hl[0].k_primary while replacing all other pointers.
+        KvLayerBufs a0(make_kv_codes(1, n_slots, q8_rs), make_kv_codes(2, n_slots, q8_rs),
+                       make_kv_scales(3, n_slots, ss), make_kv_scales(4, n_slots, ss));
+        KvLayerBufs a1(make_kv_codes(5, n_slots, q8_rs), make_kv_codes(6, n_slots, q8_rs),
+                       make_kv_scales(7, n_slots, ss), make_kv_scales(8, n_slots, ss));
+        KvLayerBufs b0(make_kv_codes(9, n_slots, q8_rs), make_kv_codes(10, n_slots, q8_rs),
+                       make_kv_scales(11, n_slots, ss), make_kv_scales(12, n_slots, ss));
+        KvLayerBufs b1(make_kv_codes(13, n_slots, q8_rs), make_kv_codes(14, n_slots, q8_rs),
+                       make_kv_scales(15, n_slots, ss), make_kv_scales(16, n_slots, ss));
+
+        Buffer d_layers(2 * sizeof(p::Q4KvCompactLayer));
+        p::Q4KvCompactLayer hl_a[2] = {a0.desc(), a1.desc()};
+        p::Q4KvCompactLayer hl_b[2] = {
+            p::Q4KvCompactLayer{a0.kc.ptr, b0.vc.ptr, b0.ks.ptr, b0.vs.ptr, nullptr, nullptr},
+            b1.desc()
+        };
+        std::memcpy(g::host_view(d_layers.ptr), hl_a, sizeof(hl_a));
+
+        // Call #1 on (A0, A1)
+        p::q4_kv_compact_all_layers(d_layers.as<p::Q4KvCompactLayer>(), 2, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+        // No sync! Immediately overwrite d_layers in-place keeping d_layers and hl[0].k_primary identical.
+        std::memcpy(g::host_view(d_layers.ptr), hl_b, sizeof(hl_b));
+        // Call #2 on ({A0.kc, B0.vc/ks/vs}, B1)
+        p::q4_kv_compact_all_layers(d_layers.as<p::Q4KvCompactLayer>(), 2, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+        ck(g::stream_synchronize(s));
+
+        auto ref_a0_kc = a0.kc_init;
+        compact_rows_ref(ref_a0_kc, q8_rs, pos0, n_keep, path);
+        compact_rows_ref(ref_a0_kc, q8_rs, pos0, n_keep, path);  // shared across Call #1 and Call #2
+        auto ref_a0_vc = a0.vc_init; compact_rows_ref(ref_a0_vc, q8_rs, pos0, n_keep, path);
+        auto ref_a0_ks = a0.ks_init; compact_rows_ref(ref_a0_ks, ss, pos0, n_keep, path);
+        auto ref_a0_vs = a0.vs_init; compact_rows_ref(ref_a0_vs, ss, pos0, n_keep, path);
+
+        auto ref_a1_kc = a1.kc_init; compact_rows_ref(ref_a1_kc, q8_rs, pos0, n_keep, path);
+        auto ref_a1_vc = a1.vc_init; compact_rows_ref(ref_a1_vc, q8_rs, pos0, n_keep, path);
+        auto ref_a1_ks = a1.ks_init; compact_rows_ref(ref_a1_ks, ss, pos0, n_keep, path);
+        auto ref_a1_vs = a1.vs_init; compact_rows_ref(ref_a1_vs, ss, pos0, n_keep, path);
+
+        auto ref_b0_vc = b0.vc_init; compact_rows_ref(ref_b0_vc, q8_rs, pos0, n_keep, path);
+        auto ref_b0_ks = b0.ks_init; compact_rows_ref(ref_b0_ks, ss, pos0, n_keep, path);
+        auto ref_b0_vs = b0.vs_init; compact_rows_ref(ref_b0_vs, ss, pos0, n_keep, path);
+
+        auto ref_b1_kc = b1.kc_init; compact_rows_ref(ref_b1_kc, q8_rs, pos0, n_keep, path);
+        auto ref_b1_vc = b1.vc_init; compact_rows_ref(ref_b1_vc, q8_rs, pos0, n_keep, path);
+        auto ref_b1_ks = b1.ks_init; compact_rows_ref(ref_b1_ks, ss, pos0, n_keep, path);
+        auto ref_b1_vs = b1.vs_init; compact_rows_ref(ref_b1_vs, ss, pos0, n_keep, path);
+
+        int kv_bad = 0;
+        kv_bad += compare_exact_bytes(a0.kc, ref_a0_kc.data(), ref_a0_kc.size(), "kv_compact stale A0.kc");
+        kv_bad += compare_exact_bytes(a0.vc, ref_a0_vc.data(), ref_a0_vc.size(), "kv_compact stale A0.vc");
+        kv_bad += compare_exact_bytes(a0.ks, ref_a0_ks.data(), ref_a0_ks.size() * 2, "kv_compact stale A0.ks");
+        kv_bad += compare_exact_bytes(a0.vs, ref_a0_vs.data(), ref_a0_vs.size() * 2, "kv_compact stale A0.vs");
+        kv_bad += compare_exact_bytes(a1.kc, ref_a1_kc.data(), ref_a1_kc.size(), "kv_compact stale A1.kc");
+        kv_bad += compare_exact_bytes(a1.vc, ref_a1_vc.data(), ref_a1_vc.size(), "kv_compact stale A1.vc");
+        kv_bad += compare_exact_bytes(a1.ks, ref_a1_ks.data(), ref_a1_ks.size() * 2, "kv_compact stale A1.ks");
+        kv_bad += compare_exact_bytes(a1.vs, ref_a1_vs.data(), ref_a1_vs.size() * 2, "kv_compact stale A1.vs");
+        kv_bad += compare_exact_bytes(b0.vc, ref_b0_vc.data(), ref_b0_vc.size(), "kv_compact stale B0.vc");
+        kv_bad += compare_exact_bytes(b0.ks, ref_b0_ks.data(), ref_b0_ks.size() * 2, "kv_compact stale B0.ks");
+        kv_bad += compare_exact_bytes(b0.vs, ref_b0_vs.data(), ref_b0_vs.size() * 2, "kv_compact stale B0.vs");
+        kv_bad += compare_exact_bytes(b1.kc, ref_b1_kc.data(), ref_b1_kc.size(), "kv_compact stale B1.kc");
+        kv_bad += compare_exact_bytes(b1.vc, ref_b1_vc.data(), ref_b1_vc.size(), "kv_compact stale B1.vc");
+        kv_bad += compare_exact_bytes(b1.ks, ref_b1_ks.data(), ref_b1_ks.size() * 2, "kv_compact stale B1.ks");
+        kv_bad += compare_exact_bytes(b1.vs, ref_b1_vs.data(), ref_b1_vs.size() * 2, "kv_compact stale B1.vs");
+        std::printf("q4_kv_compact_all_layers stale-cache & async: %d byte mismatches\n", kv_bad);
+        bad += kv_bad;
+
+        // 1b) Call #3: grow n_layers = 65 (> initial 64-entry cap) and verify layer 0 and layer 64 (and all layers).
+        {
+            const int n65 = 65;
+            const size_t code_layer_b = size_t(n_slots) * q8_rs;
+            const size_t scale_layer_n = size_t(n_slots) * ss;
+            std::vector<int8_t> h_kc(size_t(n65) * code_layer_b), h_vc(size_t(n65) * code_layer_b);
+            std::vector<uint16_t> h_ks(size_t(n65) * scale_layer_n), h_vs(size_t(n65) * scale_layer_n);
+            for (int l = 0; l < n65; ++l) {
+                auto lc = make_kv_codes(uint32_t(20 + l * 2), n_slots, q8_rs);
+                auto lvc = make_kv_codes(uint32_t(21 + l * 2), n_slots, q8_rs);
+                auto ls = make_kv_scales(uint32_t(20 + l * 2), n_slots, ss);
+                auto lvs = make_kv_scales(uint32_t(21 + l * 2), n_slots, ss);
+                std::memcpy(h_kc.data() + size_t(l) * code_layer_b, lc.data(), code_layer_b);
+                std::memcpy(h_vc.data() + size_t(l) * code_layer_b, lvc.data(), code_layer_b);
+                std::memcpy(h_ks.data() + size_t(l) * scale_layer_n, ls.data(), scale_layer_n * sizeof(uint16_t));
+                std::memcpy(h_vs.data() + size_t(l) * scale_layer_n, lvs.data(), scale_layer_n * sizeof(uint16_t));
+            }
+            Buffer d_kc(h_kc.size()), d_vc(h_vc.size());
+            Buffer d_ks(h_ks.size() * sizeof(uint16_t)), d_vs(h_vs.size() * sizeof(uint16_t));
+            d_kc.put(h_kc.data(), h_kc.size());
+            d_vc.put(h_vc.data(), h_vc.size());
+            d_ks.put(h_ks.data(), h_ks.size() * sizeof(uint16_t));
+            d_vs.put(h_vs.data(), h_vs.size() * sizeof(uint16_t));
+
+            Buffer d_layers65(size_t(n65) * sizeof(p::Q4KvCompactLayer));
+            std::vector<p::Q4KvCompactLayer> hl65(static_cast<size_t>(n65));
+            for (int l = 0; l < n65; ++l) {
+                hl65[size_t(l)] = p::Q4KvCompactLayer{
+                    static_cast<uint8_t*>(d_kc.ptr) + size_t(l) * code_layer_b,
+                    static_cast<uint8_t*>(d_vc.ptr) + size_t(l) * code_layer_b,
+                    static_cast<uint16_t*>(d_ks.ptr) + size_t(l) * scale_layer_n,
+                    static_cast<uint16_t*>(d_vs.ptr) + size_t(l) * scale_layer_n,
+                    nullptr, nullptr
+                };
+            }
+            std::memcpy(g::host_view(d_layers65.ptr), hl65.data(), size_t(n65) * sizeof(p::Q4KvCompactLayer));
+            p::q4_kv_compact_all_layers(d_layers65.as<p::Q4KvCompactLayer>(), n65, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::stream_synchronize(s));
+
+            for (int l = 0; l < n65; ++l) {
+                std::vector<int8_t> lc(h_kc.begin() + ptrdiff_t(size_t(l) * code_layer_b),
+                                       h_kc.begin() + ptrdiff_t(size_t(l + 1) * code_layer_b));
+                std::vector<int8_t> lvc(h_vc.begin() + ptrdiff_t(size_t(l) * code_layer_b),
+                                        h_vc.begin() + ptrdiff_t(size_t(l + 1) * code_layer_b));
+                std::vector<uint16_t> ls(h_ks.begin() + ptrdiff_t(size_t(l) * scale_layer_n),
+                                         h_ks.begin() + ptrdiff_t(size_t(l + 1) * scale_layer_n));
+                std::vector<uint16_t> lvs(h_vs.begin() + ptrdiff_t(size_t(l) * scale_layer_n),
+                                          h_vs.begin() + ptrdiff_t(size_t(l + 1) * scale_layer_n));
+                compact_rows_ref(lc, q8_rs, pos0, n_keep, path);
+                compact_rows_ref(lvc, q8_rs, pos0, n_keep, path);
+                compact_rows_ref(ls, ss, pos0, n_keep, path);
+                compact_rows_ref(lvs, ss, pos0, n_keep, path);
+                std::memcpy(h_kc.data() + size_t(l) * code_layer_b, lc.data(), code_layer_b);
+                std::memcpy(h_vc.data() + size_t(l) * code_layer_b, lvc.data(), code_layer_b);
+                std::memcpy(h_ks.data() + size_t(l) * scale_layer_n, ls.data(), scale_layer_n * sizeof(uint16_t));
+                std::memcpy(h_vs.data() + size_t(l) * scale_layer_n, lvs.data(), scale_layer_n * sizeof(uint16_t));
+            }
+            int g_bad = 0;
+            g_bad += compare_exact_bytes(d_kc, h_kc.data(), h_kc.size(), "kv_compact grow65 kc");
+            g_bad += compare_exact_bytes(d_vc, h_vc.data(), h_vc.size(), "kv_compact grow65 vc");
+            g_bad += compare_exact_bytes(d_ks, h_ks.data(), h_ks.size() * 2, "kv_compact grow65 ks");
+            g_bad += compare_exact_bytes(d_vs, h_vs.data(), h_vs.size() * 2, "kv_compact grow65 vs");
+            std::printf("q4_kv_compact_all_layers grow n_layers=65: %d byte mismatches\n", g_bad);
+            bad += g_bad;
+        }
+
+        // 1c) Stream capture with cache-hit pinning, >=4 dispatches (ICB compilation path), stale-in-capture, and replay.
+        {
+            KvLayerBufs c1(make_kv_codes(201, n_slots, q8_rs), make_kv_codes(202, n_slots, q8_rs),
+                           make_kv_scales(203, n_slots, ss), make_kv_scales(204, n_slots, ss));
+            KvLayerBufs c2(make_kv_codes(205, n_slots, q8_rs), make_kv_codes(206, n_slots, q8_rs),
+                           make_kv_scales(207, n_slots, ss), make_kv_scales(208, n_slots, ss));
+            KvLayerBufs c3(make_kv_codes(209, n_slots, q8_rs), make_kv_codes(210, n_slots, q8_rs),
+                           make_kv_scales(211, n_slots, ss), make_kv_scales(212, n_slots, ss));
+            KvLayerBufs c4(make_kv_codes(213, n_slots, q8_rs), make_kv_codes(214, n_slots, q8_rs),
+                           make_kv_scales(215, n_slots, ss), make_kv_scales(216, n_slots, ss));
+            KvLayerBufs c5(make_kv_codes(217, n_slots, q8_rs), make_kv_codes(218, n_slots, q8_rs),
+                           make_kv_scales(219, n_slots, ss), make_kv_scales(220, n_slots, ss));
+            KvLayerBufs c6(make_kv_codes(221, n_slots, q8_rs), make_kv_codes(222, n_slots, q8_rs),
+                           make_kv_scales(223, n_slots, ss), make_kv_scales(224, n_slots, ss));
+            KvLayerBufs c7(make_kv_codes(225, n_slots, q8_rs), make_kv_codes(226, n_slots, q8_rs),
+                           make_kv_scales(227, n_slots, ss), make_kv_scales(228, n_slots, ss));
+            Buffer d_cap(sizeof(p::Q4KvCompactLayer));
+            p::Q4KvCompactLayer d1 = c1.desc(), d2 = c2.desc(), d3 = c3.desc(), d4 = c4.desc();
+            p::Q4KvCompactLayer d5 = c5.desc(), d6 = c6.desc(), d7 = c7.desc();
+
+            // Prime C1 non-capturing so the first captured call is a cache hit, then reset C1 before capture.
+            std::memcpy(g::host_view(d_cap.ptr), &d1, sizeof(d1));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::stream_synchronize(s));
+            c1.reset();
+
+            // 4 dispatches inside capture -> triggers Metal ICB compilation (last_bal_disp >= 4):
+            // C1 (cache hit -> pins pre-capture table), C2/C3/C4 (in-capture misses -> retire & allocate fresh).
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d2, sizeof(d2));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d3, sizeof(d3));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d4, sizeof(d4));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+
+            // Non-capturing stale refresh before launching the captured ICB graph must not clobber captured tables.
+            std::memcpy(g::host_view(d_cap.ptr), &d5, sizeof(d5));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::graph_launch(gx, s));
+            ck(g::stream_synchronize(s));
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+
+            // Pure capture-hit pinning check: prime C6 non-capturing, capture only a cache hit on C6, then
+            // force a non-capturing miss (C7) before replay to prove hit-side pinning blocks in-place overwrite.
+            std::memcpy(g::host_view(d_cap.ptr), &d6, sizeof(d6));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::stream_synchronize(s));
+            c6.reset();
+            g::Graph gr_hit = nullptr;
+            g::GraphExec gx_hit = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::end_capture(s, &gr_hit));
+            ck(g::graph_instantiate(&gx_hit, gr_hit));
+            std::memcpy(g::host_view(d_cap.ptr), &d7, sizeof(d7));
+            p::q4_kv_compact_all_layers(d_cap.as<p::Q4KvCompactLayer>(), 1, 1, n_kv, head_dim, q8_rs, pos0, n_keep, path, s);
+            ck(g::graph_launch(gx_hit, s));
+            ck(g::stream_synchronize(s));
+            ck(g::graph_exec_destroy(gx_hit));
+            ck(g::graph_destroy(gr_hit));
+
+            auto check_kv_once = [&](const KvLayerBufs& buf, const char* tag) {
+                auto rkc = buf.kc_init; compact_rows_ref(rkc, q8_rs, pos0, n_keep, path);
+                auto rvc = buf.vc_init; compact_rows_ref(rvc, q8_rs, pos0, n_keep, path);
+                auto rks = buf.ks_init; compact_rows_ref(rks, ss, pos0, n_keep, path);
+                auto rvs = buf.vs_init; compact_rows_ref(rvs, ss, pos0, n_keep, path);
+                int m = 0;
+                m += compare_exact_bytes(buf.kc, rkc.data(), rkc.size(), tag);
+                m += compare_exact_bytes(buf.vc, rvc.data(), rvc.size(), tag);
+                m += compare_exact_bytes(buf.ks, rks.data(), rks.size() * 2, tag);
+                m += compare_exact_bytes(buf.vs, rvs.data(), rvs.size() * 2, tag);
+                return m;
+            };
+            int cap_bad = 0;
+            cap_bad += check_kv_once(c1, "kv_compact capture C1");
+            cap_bad += check_kv_once(c2, "kv_compact capture C2");
+            cap_bad += check_kv_once(c3, "kv_compact capture C3");
+            cap_bad += check_kv_once(c4, "kv_compact capture C4");
+            cap_bad += check_kv_once(c5, "kv_compact capture C5");
+            cap_bad += check_kv_once(c6, "kv_compact capture-hit C6");
+            cap_bad += check_kv_once(c7, "kv_compact capture-hit C7");
+            std::printf("q4_kv_compact_all_layers capture+ICB+replay: %d byte mismatches\n", cap_bad);
+            bad += cap_bad;
+        }
+    }
+
+    // 2) q4_gdn_commit_all_layers: stale-cache + async back-to-back safety + >64-layer growth + capture safety.
+    {
+        auto gdn_commit_ref = [](std::vector<float>& past, std::vector<float>& state,
+                                 const std::vector<float>& raw_qkv, const std::vector<float>& qkv,
+                                 const std::vector<float>& alpha, const std::vector<float>& beta,
+                                 int s_dim, int v_heads, int k_heads, int n_keep, const p::Q4CommitPath& path) {
+            const int conv_heads = 2 * k_heads + v_heads;
+            const int conv_dim = conv_heads * s_dim;
+            for (int c = 0; c < conv_dim; ++c) {
+                float s0 = past[size_t(c) * 3 + 0];
+                float s1 = past[size_t(c) * 3 + 1];
+                float s2 = past[size_t(c) * 3 + 2];
+                for (int step = 0; step < n_keep; ++step) {
+                    const int row = int(path.idx[step]);
+                    const float v = raw_qkv[size_t(row) * size_t(conv_dim) + size_t(c)];
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = v;
+                }
+                past[size_t(c) * 3 + 0] = s0;
+                past[size_t(c) * 3 + 1] = s1;
+                past[size_t(c) * 3 + 2] = s2;
+            }
+            const size_t keys = size_t(s_dim) * size_t(k_heads);
+            const size_t row_n = size_t(conv_dim);
+            for (int h = 0; h < v_heads; ++h) {
+                const int hk = h % k_heads;
+                for (int j = 0; j < s_dim; ++j) {
+                    float* col = state.data() + (size_t(h) * size_t(s_dim) + size_t(j)) * size_t(s_dim);
+                    for (int step = 0; step < n_keep; ++step) {
+                        const int row = int(path.idx[step]);
+                        const float* x = qkv.data() + size_t(row) * row_n;
+                        const float* ka = x + keys + size_t(hk) * size_t(s_dim);
+                        const float va = x[2 * keys + size_t(h) * size_t(s_dim) + size_t(j)];
+                        const float da = alpha[size_t(row) * size_t(v_heads) + size_t(h)];
+                        const float sa = beta[size_t(row) * size_t(v_heads) + size_t(h)];
+                        double sk = 0.0;
+                        for (int i = 0; i < s_dim; ++i) sk += double(da * col[i]) * double(ka[i]);
+                        const float delta = (va - float(sk)) * sa;
+                        for (int i = 0; i < s_dim; ++i) col[i] = da * col[i] + ka[i] * delta;
+                    }
+                }
+            }
+        };
+
+        auto make_floats = [](size_t n, float scale, float phase, float bias = 0.0f) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = bias + scale * std::sin(float(i) * 0.29f + phase);
+            return v;
+        };
+
+        struct GdnLayerBufs {
+            std::vector<float> past_init, state_init, raw_init, qkv_init, alpha_init, beta_init;
+            Buffer past, state, raw_qkv, qkv, alpha, beta;
+            GdnLayerBufs(int s_dim, int v_heads, int k_heads, int max_rows, float phase,
+                         const decltype(make_floats)& mk)
+                : past_init(mk(size_t(2 * k_heads + v_heads) * size_t(s_dim) * 3u, 0.5f, phase + 0.1f, 0.0f)),
+                  state_init(mk(size_t(v_heads) * size_t(s_dim) * size_t(s_dim), 0.2f, phase + 0.7f, 0.0f)),
+                  raw_init(mk(size_t(max_rows) * size_t(2 * k_heads + v_heads) * size_t(s_dim), 0.8f, phase + 1.3f, 0.0f)),
+                  qkv_init(mk(size_t(max_rows) * size_t(2 * k_heads + v_heads) * size_t(s_dim), 0.08f, phase + 2.1f, 0.0f)),
+                  alpha_init(mk(size_t(max_rows) * size_t(v_heads), 0.12f, phase + 3.0f, 0.78f)),
+                  beta_init(mk(size_t(max_rows) * size_t(v_heads), 0.12f, phase + 4.0f, 0.30f)),
+                  past(past_init), state(state_init), raw_qkv(raw_init),
+                  qkv(qkv_init), alpha(alpha_init), beta(beta_init) {}
+            void reset_live() {
+                past.put(past_init.data(), past_init.size() * sizeof(float));
+                state.put(state_init.data(), state_init.size() * sizeof(float));
+            }
+            p::Q4GdnRoLayer desc() const {
+                return p::Q4GdnRoLayer{past.as(), state.as(), raw_qkv.as(), qkv.as(), alpha.as(), beta.as()};
+            }
+        };
+
+        // 2a) Back-to-back async calls reusing exact d_layers, h_layers[0].past, h_layers[0].raw_qkv.
+        {
+            const int s_dim = 128, v_heads = 2, k_heads = 2, n_keep = 2, max_rows = 4;
+            p::Q4CommitPath path{};
+            path.idx[0] = 0;
+            path.idx[1] = 2;
+
+            GdnLayerBufs ga0(s_dim, v_heads, k_heads, max_rows, 0.5f, make_floats);
+            GdnLayerBufs ga1(s_dim, v_heads, k_heads, max_rows, 2.3f, make_floats);
+            GdnLayerBufs gb0(s_dim, v_heads, k_heads, max_rows, 5.1f, make_floats);
+            GdnLayerBufs gb1(s_dim, v_heads, k_heads, max_rows, 7.9f, make_floats);
+
+            Buffer d_layers(2 * sizeof(p::Q4GdnRoLayer));
+            p::Q4GdnRoLayer hl_a[2] = {ga0.desc(), ga1.desc()};
+            p::Q4GdnRoLayer hl_b[2] = {
+                p::Q4GdnRoLayer{ga0.past.as(), gb0.state.as(), ga0.raw_qkv.as(),
+                                gb0.qkv.as(), gb0.alpha.as(), gb0.beta.as()},
+                gb1.desc()
+            };
+            std::memcpy(g::host_view(d_layers.ptr), hl_a, sizeof(hl_a));
+
+            // Call #1 on (G_A0, G_A1)
+            p::q4_gdn_commit_all_layers(d_layers.as<p::Q4GdnRoLayer>(), 2, s_dim, v_heads, k_heads, n_keep, &path, s);
+            // No sync! Immediately overwrite d_layers keeping d_layers, h_layers[0].past, h_layers[0].raw_qkv identical.
+            std::memcpy(g::host_view(d_layers.ptr), hl_b, sizeof(hl_b));
+            // Call #2 on ({G_A0.past/raw_qkv, G_B0.state/qkv/alpha/beta}, G_B1)
+            p::q4_gdn_commit_all_layers(d_layers.as<p::Q4GdnRoLayer>(), 2, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::stream_synchronize(s));
+
+            auto ref_ga0_past = ga0.past_init, ref_ga0_state = ga0.state_init;
+            gdn_commit_ref(ref_ga0_past, ref_ga0_state, ga0.raw_init, ga0.qkv_init, ga0.alpha_init, ga0.beta_init,
+                           s_dim, v_heads, k_heads, n_keep, path);
+            // Call #2 updated ga0.past a second time (with ga0.raw_qkv) and updated gb0.state (with gb0.qkv/alpha/beta).
+            auto ref_gb0_state = gb0.state_init;
+            gdn_commit_ref(ref_ga0_past, ref_gb0_state, ga0.raw_init, gb0.qkv_init, gb0.alpha_init, gb0.beta_init,
+                           s_dim, v_heads, k_heads, n_keep, path);
+
+            auto ref_ga1_past = ga1.past_init, ref_ga1_state = ga1.state_init;
+            gdn_commit_ref(ref_ga1_past, ref_ga1_state, ga1.raw_init, ga1.qkv_init, ga1.alpha_init, ga1.beta_init,
+                           s_dim, v_heads, k_heads, n_keep, path);
+
+            auto ref_gb1_past = gb1.past_init, ref_gb1_state = gb1.state_init;
+            gdn_commit_ref(ref_gb1_past, ref_gb1_state, gb1.raw_init, gb1.qkv_init, gb1.alpha_init, gb1.beta_init,
+                           s_dim, v_heads, k_heads, n_keep, path);
+
+            bad += compare(ga0.past.read(ref_ga0_past.size()), ref_ga0_past, "gdn_commit stale GA0.past", 1e-5f);
+            bad += compare(ga0.state.read(ref_ga0_state.size()), ref_ga0_state, "gdn_commit stale GA0.state", 1e-4f);
+            bad += compare(ga1.past.read(ref_ga1_past.size()), ref_ga1_past, "gdn_commit stale GA1.past", 1e-5f);
+            bad += compare(ga1.state.read(ref_ga1_state.size()), ref_ga1_state, "gdn_commit stale GA1.state", 1e-4f);
+            bad += compare(gb0.state.read(ref_gb0_state.size()), ref_gb0_state, "gdn_commit stale GB0.state", 1e-4f);
+            bad += compare(gb1.past.read(ref_gb1_past.size()), ref_gb1_past, "gdn_commit stale GB1.past", 1e-5f);
+            bad += compare(gb1.state.read(ref_gb1_state.size()), ref_gb1_state, "gdn_commit stale GB1.state", 1e-4f);
+        }
+
+        // 2b) Grow n_layers = 65 (> initial 64-entry cap) and verify layer 0 and layer 64.
+        {
+            const int n65 = 65, s_dim = 128, v_heads = 1, k_heads = 1, n_keep = 2, max_rows = 4;
+            const size_t conv_dim = size_t(2 * k_heads + v_heads) * size_t(s_dim);
+            const size_t past_n = conv_dim * 3u;
+            const size_t state_n = size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+            const size_t qkv_n = size_t(max_rows) * conv_dim;
+            const size_t ab_n = size_t(max_rows) * size_t(v_heads);
+            p::Q4CommitPath path{};
+            path.idx[0] = 0;
+            path.idx[1] = 2;
+
+            auto h_past = make_floats(size_t(n65) * past_n, 0.5f, 1.1f);
+            auto h_state = make_floats(size_t(n65) * state_n, 0.2f, 2.2f);
+            auto h_raw = make_floats(size_t(n65) * qkv_n, 0.8f, 3.3f);
+            auto h_qkv = make_floats(size_t(n65) * qkv_n, 0.08f, 4.4f);
+            auto h_alpha = make_floats(size_t(n65) * ab_n, 0.12f, 5.5f, 0.78f);
+            auto h_beta = make_floats(size_t(n65) * ab_n, 0.12f, 6.6f, 0.30f);
+
+            Buffer d_past(h_past), d_state(h_state), d_raw(h_raw), d_qkv(h_qkv), d_alpha(h_alpha), d_beta(h_beta);
+            Buffer d_layers65(size_t(n65) * sizeof(p::Q4GdnRoLayer));
+            std::vector<p::Q4GdnRoLayer> hl65(static_cast<size_t>(n65));
+            for (int l = 0; l < n65; ++l) {
+                hl65[size_t(l)] = p::Q4GdnRoLayer{
+                    d_past.as() + size_t(l) * past_n,
+                    d_state.as() + size_t(l) * state_n,
+                    d_raw.as() + size_t(l) * qkv_n,
+                    d_qkv.as() + size_t(l) * qkv_n,
+                    d_alpha.as() + size_t(l) * ab_n,
+                    d_beta.as() + size_t(l) * ab_n
+                };
+            }
+            std::memcpy(g::host_view(d_layers65.ptr), hl65.data(), size_t(n65) * sizeof(p::Q4GdnRoLayer));
+            p::q4_gdn_commit_all_layers(d_layers65.as<p::Q4GdnRoLayer>(), n65, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::stream_synchronize(s));
+
+            auto got_past = d_past.read(h_past.size());
+            auto got_state = d_state.read(h_state.size());
+            for (int l : {0, 64}) {
+                std::vector<float> rp(h_past.begin() + ptrdiff_t(size_t(l) * past_n),
+                                      h_past.begin() + ptrdiff_t(size_t(l + 1) * past_n));
+                std::vector<float> rs(h_state.begin() + ptrdiff_t(size_t(l) * state_n),
+                                      h_state.begin() + ptrdiff_t(size_t(l + 1) * state_n));
+                std::vector<float> rr(h_raw.begin() + ptrdiff_t(size_t(l) * qkv_n),
+                                      h_raw.begin() + ptrdiff_t(size_t(l + 1) * qkv_n));
+                std::vector<float> rq(h_qkv.begin() + ptrdiff_t(size_t(l) * qkv_n),
+                                      h_qkv.begin() + ptrdiff_t(size_t(l + 1) * qkv_n));
+                std::vector<float> ra(h_alpha.begin() + ptrdiff_t(size_t(l) * ab_n),
+                                      h_alpha.begin() + ptrdiff_t(size_t(l + 1) * ab_n));
+                std::vector<float> rb(h_beta.begin() + ptrdiff_t(size_t(l) * ab_n),
+                                      h_beta.begin() + ptrdiff_t(size_t(l + 1) * ab_n));
+                gdn_commit_ref(rp, rs, rr, rq, ra, rb, s_dim, v_heads, k_heads, n_keep, path);
+                std::vector<float> gp(got_past.begin() + ptrdiff_t(size_t(l) * past_n),
+                                      got_past.begin() + ptrdiff_t(size_t(l + 1) * past_n));
+                std::vector<float> gs(got_state.begin() + ptrdiff_t(size_t(l) * state_n),
+                                      got_state.begin() + ptrdiff_t(size_t(l + 1) * state_n));
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "gdn_commit grow65 L%d.past", l);
+                bad += compare(gp, rp, lbl, 1e-5f);
+                std::snprintf(lbl, sizeof(lbl), "gdn_commit grow65 L%d.state", l);
+                bad += compare(gs, rs, lbl, 1e-4f);
+            }
+        }
+
+        // 2c) Stream capture with cache-hit pinning, >=4 dispatches (ICB compilation path), stale-in-capture, and replay.
+        {
+            const int s_dim = 128, v_heads = 1, k_heads = 1, n_keep = 2, max_rows = 4;
+            p::Q4CommitPath path{};
+            path.idx[0] = 0;
+            path.idx[1] = 2;
+
+            GdnLayerBufs gc1(s_dim, v_heads, k_heads, max_rows, 11.1f, make_floats);
+            GdnLayerBufs gc2(s_dim, v_heads, k_heads, max_rows, 13.7f, make_floats);
+            GdnLayerBufs gc3(s_dim, v_heads, k_heads, max_rows, 17.3f, make_floats);
+            GdnLayerBufs gc4(s_dim, v_heads, k_heads, max_rows, 19.9f, make_floats);
+            GdnLayerBufs gc5(s_dim, v_heads, k_heads, max_rows, 23.5f, make_floats);
+            GdnLayerBufs gc6(s_dim, v_heads, k_heads, max_rows, 27.1f, make_floats);
+            GdnLayerBufs gc7(s_dim, v_heads, k_heads, max_rows, 31.7f, make_floats);
+            Buffer d_cap(sizeof(p::Q4GdnRoLayer));
+            p::Q4GdnRoLayer d1 = gc1.desc(), d2 = gc2.desc(), d3 = gc3.desc(), d4 = gc4.desc();
+            p::Q4GdnRoLayer d5 = gc5.desc(), d6 = gc6.desc(), d7 = gc7.desc();
+
+            // Prime GC1 non-capturing so the first captured call is a cache hit, then reset GC1 before capture.
+            std::memcpy(g::host_view(d_cap.ptr), &d1, sizeof(d1));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::stream_synchronize(s));
+            gc1.reset_live();
+
+            // 4 dispatches inside capture -> triggers Metal ICB compilation (last_bal_disp >= 4).
+            g::Graph gr = nullptr;
+            g::GraphExec gx = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d2, sizeof(d2));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d3, sizeof(d3));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            std::memcpy(g::host_view(d_cap.ptr), &d4, sizeof(d4));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::end_capture(s, &gr));
+            ck(g::graph_instantiate(&gx, gr));
+
+            std::memcpy(g::host_view(d_cap.ptr), &d5, sizeof(d5));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::graph_launch(gx, s));
+            ck(g::stream_synchronize(s));
+            ck(g::graph_exec_destroy(gx));
+            ck(g::graph_destroy(gr));
+
+            // Pure capture-hit pinning check: prime GC6 non-capturing, capture only a cache hit on GC6, then
+            // force a non-capturing miss (GC7) before replay.
+            std::memcpy(g::host_view(d_cap.ptr), &d6, sizeof(d6));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::stream_synchronize(s));
+            gc6.reset_live();
+            g::Graph gr_hit = nullptr;
+            g::GraphExec gx_hit = nullptr;
+            ck(g::begin_capture(s));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::end_capture(s, &gr_hit));
+            ck(g::graph_instantiate(&gx_hit, gr_hit));
+            std::memcpy(g::host_view(d_cap.ptr), &d7, sizeof(d7));
+            p::q4_gdn_commit_all_layers(d_cap.as<p::Q4GdnRoLayer>(), 1, s_dim, v_heads, k_heads, n_keep, &path, s);
+            ck(g::graph_launch(gx_hit, s));
+            ck(g::stream_synchronize(s));
+            ck(g::graph_exec_destroy(gx_hit));
+            ck(g::graph_destroy(gr_hit));
+
+            auto check_gdn_once = [&](const GdnLayerBufs& buf, const char* tag) {
+                auto rp = buf.past_init, rs = buf.state_init;
+                gdn_commit_ref(rp, rs, buf.raw_init, buf.qkv_init, buf.alpha_init, buf.beta_init,
+                               s_dim, v_heads, k_heads, n_keep, path);
+                char lp[64], ls[64];
+                std::snprintf(lp, sizeof(lp), "%s.past", tag);
+                std::snprintf(ls, sizeof(ls), "%s.state", tag);
+                return compare(buf.past.read(rp.size()), rp, lp, 1e-5f) +
+                       compare(buf.state.read(rs.size()), rs, ls, 1e-4f);
+            };
+            bad += check_gdn_once(gc1, "gdn_commit capture GC1");
+            bad += check_gdn_once(gc2, "gdn_commit capture GC2");
+            bad += check_gdn_once(gc3, "gdn_commit capture GC3");
+            bad += check_gdn_once(gc4, "gdn_commit capture GC4");
+            bad += check_gdn_once(gc5, "gdn_commit capture GC5");
+            bad += check_gdn_once(gc6, "gdn_commit capture-hit GC6");
+            bad += check_gdn_once(gc7, "gdn_commit capture-hit GC7");
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2526,6 +3494,8 @@ int main() {
     bad += test_snap16_parity(s);
     bad += test_gdn_wy_mpp_parity(s);
     bad += test_qsa_union_mpp_parity(s);
+    bad += test_qsa_topk_small_and_attend_gated(s);
+    bad += test_commit_compact_layer_cache_invalidation(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

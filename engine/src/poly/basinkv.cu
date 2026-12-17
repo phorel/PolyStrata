@@ -498,7 +498,7 @@ __global__ void quest_score_fast_kernel(
     float* __restrict__ scores_out,          // [H_kv, M]
     int32_t H_q, int32_t H_kv, int32_t M, int32_t B, int32_t local_blocks,
     int32_t elig_start, int32_t elig_end, const int32_t* __restrict__ d_seq_len_ptr,
-    float alpha, int32_t reduce_mode
+    float alpha, int32_t reduce_mode, int32_t seq_len_back, int32_t resident_tokens
 ) {
     constexpr int kWarps = 8;
     constexpr int kBlocksPerWarp = 4;
@@ -515,11 +515,15 @@ __global__ void quest_score_fast_kernel(
     const int tid = threadIdx.x;
     float* out_row = scores_out + static_cast<int64_t>(h) * M;
     if (d_seq_len_ptr != nullptr) {
-        int32_t sl = *d_seq_len_ptr;
-        int32_t nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int32_t sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int32_t nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int32_t b = tile_start + tid; b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -621,7 +625,7 @@ __global__ void quest_score_general_kernel(
     float* __restrict__ scores_out,
     int32_t H_q, int32_t H_kv, int32_t M, int32_t B, int32_t local_blocks, int32_t D,
     int32_t elig_start, int32_t elig_end, const int32_t* __restrict__ d_seq_len_ptr,
-    float alpha, int32_t reduce_mode
+    float alpha, int32_t reduce_mode, int32_t seq_len_back, int32_t resident_tokens
 ) {
     constexpr int kWarps = 8;
     constexpr int kBlocksPerWarp = 4;
@@ -637,11 +641,15 @@ __global__ void quest_score_general_kernel(
     const int tid = threadIdx.x;
     float* out_row = scores_out + static_cast<int64_t>(h) * M;
     if (d_seq_len_ptr != nullptr) {
-        int32_t sl = *d_seq_len_ptr;
-        int32_t nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int32_t sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int32_t nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int32_t b = tile_start + tid; b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -746,7 +754,7 @@ __global__ void sphere_score_int4_kernel(
     float* __restrict__ scores_out,       // [H_kv, M]
     int32_t H_q, int32_t H_kv, int32_t M, int32_t B, int32_t local_blocks, int32_t rope_dim,
     int32_t elig_start, int32_t elig_end, const int32_t* __restrict__ d_seq_len_ptr,
-    float beta, int32_t reduce_mode
+    float beta, int32_t reduce_mode, int32_t seq_len_back, int32_t resident_tokens
 ) {
     constexpr int NUM_WARPS = 8;
     constexpr int C = D_CONST / 64;
@@ -766,11 +774,15 @@ __global__ void sphere_score_int4_kernel(
     const int tid = threadIdx.x;
     float* out_row = scores_out + static_cast<int64_t>(h_kv) * M;
     if (d_seq_len_ptr != nullptr) {
-        int32_t sl = *d_seq_len_ptr;
-        int32_t nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int32_t sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= resident_tokens) {
+            elig_end = 0;
+        } else {
+            int32_t nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (tile_start >= elig_end || tile_end <= elig_start) {
         for (int32_t b = tile_start + tid; b < tile_end; b += 256) out_row[b] = -INFINITY;
@@ -976,17 +988,21 @@ __global__ void topk_evict_rebind_kernel(
     int32_t H_kv, int32_t M, int32_t W, int32_t B, int32_t local_blocks,
     int32_t sink, int32_t lstart, int32_t elig_start, int32_t elig_end,
     const int32_t* __restrict__ d_seq_len_ptr, const int64_t* __restrict__ d_step_ptr,
-    int32_t C, int64_t step, bool successor_cofetch
+    int32_t C, int64_t step, bool successor_cofetch, int32_t seq_len_back = 0
 ) {
     const int32_t h = static_cast<int32_t>(blockIdx.x);
     if (h >= H_kv) return;
 
     if (d_seq_len_ptr != nullptr) {
-        int32_t sl = *d_seq_len_ptr;
-        int32_t nb = sl > 0 ? ((sl + B - 1) / B) : 0;
-        elig_end = nb - local_blocks;
-        if (elig_end < 0) elig_end = 0;
-        if (elig_end > M) elig_end = M;
+        int32_t sl = *d_seq_len_ptr - seq_len_back;
+        if (sl <= W * B) {
+            elig_end = 0;
+        } else {
+            int32_t nb = (sl + B - 1) / B;
+            elig_end = nb - local_blocks;
+            if (elig_end < 0) elig_end = 0;
+            if (elig_end > M) elig_end = M;
+        }
     }
     if (d_step_ptr != nullptr) step = *d_step_ptr;
 
@@ -2175,7 +2191,7 @@ __global__ void f16_to_f32_kernel(const half* src, float* dst, int64_t n) {
 }
 
 // ============================================================================
-// ---- 8. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (WHI-1372, P2-C) ----
+// ---- 8. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (P2-C) ----
 // ============================================================================
 
 __device__ __forceinline__ float2 load_q8_pair_f32(const int8_t* codes, const half* scales, int32_t d0) {
@@ -4358,7 +4374,7 @@ struct BasinKvPool::Impl {
 
     void launch_score(int32_t l, const float* q_dev, float* out_dev,
                       int32_t elig_start, int32_t elig_end, const int32_t* d_seq_len_ptr,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, int32_t seq_len_back = 0) {
         if (cfg.index_mode == BasinIndexMode::kQuestInt8 &&
             layers[static_cast<size_t>(l)].idx_k_min == nullptr)
             throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
@@ -4371,6 +4387,8 @@ struct BasinKvPool::Impl {
         const int32_t M = cfg.max_blocks();
         const int32_t G = cfg.gqa_group();
         const int32_t rm = static_cast<int32_t>(cfg.gqa_reduce);
+        const int32_t back = std::max<int32_t>(0, seq_len_back);
+        const int32_t res_tok = cfg.resident_tokens();
         if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
             const dim3 grid(static_cast<unsigned>((M + 63) / 64), static_cast<unsigned>(cfg.n_head_kv));
             auto run = [&](auto td) {
@@ -4378,7 +4396,7 @@ struct BasinKvPool::Impl {
                 sphere_score_int4_kernel<DC><<<grid, 256, 0, stream>>>(
                     q_dev, st.sphere_packed, st.sphere_scale, st.sphere_radii, d_wht_signs, out_dev,
                     cfg.n_head_q, cfg.n_head_kv, M, cfg.block_size, cfg.local_blocks, cfg.effective_rope_dim(),
-                    elig_start, elig_end, d_seq_len_ptr, cfg.sphere_beta, rm);
+                    elig_start, elig_end, d_seq_len_ptr, cfg.sphere_beta, rm, back, res_tok);
             };
             switch (cfg.head_dim) {
                 case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -4397,17 +4415,17 @@ struct BasinKvPool::Impl {
                 quest_score_fast_kernel<256><<<grid, 256, 0, stream>>>(
                     q_dev, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax, out_dev,
                     cfg.n_head_q, cfg.n_head_kv, M, cfg.block_size, cfg.local_blocks,
-                    elig_start, elig_end, d_seq_len_ptr, alpha, rm);
+                    elig_start, elig_end, d_seq_len_ptr, alpha, rm, back, res_tok);
             } else if (cfg.head_dim == 128 && G * 128 <= 2048) {
                 quest_score_fast_kernel<128><<<grid, 256, 0, stream>>>(
                     q_dev, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax, out_dev,
                     cfg.n_head_q, cfg.n_head_kv, M, cfg.block_size, cfg.local_blocks,
-                    elig_start, elig_end, d_seq_len_ptr, alpha, rm);
+                    elig_start, elig_end, d_seq_len_ptr, alpha, rm, back, res_tok);
             } else {
                 quest_score_general_kernel<<<grid, 256, 0, stream>>>(
                     q_dev, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax, out_dev,
                     cfg.n_head_q, cfg.n_head_kv, M, cfg.block_size, cfg.local_blocks, cfg.head_dim,
-                    elig_start, elig_end, d_seq_len_ptr, alpha, rm);
+                    elig_start, elig_end, d_seq_len_ptr, alpha, rm, back, res_tok);
             }
             bck(cudaGetLastError(), "quest_score_kernel");
         }
@@ -5716,6 +5734,8 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
     }
 }
 
+void BasinKvPool::prepare_for_graph(void*) {}
+
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
@@ -5945,7 +5965,9 @@ void BasinKvPool::truncate_all(int32_t new_seq_len, void* main_stream) {
 }
 
 void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                           int32_t start_pos, int32_t n_tokens, void* main_stream) {
+                                           int32_t start_pos, int32_t n_tokens, void* main_stream,
+                                           bool defer_hot_rebuild) {
+    (void) defer_hot_rebuild;
     impl_->validate_layer(layer);
     if (n_tokens <= 0) return;
     if (!k_f32 || !v_f32) throw std::invalid_argument("BasinKV: null prefill k/v pointer");
@@ -6218,6 +6240,44 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     }
 }
 
+void BasinKvPool::materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                         uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (n_blocks <= 0) return;
+    if (!block_ids_dev || !dst_k_f16 || !dst_v_f16)
+        throw std::invalid_argument("BasinKV: null materialize_blocks_f16 argument");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->fence_writers(ms);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    // Leave lazy tail sealing and paged CoW to materialize_range_f16, only for runs that need it.
+    const int32_t complete = impl_->layers[static_cast<size_t>(layer)].seq_len / impl_->cfg.block_size;
+    std::vector<int32_t> h_ids(static_cast<size_t>(n_blocks));
+    bck(cudaMemcpyAsync(h_ids.data(), block_ids_dev, static_cast<size_t>(n_blocks) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, ms), "mat_blocks ids d2h");
+    bck(cudaStreamSynchronize(ms), "mat_blocks ids sync");
+
+    const int32_t B = impl_->cfg.block_size;
+    const size_t blk_elems = static_cast<size_t>(B) * static_cast<size_t>(impl_->cfg.n_head_kv) *
+                             static_cast<size_t>(impl_->cfg.head_dim);
+    for (int32_t i = 0; i < n_blocks; ) {
+        const int32_t b0 = h_ids[static_cast<size_t>(i)];
+        if (b0 < 0 || b0 >= complete)
+            throw std::out_of_range("BasinKV: materialize_blocks_f16 requires a complete block");
+        int32_t run = 1;
+        while (i + run < n_blocks && h_ids[static_cast<size_t>(i + run)] == b0 + run &&
+               b0 + run < complete) {
+            ++run;
+        }
+        const size_t off = static_cast<size_t>(i) * blk_elems;
+        materialize_range_f16(layer, b0 * B, run * B, dst_k_f16 + off, dst_v_f16 + off, main_stream);
+        i += run;
+    }
+}
+
 void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                           int32_t pos, void* main_stream) {
     impl_->validate_layer(layer);
@@ -6292,7 +6352,8 @@ void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, con
     st.seq_len = pos + 1;
 }
 
-void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override) {
+void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override,
+                                       int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!q_f32) throw std::invalid_argument("BasinKV: null lookahead q pointer");
     ScopedDevice dev(impl_->cfg.device_id);
@@ -6312,13 +6373,14 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
 
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
+    const int32_t eff_seq_len = std::max<int32_t>(0, st.seq_len - std::max<int32_t>(0, seq_len_back));
     // Short context (<= W * B): all blocks are already resident linearly -> zero evictions/gathers needed!
-    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    if (eff_seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
     // Externally scored layer (--basinkv-qsa trunk) has no Quest/Sphere lookahead to run; its blocks
     // are selected by submit_select_from_scores(). Degrade to "no lookahead" instead of scoring null.
     if (!st.idx_k_min && !st.sphere_packed) return;
 
-    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t nb = (eff_seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
     const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
     if (elig_end <= elig_start) return;
@@ -6389,7 +6451,7 @@ void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, fl
 }
 
 void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_dev,
-                                            void* main_stream, int32_t cap_override) {
+                                            void* main_stream, int32_t cap_override, int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!scores_dev) throw std::invalid_argument("BasinKV: null score plane for select");
     ScopedDevice dev(impl_->cfg.device_id);
@@ -6410,10 +6472,11 @@ void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_d
 
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
+    const int32_t eff_seq_len = std::max<int32_t>(0, st.seq_len - std::max<int32_t>(0, seq_len_back));
     // Short context (<= W * B): every block is resident linearly, nothing to select or fetch.
-    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    if (eff_seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
 
-    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t nb = (eff_seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
     const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
     if (elig_end <= elig_start) return;
@@ -6491,7 +6554,8 @@ void BasinKvPool::append_decode_token_graph_f32(int32_t layer, const float* k_f3
     if (impl_->S) impl_->S->touch_stream(ms);
 }
 
-void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override) {
+void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override,
+                                             int32_t seq_len_back) {
     impl_->validate_layer(layer);
     if (!impl_->use_uva) throw std::logic_error("BasinKV: CUDA-graph lookahead requires UVA");
     if (!q_f32) throw std::invalid_argument("BasinKV: null graph lookahead q pointer");
@@ -6501,6 +6565,7 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
 
     const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
                                                 : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
+    const int32_t back = std::max<int32_t>(0, seq_len_back);
     const int32_t q_elems = impl_->cfg.n_head_q * impl_->cfg.head_dim;
     stage_q_and_inc_step_kernel<<<1, 256, 0, ms>>>(st.q_staging, q_f32, q_elems, st.d_step);
     bck(cudaGetLastError(), "stage_q_and_inc_step_kernel(graph)");
@@ -6517,7 +6582,7 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
     impl_->bg_capture_stream.store(reinterpret_cast<uintptr_t>(ms), std::memory_order_release);
 
     impl_->launch_score(layer, st.q_staging, impl_->shared_scores,
-                        impl_->cfg.sink_blocks, 0, st.d_seq_len, impl_->bg_stream);
+                        impl_->cfg.sink_blocks, 0, st.d_seq_len, impl_->bg_stream, back);
 
     topk_evict_rebind_kernel<<<static_cast<unsigned>(impl_->cfg.n_head_kv), 256, 0, impl_->bg_stream>>>(
         impl_->shared_scores, st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
@@ -6525,7 +6590,7 @@ void BasinKvPool::submit_lookahead_graph_f32(int32_t layer, const float* q_f32, 
         impl_->cfg.n_head_kv, impl_->cfg.max_blocks(), impl_->cfg.resident_blocks(),
         impl_->cfg.block_size, impl_->cfg.local_blocks, impl_->cfg.sink_blocks,
         impl_->cfg.local_slot_start(), impl_->cfg.sink_blocks, 0,
-        st.d_seq_len, st.d_step, eff_cap, 0, impl_->cfg.successor_cofetch);
+        st.d_seq_len, st.d_step, eff_cap, 0, impl_->cfg.successor_cofetch, back);
     bck(cudaGetLastError(), "topk_evict_rebind_kernel(graph)");
 
     impl_->launch_uva_gather(st, eff_cap, impl_->bg_stream);

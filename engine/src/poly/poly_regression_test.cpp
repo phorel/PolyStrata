@@ -854,6 +854,71 @@ struct StageNextTestAccess {
         return cudaGetLastError() == cudaSuccess && got == ref_logits;
 #endif
     }
+    // #573-B regression: CUDA_LAUNCH_BLOCKING=1 must disable GPU doorbell allocation and bell_on().
+    static bool test_launch_blocking_disables_bell(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        return !e.h_bell_ && !e.bell_on(1);
+#endif
+    }
+    // #800 regression:
+    //   1) Options::host_min_free_bytes propagates into Engine::host_min_free_bytes_ at open().
+    //   2) shrink_host_ram(SIZE_MAX) skips experts backed by pinned mirror_of_ and initializes host_dropped_
+    //      on the emergency path so consecutive calls return 0 instead of repeating false releases.
+    static bool test_host_min_free_and_shrink_idempotent(Engine& e, uint64_t expected_floor) {
+        if (e.host_min_free_bytes_ != expected_floor) return false;
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.n_expert_ >= 2) { il = l; break; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+
+        // Save state we temporarily adjust.
+        uint8_t* saved_s0 = L.slot[0];
+        uint8_t* saved_s1 = L.slot[1];
+        const auto saved_mirror = e.mirror_of_;
+        const auto saved_dropped = e.host_dropped_;
+        const bool saved_pages_dropped = e.host_pages_dropped_;
+        const bool saved_soft = e.soft_mmap_;
+        const bool saved_bp = e.bounded_pinned_;
+        const auto saved_kept = e.kept_;
+
+        uint8_t dummy_mirror_byte = 0;
+        L.slot[0] = nullptr;
+        L.slot[1] = nullptr;
+        e.soft_mmap_ = false;
+        e.bounded_pinned_ = false;
+        e.kept_.clear();
+        e.host_dropped_.clear();
+        e.host_pages_dropped_ = false;
+        e.mirror_of_.assign(total, nullptr);
+        // Expert 1 is in pinned mirror_of_; expert 0 is not.
+        e.mirror_of_[(size_t) il * ne + 1] = &dummy_mirror_byte;
+
+        const size_t one_expert_bytes = L.gu_stride + (L.gu_stride == L.gu_bytes ? L.u_stride : 0) + L.d_bytes;
+        const size_t first = e.shrink_host_ram(SIZE_MAX);
+        const size_t second = e.shrink_host_ram(SIZE_MAX);
+        const bool dropped_marked =
+            e.host_dropped_.size() == total && e.host_dropped_[(size_t) il * ne + 0] == 1 &&
+            e.host_dropped_[(size_t) il * ne + 1] == 0;
+
+        // Restore cleanly.
+        L.slot[0] = saved_s0;
+        L.slot[1] = saved_s1;
+        e.mirror_of_ = saved_mirror;
+        e.host_dropped_ = saved_dropped;
+        e.host_pages_dropped_ = saved_pages_dropped;
+        e.soft_mmap_ = saved_soft;
+        e.bounded_pinned_ = saved_bp;
+        e.kept_ = saved_kept;
+
+        return first == one_expert_bytes && second == 0 && dropped_marked;
+    }
 };
 }  // namespace strata::poly
 
@@ -996,6 +1061,72 @@ int main() {
             std::fprintf(stderr, "  Gemma 4 no-draft failed: %s\n", e.what());
         }
         expect(ok, "#448: Gemma 4 loads and evaluates without --draft-model (no segfault)");
+    }
+    // 2b. #805: --no-draft (o.draft=false) must override --draft-model / --dflash2 / --dmtp and reserve 0 draft VRAM.
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = false;
+        o.draft_model = gemma_draft_path.string();
+        o.dmtp_dir = (tmp.path / "nonexistent_dmtp_dir").string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = true;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            const auto bd = eng->post_cache_vram_breakdown();
+            const int32_t toks[2] = {1, 2};
+            eng->eval(toks, 2, true);
+            const int32_t pick = most_likely(eng->logits(), eng->n_vocab());
+            ok = !eng->drafts() && bd.draft == 0 && pick >= 0 && pick < eng->n_vocab();
+            if (!ok) {
+                std::fprintf(stderr, "  #805 no-draft+draft-model mismatch: drafts=%d bd.draft=%zu pick=%d\n",
+                             eng->drafts() ? 1 : 0, bd.draft, pick);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 no-draft+draft-model threw: %s\n", e.what());
+        }
+        expect(ok, "#805: --no-draft overrides --draft-model/--dmtp and reserves 0 draft VRAM");
+    }
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = false;
+        o.draft_model = (tmp.path / "nonexistent_drafter.gguf").string();
+        o.dmtp_dir = (tmp.path / "nonexistent_dmtp_dir").string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = false;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            ok = !eng->drafts() && eng->post_cache_vram_breakdown().draft == 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 no-draft+nonexistent drafter threw: %s\n", e.what());
+        }
+        expect(ok, "#805: --no-draft skips opening nonexistent --draft-model / --dmtp paths");
+    }
+    {
+        Options o;
+        o.model = gemma_path.string();
+        o.draft = true;
+        o.draft_model = gemma_draft_path.string();
+        o.max_context = 64;
+        o.prompt_batch = 32;
+        o.graphs = true;
+        o.kv_grow = false;
+        bool ok = false;
+        try {
+            auto eng = Engine::open(o);
+            const auto bd = eng->post_cache_vram_breakdown();
+            ok = eng->drafts() && bd.draft == (size_t(32) << 20);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #805 draft+graphs threw: %s\n", e.what());
+        }
+        expect(ok, "#805: Gemma 4 with draft=true + graphs=true reserves 32 MiB draft graph headroom");
     }
 
     // 3. #492 / #439: Inkling 2 Mini default launch (no --batch), --batch 1, --batch 15, invalid --batch 16, and --kv.
@@ -3237,7 +3368,12 @@ int main() {
             std::vector<float> l_qsa2(e_qsa->logits(), e_qsa->logits() + e_qsa->n_vocab());
             expect(l_quest == l_qsa && l_quest2 == l_qsa2,
                    "#557: short-context --basinkv-qsa matches --basinkv bit-exact");
-            expect(e_qsa->row_bytes() == e_quest->row_bytes() + 2 * (size_t) kIdxDim * sizeof(float),
+            expect(e_qsa->row_format_tag().ends_with(":idxq8") && !e_quest->row_format_tag().ends_with(":idxq8"),
+                   "#557: only packed QSA index rows carry the :idxq8 format tag");
+            const size_t expected_idx_key_b = (kIdxDim % 32 == 0)
+                                                  ? ((size_t) (kIdxDim / 32) * sizeof(uint16_t) + (size_t) kIdxDim)
+                                                  : ((size_t) kIdxDim * sizeof(float));
+            expect(e_qsa->row_bytes() == e_quest->row_bytes() + 2 * expected_idx_key_b,
                    "#557: card_row_bytes() adds trunk-only idx_pool (2 trunk QSA slots, excludes blk.4)");
 
             // 11c. Long-context (> 256 resident) with BOTH --no-draft and --draft (blk.4 guard + MTP draft/verify)
@@ -4516,7 +4652,7 @@ int main() {
         verify_arch_batch("Inkling2", inkling_path, "wht_int4", false, false);
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        // 14b. WHI-1644: Paged shared BasinKV cold-block pool (--basinkv-paged) + CoW prefix capture/mount
+        // 14b. Paged shared BasinKV cold-block pool (--basinkv-paged) + CoW prefix capture/mount
         //      + concurrent diverging step() on KV-sensitive Qwen4-s128 (Quest/FP16 & Sphere/Q8Hot), Qwen4-QSA,
         //      and Qwen35, plus tight-capacity --batch-mtp pressure, basinkv_prepare_import() atomicity, and
         //      Inkling2 fail-fast.
@@ -4638,17 +4774,17 @@ int main() {
                                      md1 < 1e-3 && md2 < 1e-3 && cudaGetLastError() == cudaSuccess;
                             if (!cow_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged CoW (%s) diff: sep=%g toks=%d finite=%d md1=%g md2=%g\n",
+                                             "  paged CoW (%s) diff: sep=%g toks=%d finite=%d md1=%g md2=%g\n",
                                              label.c_str(), ref_sep, (int) all_toks_match, (int) all_finite, md1, md2);
                         }
                     } else if (supports) {
-                        std::fprintf(stderr, "  WHI-1644 paged CoW (%s): reference sequences not KV-distinguishable (sep=%g)\n",
+                        std::fprintf(stderr, "  paged CoW (%s): reference sequences not KV-distinguishable (sep=%g)\n",
                                      label.c_str(), ref_sep);
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 paged CoW (%s) failed: %s\n", label.c_str(), e.what());
+                    std::fprintf(stderr, "  paged CoW (%s) failed: %s\n", label.c_str(), e.what());
                 }
-                expect(cow_ok, (label + ": WHI-1644 --basinkv-paged CoW prefix capture/mount + concurrent step parity")
+                expect(cow_ok, (label + ": --basinkv-paged CoW prefix capture/mount + concurrent step parity")
                                    .c_str());
             };
 
@@ -4799,15 +4935,15 @@ int main() {
 
                     prep_import_ok = h1_ok && h3_sh_ok && h3_ex_ok && h3_pk_ok;
                     if (!prep_import_ok)
-                        std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import: h1=%d h3_sh=%d h3_ex=%d h3_pk=%d\n",
+                        std::fprintf(stderr, "  basinkv_prepare_import: h1=%d h3_sh=%d h3_ex=%d h3_pk=%d\n",
                                      (int) h1_ok, (int) h3_sh_ok, (int) h3_ex_ok, (int) h3_pk_ok);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 basinkv_prepare_import failed: %s\n", e.what());
+                    std::fprintf(stderr, "  basinkv_prepare_import failed: %s\n", e.what());
                 }
                 if (d_v) cudaFree(d_v);
                 if (d_k) cudaFree(d_k);
                 expect(prep_import_ok,
-                       "WHI-1644: basinkv_prepare_import() pending-tail & shared/exclusive overwrite atomicity");
+                       "basinkv_prepare_import() pending-tail & shared/exclusive overwrite atomicity");
             }
 
             // M4: Multi-sequence --batch-mtp + --basinkv-paged under genuine aggregate capacity pressure.
@@ -4929,7 +5065,7 @@ int main() {
                                        eng->take_lost_all().empty();
                             if (!exact_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged --batch-mtp exact step: fin=%d p1=%lld p2=%lld md=%g sep=%g\n",
+                                             "  paged --batch-mtp exact step: fin=%d p1=%lld p2=%lld md=%g sep=%g\n",
                                              (int) all_finite, (long long) p1_now, (long long) p2_now, md, sep12);
                         }
 
@@ -4990,7 +5126,7 @@ int main() {
                                         cr1_ok == 96 && cr2_ok == 96 && eng->take_lost_all().empty();
                             if (!coread_ok)
                                 std::fprintf(stderr,
-                                             "  WHI-1644 paged co-read: threw=%d fail=(%lld,%lld) ran=%d ok=(%lld,%lld)\n",
+                                             "  paged co-read: threw=%d fail=(%lld,%lld) ran=%d ok=(%lld,%lld)\n",
                                              (int) co_threw, (long long) cr1_fail, (long long) cr2_fail,
                                              (int) co_ran, (long long) cr1_ok, (long long) cr2_ok);
                         }
@@ -5033,15 +5169,15 @@ int main() {
                                         cudaGetLastError() == cudaSuccess;
                         if (!bmtp_paged_ok)
                             std::fprintf(stderr,
-                                         "  WHI-1644 paged --batch-mtp: reject=%d draft=%d exact=%d mix=%d coread=%d h2=%d\n",
+                                         "  paged --batch-mtp: reject=%d draft=%d exact=%d mix=%d coread=%d h2=%d\n",
                                          (int) reject_clean, (int) drafted_both, (int) exact_ok, (int) mix_ok,
                                          (int) coread_ok, (int) over_ctx_ok);
                     }
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  WHI-1644 paged --batch-mtp failed: %s\n", e.what());
+                    std::fprintf(stderr, "  paged --batch-mtp failed: %s\n", e.what());
                 }
                 expect(bmtp_paged_ok,
-                       "Qwen35: WHI-1644 --basinkv-paged --batch-mtp tight-pool aggregate rejection + exact-cap parity");
+                       "Qwen35: --basinkv-paged --batch-mtp tight-pool aggregate rejection + exact-cap parity");
             }
 
             // Fail-fast: Inkling 2 must still reject --basinkv-paged cleanly.
@@ -5059,7 +5195,7 @@ int main() {
             } catch (const std::exception& e) {
                 ink_rejected = std::string(e.what()).find("Inkling 2") != std::string::npos;
             }
-            expect(ink_rejected, "WHI-1644: Inkling 2 rejects --basinkv-paged cleanly");
+            expect(ink_rejected, "Inkling 2 rejects --basinkv-paged cleanly");
         }
 #endif
 
@@ -5529,6 +5665,35 @@ int main() {
             expect(qsa_ok, "#507/#573: q4_qsa_gather_slots / cache_add concurrent eviction matches reference bit-exact");
         }
 #endif
+    }
+
+    // 20. #573-B (CUDA_LAUNCH_BLOCKING=1 doorbell deadlock) & #800 (host_min_free_bytes + shrink_host_ram idempotency).
+    {
+        const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
+        if (fs::exists(q4_sn_path)) {
+            ScopedEnv lb("CUDA_LAUNCH_BLOCKING", "1");
+            ScopedEnv q4_bell("STRATA_QWEN4_BELL", "1");
+            ScopedEnv poly_bell("STRATA_POLY_BELL", nullptr);
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_sn_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.window = 4;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = false;
+            o.gpu_experts = true;
+            constexpr uint64_t kExpectedFloor = uint64_t(5632) << 20;
+            o.host_min_free_bytes = kExpectedFloor;
+            auto eng = Engine::open(o);
+            const int32_t tok = 5;
+            eng->eval(&tok, 1, true);
+            expect(StageNextTestAccess::test_launch_blocking_disables_bell(*eng) && cudaGetLastError() == cudaSuccess,
+                   "#573-B: CUDA_LAUNCH_BLOCKING=1 auto-disables GPU doorbell without deadlocking eval()");
+            expect(StageNextTestAccess::test_host_min_free_and_shrink_idempotent(*eng, kExpectedFloor),
+                   "#800: Options::host_min_free_bytes propagates and shrink_host_ram(SIZE_MAX) skips mirror & is idempotent");
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

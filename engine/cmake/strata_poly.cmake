@@ -11,12 +11,18 @@
 # adapter that needs them), from a llama.cpp checkout given as -DSTRATA_GGML_DIR: an override kept for two releases.
 
 macro(strata_poly)
+if((STRATA_BUILD_TESTS OR STRATA_BUILD_POLY) AND NOT TARGET strata_poly_xgrammar)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
+endif()
 if(TARGET strata_quant AND (STRATA_BUILD_TESTS OR STRATA_BUILD_POLY))
   add_library(poly_cold_lut_cache STATIC src/poly/cold_lut_cache.cpp src/core/conversation_file.cpp)
   target_link_libraries(poly_cold_lut_cache PUBLIC strata_quant)
 endif()
 if(STRATA_BUILD_TESTS)
   add_executable(glm_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp)
+  if(MSVC)
+    target_compile_options(glm_conversations_test PRIVATE /bigobj)
+  endif()
   add_test(NAME glm_conversations_test COMMAND glm_conversations_test)
   add_executable(poly_spill_test src/poly/spill_test.cpp src/poly/spill.cpp)
   add_test(NAME poly_spill_test COMMAND poly_spill_test)
@@ -31,6 +37,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cold_budget_test src/poly/cold_budget_test.cpp)
   target_include_directories(poly_cold_budget_test PRIVATE include)
   add_test(NAME poly_cold_budget_test COMMAND poly_cold_budget_test)
+  add_executable(poly_ple_warmer_test src/poly/ple_warmer_test.cpp)
+  target_include_directories(poly_ple_warmer_test PRIVATE include src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_ple_warmer_test PRIVATE Threads::Threads)
+  if(WIN32)
+    target_link_libraries(poly_ple_warmer_test PRIVATE psapi)
+  endif()
+  add_test(NAME poly_ple_warmer_test COMMAND poly_ple_warmer_test)
   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
   target_include_directories(poly_vram_budget_test PRIVATE include)
   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
@@ -102,6 +116,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  find_package(Threads REQUIRED)
+  add_executable(poly_grammar_test src/poly/grammar_test.cpp src/poly/grammar.cpp)
+  target_include_directories(poly_grammar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
+  add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -395,7 +414,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+  add_executable(strata-poly src/poly/main.cpp src/poly/grammar.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
@@ -407,7 +426,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   else()
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
-  target_link_libraries(strata-poly PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(strata-poly PRIVATE strata_poly_kernels strata_poly_mmq strata_poly_xgrammar strata_kernels strata_spec strata_quant
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
@@ -786,7 +805,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     if(STRATA_ENABLE_CUDA)
-      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite (WHI-1644).
+      # Paged shared BasinKV cold-block pool + CoW prefix sharing + CUDA Graph replay suite.
       add_executable(poly_basinkv_paged_test src/poly/basinkv_paged_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
       target_include_directories(poly_basinkv_paged_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                  ${_strata_gpu_include_directories})
@@ -958,6 +977,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME conversation_disk_store_test COMMAND conversation_disk_store_test)
   add_executable(poly_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp
                                          src/poly/conversation_disk_store.cpp)
+  if(MSVC)
+    target_compile_options(poly_conversations_test PRIVATE /bigobj)
+  endif()
   target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
   target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)

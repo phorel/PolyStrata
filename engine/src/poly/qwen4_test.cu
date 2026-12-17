@@ -2225,7 +2225,7 @@ void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
                 }
                 q4_gr_fast_override(-1);
                 ck(cudaStreamSynchronize(st), "sync");
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
                 if (wt == 8 && rows >= 1 && rows <= 16) {
                     float* d_sk = nullptr;
                     float* d_lo_mma = nullptr;

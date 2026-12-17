@@ -60,6 +60,9 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
 #include "../../metal/src/poly/quantized.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/moe_mpp.hpp"
+#include "../../metal/src/poly/moe_i8.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "strata/kernels/iq_kernels.hpp"
@@ -1347,7 +1350,10 @@ size_t ram_available(bool* own = nullptr) {
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+    if (!GlobalMemoryStatusEx(&st)) return 0;
+    uint64_t avail = st.ullAvailPhys;
+    if (st.ullTotalPageFile > 0 && st.ullAvailPageFile < avail) avail = std::max<uint64_t>(1, st.ullAvailPageFile);
+    return (size_t) avail;
 #else
     size_t kb = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
@@ -1549,6 +1555,7 @@ Engine::~Engine() {
     defer_aside_.reset();
     aside_.reset();
     workers_.reset();
+    drop_held_x();
     mmq_.reset();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     dense_tc_.reset();
@@ -1564,6 +1571,9 @@ Engine::~Engine() {
     // Unregister zero-copy mmap'd GPU buffers (token_embd / PLE) after streams & graphs are retired
     // and strictly before gg_ unmaps the GGUF shards during member destruction.
     metal_unregister_all_nocopy();
+    free_agg_buffers();
+    if (metal_dq_cache_used_) dq_cache_free(st_);
+    metal_dq_cache_used_ = false;
 #endif
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
@@ -1573,6 +1583,7 @@ Engine::~Engine() {
     for (void* e : gather_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* p : dev_allocs_) cudaFree(p);
+    clear_tracked_dev_allocs();
     for (Kv& k : kv_) vmm_free(k);
     for (Kv& k : kv_lazy_) vmm_free(k);
     for (Seq& q : seqs_) {
@@ -1641,7 +1652,48 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
                                  " MiB): " + cudaGetErrorString(e));
     }
     dev_allocs_.push_back(p);
+    track_dev_alloc(p, std::max<size_t>(bytes, 256));
     return p;
+}
+
+void Engine::track_dev_alloc(void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return;
+    auto [it, inserted] = dev_alloc_sizes_.emplace(ptr, bytes);
+    if (inserted) {
+        dev_alloc_bytes_ = vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(bytes));
+    } else {
+        dev_alloc_bytes_ = vram_saturating_sub(dev_alloc_bytes_, static_cast<uint64_t>(it->second));
+        it->second = bytes;
+        dev_alloc_bytes_ = vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(bytes));
+    }
+}
+
+void Engine::untrack_dev_alloc(void* ptr) {
+    if (!ptr) return;
+    auto it = dev_alloc_sizes_.find(ptr);
+    if (it == dev_alloc_sizes_.end()) return;
+    dev_alloc_bytes_ = vram_saturating_sub(dev_alloc_bytes_, static_cast<uint64_t>(it->second));
+    dev_alloc_sizes_.erase(it);
+}
+
+void Engine::clear_tracked_dev_allocs() {
+    dev_alloc_sizes_.clear();
+    dev_alloc_bytes_ = 0;
+    max_vram_exceeded_warned_ = false;
+}
+
+uint64_t Engine::engine_ledger_vram_bytes() const {
+    return vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(pool_bytes_total()));
+}
+
+uint64_t Engine::engine_vram_used_bytes(const VramBudgetSnapshot* snap) const {
+    const uint64_t ledger = engine_ledger_vram_bytes();
+    if (snap != nullptr && snap->dxgi_valid) {
+        const uint64_t effective_dxgi =
+            vram_saturating_sub(snap->dxgi_usage_bytes, snap->pending_dxgi_reclaim_bytes);
+        return std::max(ledger, effective_dxgi);
+    }
+    return ledger;
 }
 
 void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live) {
@@ -2020,6 +2072,7 @@ VramBudgetConfig Engine::vram_budget_config() const {
     }
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
+    cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
     cfg.ignore_dxgi_budget = vram_physical_;
@@ -2051,6 +2104,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         cached.kv_step_bytes = cur_kv_step;
         cached.extra_need_bytes = extra_need_bytes;
         cached.pending_dxgi_reclaim_bytes = dxgi_reclaim_.pending_bytes();
+        cached.engine_used_bytes = engine_vram_used_bytes(&cached);
         return cached;
     }
     VramBudgetSnapshot snap{};
@@ -2069,6 +2123,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     }
 #endif
     snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
+    snap.engine_used_bytes = engine_vram_used_bytes(&snap);
     vram_limiter_.record_poll(now_ms, cur_kv_step, snap);
     return snap;
 }
@@ -2542,6 +2597,9 @@ constexpr uint64_t kMetalSmallRamBytes = kMetalSmallRamThresholdBytes;
 constexpr uint64_t kMetal16GbRamBytes = kMetal16GbThresholdBytes;
 constexpr size_t kMetalSmallInitCushion = kMetalSmallInitCushionBytes;
 constexpr size_t kMetalRefillCushion = kMetalRefillCushionBytes;
+constexpr uint64_t kMetalMidGenPollIntervalMs = 500;
+constexpr uint64_t kMetalShrinkGrowthCooldownMs = 30000;
+constexpr uint64_t kMetalGrowthSampleSpacingMs = 5000;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2562,20 +2620,20 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     uint64_t wired_bytes,
     uint64_t reclaimable_bytes,
     uint64_t compressor_bytes,
-    uint64_t swap_used_bytes) {
-    return metal_small_ram_avail_from_vm_calc(
-        file_backed_avail, total_ram, wired_bytes, reclaimable_bytes, compressor_bytes, swap_used_bytes);
+    uint64_t swap_used_bytes,
+    uint32_t pressure_level) {
+    return metal_small_ram_avail_from_vm_calc(file_backed_avail, total_ram, wired_bytes, reclaimable_bytes,
+                                               compressor_bytes, swap_used_bytes, pressure_level);
 }
 
-size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing) noexcept {
-    return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing);
+size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing,
+                                       uint32_t pressure_level) noexcept {
+    return metal_small_ram_cap_for_calc(total_ram, swap_used_bytes, swap_growing, pressure_level);
 }
 
 bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
-                                   uint64_t low_swap_bytes) noexcept {
-    const MetalVmSample sample{
-        vm.wired_bytes, vm.compressor_bytes, vm.reclaimable_bytes, vm.swap_used_bytes, vm.valid};
-    return metal_swap_is_growing_calc(sample, prev_swap_bytes, low_swap_bytes);
+                                   uint64_t low_swap_bytes, uint64_t prev_swapout_bytes) noexcept {
+    return metal_swap_is_growing_calc(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes);
 }
 
 bool Engine::metal_pool_reseed_allowed(
@@ -2586,7 +2644,8 @@ bool Engine::metal_pool_reseed_allowed(
     const MetalVmStats& vm,
     uint64_t prev_swap_bytes,
     uint64_t low_swap_bytes,
-    const char** reason_out) noexcept {
+    const char** reason_out,
+    uint64_t prev_swapout_bytes) noexcept {
     const auto deny = [&](const char* why) noexcept {
         if (reason_out) *reason_out = why;
         return false;
@@ -2594,9 +2653,14 @@ bool Engine::metal_pool_reseed_allowed(
     if (rekeep_backed_off) return deny("rekeep-shrunk");
     if (host_min_free_bytes > 0 && avail_bytes > 0 && avail_bytes < host_min_free_bytes)
         return deny("low-ram");
-    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes)) return deny("swap-growing");
-    if (vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes) return deny("swap>=6.5GiB");
-    if (total_ram > 0 && vm.valid) {
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    if (eff_pressure >= kMetalVmPressureCritical) return deny("vm-pressure");
+    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes)) return deny("swap-growing");
+    const uint64_t swap_ceil = metal_calm_swap_ceiling(eff_pressure);
+    if (vm.swap_used_bytes >= swap_ceil)
+        return deny(metal_pressure_is_non_critical(eff_pressure) ? "swap>=12GiB" : "swap>=6.5GiB");
+    if (!vm.valid) return deny("vm-unavailable");
+    if (total_ram > 0) {
         const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
         const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
         const uint64_t pinned_or_compressed =
@@ -2619,6 +2683,7 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
         st.compressor_bytes = (uint64_t) vs.compressor_page_count * pg;
         // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
         st.reclaimable_bytes = ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
+        st.swapout_bytes = (uint64_t) vs.swapouts * pg;
         st.valid = true;
     }
     struct xsw_usage xsu{};
@@ -2626,8 +2691,19 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
     if (sysctlbyname("vm.swapusage", &xsu, &xsu_len, nullptr, 0) == 0 && xsu_len == sizeof(xsu)) {
         st.swap_used_bytes = (uint64_t) xsu.xsu_used;
     }
+    uint32_t lvl = 0;
+    size_t lvl_len = sizeof(lvl);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &lvl_len, nullptr, 0) == 0 &&
+        lvl_len == sizeof(lvl)) {
+        st.pressure_level = lvl;
+    }
 #endif
     return st;
+}
+
+uint64_t Engine::metal_now_ms() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
@@ -2642,7 +2718,7 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
     if (!vm.valid) return file_backed;
     return metal_small_ram_avail_from_vm(
         file_backed, total_ram, vm.wired_bytes, vm.reclaimable_bytes,
-        vm.compressor_bytes, vm.swap_used_bytes);
+        vm.compressor_bytes, vm.swap_used_bytes, metal_effective_pressure(vm.pressure_level, vm.valid));
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -2666,7 +2742,9 @@ size_t Engine::metal_host_reserve() const {
 }
 
 size_t Engine::metal_small_ram_cap() const {
-    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes, /*swap_growing=*/false);
+    const MetalVmStats vm = metal_vm_stats();
+    return metal_small_ram_cap_for(metal_host_total_bytes(), vm.swap_used_bytes, /*swap_growing=*/false,
+                                   metal_effective_pressure(vm.pressure_level, vm.valid));
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
@@ -2732,11 +2810,8 @@ size_t Engine::metal_host_headroom() {
         const uint64_t mem_lim = strata::core::memory_limit_bytes();
         const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
         const MetalVmStats post_vm = metal_vm_stats();
-        const MetalVmSample post_sample{
-            post_vm.wired_bytes, post_vm.compressor_bytes, post_vm.reclaimable_bytes,
-            post_vm.swap_used_bytes, post_vm.valid};
         memory = metal_avail_with_pending_free_calc(
-            metal_host_available(), total_ram, cap_ram, post_sample,
+            metal_host_available(), total_ram, cap_ram, post_vm,
             small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
     } else {
         memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
@@ -2852,10 +2927,10 @@ void Engine::metal_invalidate_graphs() {
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     metal_bell_chunk_slots_.clear();
-    tail_ = tail_picks_ = nullptr;
+    tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
-        q.full_window_passes.clear(); q.tail = q.tail_picks = nullptr;
+        q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     // Force the next GPU-routed call to upload fresh expert addresses, including indirect dependencies.
@@ -3042,30 +3117,81 @@ void Engine::metal_resize_cache(size_t limit) {
     opt_.vram_reserve_mib = previous_reserve;
 }
 
+void Engine::metal_refresh_vm_baseline(const MetalVmStats* fallback) {
+    // Rebuilding the cache can itself cause swapouts. Start the next comparison after the rebuild.
+    const MetalVmStats post = metal_vm_stats();
+    const MetalVmStats& vm = (post.valid || !fallback) ? post : *fallback;
+    if (vm.valid) {
+        metal_swap_prev_bytes_ = metal_swap_low_bytes_ = vm.swap_used_bytes;
+        metal_swapout_prev_bytes_ = vm.swapout_bytes;
+    }
+    metal_calm_swap_samples_ = 0;
+    metal_calm_swap_last_ms_ = UINT64_MAX;
+    metal_growth_samples_ = 0;
+    metal_last_growth_sample_ms_ = UINT64_MAX;
+}
+
 bool Engine::metal_mind_memory(bool allow_grow) {
     if (!opt_.gpu_experts || n_moe_ == 0 || freeze_experts_) return false;
+    const uint64_t now_ms = metal_now_ms();
+    if (!allow_grow) {
+        if (now_ms >= metal_last_mid_poll_ms_ && now_ms - metal_last_mid_poll_ms_ < kMetalMidGenPollIntervalMs)
+            return false;
+        metal_last_mid_poll_ms_ = now_ms;
+    }
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
     const size_t ext = metal_external_reserve_bytes();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
-    const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
-    if (vm.valid) {
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    // A new stable plateau should not look like continuous creep from an old low-water mark.
+    const uint64_t prev_swap = metal_swap_prev_bytes_;
+    const uint64_t prev_swapout = metal_swapout_prev_bytes_;
+    if (allow_grow && vm.valid) {
+        const bool swap_calm =
+            metal_swap_low_bytes_ < vm.swap_used_bytes &&
+            prev_swap != UINT64_MAX && vm.swap_used_bytes <= prev_swap;
+        const bool swapout_calm =
+            prev_swapout == UINT64_MAX || vm.swapout_bytes <= prev_swapout ||
+            (vm.swapout_bytes - prev_swapout) <= kMetalSwapJumpBytes;
+        if (swap_calm && swapout_calm && eff_pressure < kMetalVmPressureCritical) {
+            if (metal_calm_swap_samples_ == 0) {
+                metal_calm_swap_samples_ = 1;
+                metal_calm_swap_last_ms_ = now_ms;
+            } else if (now_ms < metal_calm_swap_last_ms_ ||
+                       (now_ms - metal_calm_swap_last_ms_) >= kMetalGrowthSampleSpacingMs) {
+                ++metal_calm_swap_samples_;
+                metal_calm_swap_last_ms_ = now_ms;
+            }
+            if (metal_calm_swap_samples_ >= 2) {
+                metal_swap_low_bytes_ = vm.swap_used_bytes;
+                metal_calm_swap_samples_ = 0;
+                metal_calm_swap_last_ms_ = UINT64_MAX;
+                rekeep_backed_off_ = false;
+                rekeep_backoff_reason_ = nullptr;
+            }
+        } else {
+            metal_calm_swap_samples_ = 0;
+            metal_calm_swap_last_ms_ = UINT64_MAX;
+        }
+    } else if (allow_grow) {
+        metal_calm_swap_samples_ = 0;
+        metal_calm_swap_last_ms_ = UINT64_MAX;
+    }
+    const bool swap_growing = metal_swap_is_growing(vm, prev_swap, metal_swap_low_bytes_, prev_swapout);
+    if (allow_grow && vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
+        metal_swapout_prev_bytes_ = vm.swapout_bytes;
     }
-    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
+    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing, eff_pressure);
     const size_t held = metal_cache_bytes_;
     const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
     if (!host) {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    const bool in_midgen_shrink_cooldown =
-        !allow_grow && metal_last_resize_ms_ >= 0 && now_ms >= metal_last_resize_ms_ &&
-        (now_ms - metal_last_resize_ms_) < kMetalMidGenShrinkCooldownMs;
 
     MetalMindInput in{};
     in.free_vram_bytes = free_b;
@@ -3073,7 +3199,7 @@ bool Engine::metal_mind_memory(bool allow_grow) {
     in.external_reserve_bytes = ext;
     in.base_host_reserve_bytes = metal_host_reserve();
     in.total_ram_bytes = total_ram;
-    in.vm = {vm.wired_bytes, vm.compressor_bytes, vm.reclaimable_bytes, vm.swap_used_bytes, vm.valid};
+    in.vm = vm;
     in.host_avail_bytes = host;
     in.held_cache_bytes = held;
     in.metal_allocated_bytes = small_cap != SIZE_MAX ? metal_current_allocated_bytes() : 0;
@@ -3081,7 +3207,10 @@ bool Engine::metal_mind_memory(bool allow_grow) {
     in.all_cached = all_cached();
     in.allow_grow = allow_grow;
     in.swap_growing = swap_growing;
-    in.in_midgen_shrink_cooldown = in_midgen_shrink_cooldown;
+    in.growth_cooldown = now_ms >= metal_last_shrink_ms_ &&
+                         now_ms - metal_last_shrink_ms_ < kMetalShrinkGrowthCooldownMs;
+    in.growth_sample_due = now_ms < metal_last_growth_sample_ms_ ||
+                           now_ms - metal_last_growth_sample_ms_ >= kMetalGrowthSampleSpacingMs;
     in.growth_samples = metal_growth_samples_;
 
     const MetalMindResult res = metal_evaluate_mind_calc(in);
@@ -3096,15 +3225,15 @@ bool Engine::metal_mind_memory(bool allow_grow) {
                      res.host_reserve_bytes >> 20);
         metal_small_cap_logged_ = true;
     }
+    if (!res.next_growth_samples) metal_last_growth_sample_ms_ = UINT64_MAX;
+    else if (!metal_growth_samples_) metal_last_growth_sample_ms_ = now_ms;
     metal_growth_samples_ = res.next_growth_samples;
     if (res.action == MetalMindAction::None) return false;
     metal_resize_cache(res.target_bytes);
-    if (metal_cache_bytes_ != held) {
-        const MetalVmStats post_vm = metal_vm_stats();
-        if (post_vm.valid) {
-            metal_swap_prev_bytes_ = post_vm.swap_used_bytes;
-            metal_swap_low_bytes_ = post_vm.swap_used_bytes;
-        }
+    metal_refresh_vm_baseline(&vm);
+    if (metal_cache_bytes_ < held) {
+        metal_last_shrink_ms_ = metal_now_ms();
+        if (!allow_grow) metal_last_mid_poll_ms_ = metal_last_shrink_ms_;
     }
     return metal_cache_bytes_ != held;
 }
@@ -3138,9 +3267,12 @@ void Engine::metal_cover(int64_t end) {
     if (room < peak && exp_) {
         if (freeze_experts_)
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
-        const size_t cut = peak - room;
+        const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
+        const size_t cut = std::max(peak - room, min_cut);
         metal_resize_cache(metal_cache_bytes_ > cut ? metal_cache_bytes_ - cut : 0);
         reduced = true;
+        metal_refresh_vm_baseline();
+        metal_last_shrink_ms_ = metal_now_ms();
         room = headroom();
     }
     if (room < peak)
@@ -3149,6 +3281,7 @@ void Engine::metal_cover(int64_t end) {
         if (!p) return;
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
         if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+        untrack_dev_alloc(p);
         ck(cudaFree(p), "retiring a Metal attention cache");
     };
     const std::vector<Buf> old = bufs_;
@@ -3177,13 +3310,26 @@ void Engine::metal_cover(int64_t end) {
         for (const Replacement& r : next) release(r.p);
         throw;
     }
-    for (const Replacement& r : next) release(old[r.index].p);
+    size_t freed_old = 0;
+    for (const Replacement& r : next) {
+        freed_old += old[r.index].capacity;
+        release(old[r.index].p);
+    }
     kv_rows_ = rows;
     kv_reach_ = std::max(kv_reach_, end);
     if (reduced && !freeze_experts_) {
-        // Refill only after the old KV buffers have gone; failure must not invalidate committed rows.
-        try { metal_resize_cache(SIZE_MAX); }
-        catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what()); }
+        metal_refresh_vm_baseline();
+        metal_last_shrink_ms_ = metal_now_ms();
+        if (freed_old >= kMetalGrowthMarginBytes) {
+            // Refill only after retiring a substantial old KV allocation; small KV trims are left to
+            // request-boundary metal_mind_memory(true) to avoid an immediate double SSD cache reload.
+            try {
+                metal_resize_cache(SIZE_MAX);
+                metal_refresh_vm_baseline();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what());
+            }
+        }
     }
 }
 #endif
@@ -3338,6 +3484,7 @@ void Engine::park_bound() {
     full_graph_synced_ = false;
     q.tail = std::exchange(tail_, nullptr);
     q.tail_picks = std::exchange(tail_picks_, nullptr);
+    q.tail_picks_logits = std::exchange(tail_picks_logits_, nullptr);
     // The fp16 twin of the int8 caches is the sequence's too (Gemma 4's --kv int8).
     q.twin_k = std::exchange(twin_k_, {});
     q.twin_v = std::exchange(twin_v_, {});
@@ -3368,6 +3515,7 @@ void Engine::take_bound(int s) {
     full_graph_synced_ = false;
     tail_ = std::exchange(q.tail, nullptr);
     tail_picks_ = std::exchange(q.tail_picks, nullptr);
+    tail_picks_logits_ = std::exchange(q.tail_picks_logits, nullptr);
     // The fp16 twin of the int8 caches (Gemma 4's --kv int8) comes back with the sequence it belongs to.
     twin_k_ = std::exchange(q.twin_k, {});
     twin_v_ = std::exchange(q.twin_v, {});
@@ -3621,9 +3769,10 @@ void Engine::drop_all_recordings() {
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
-    tail_ = tail_picks_ = nullptr;
+    tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
-        q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear(); q.tail = q.tail_picks = nullptr;
+        q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
+        q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     full_graph_synced_ = false;
@@ -4003,6 +4152,7 @@ size_t Engine::release_card_kv() {
             if (!p) return;
             const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
             if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+            untrack_dev_alloc(p);
             ck(cudaFree(p), "retiring a Metal attention cache");
         };
         const std::vector<Buf> old = bufs_;
@@ -4171,10 +4321,13 @@ void Engine::shrink_cache(size_t bytes) {
             ck(cudaMemcpyAsync(to, from, L.slot_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "the expert cache");
             from = to;
             to = nullptr;
+            invalidate_trim_dropped(x.il, x.e);
+            invalidate_trim_dropped(l[k].il, l[k].e);
             ++k;
         } else {
             mirror_keep(x.il, x.e, from);
             from = nullptr;
+            invalidate_trim_dropped(x.il, x.e);
         }
         --cached_;
     }
@@ -4467,13 +4620,13 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     Options o = given;
-#if defined(STRATA_GPU_SYCL)
-    // Qwen4 on SYCL has no DFlash2 drafter yet (its kernels are not ported): a --draft-model is dropped and the draft
-    // block (MTP) guesses instead.
-    if (name == "qwen4exp" && !o.draft_model.empty()) {
-        std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: no DFlash2 drafter yet, the draft block (MTP) guesses\n");
+    // --no-draft disables both embedded MTP and external drafters (--draft-model / --dflash2 / --dmtp)
+    // regardless of flag ordering (#805).
+    if (!o.draft) {
         o.draft_model.clear();
+        o.dmtp_dir.clear();
     }
+#if defined(STRATA_GPU_SYCL)
     // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.
     if (name == "qwen4exp" && o.batch > 0)
         throw std::runtime_error("Qwen4 on SYCL: --batch (several answers written together) has no SYCL code yet");
@@ -5017,6 +5170,15 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     return d;
 }
 
+std::optional<uint64_t> Engine::effective_host_avail_bytes() const {
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced && metal_small_ram_cap() != SIZE_MAX) return metal_small_ram_host_avail();
+    return metal_host_available();
+#else
+    return strata::core::available_host_bytes();
+#endif
+}
+
 int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
@@ -5024,6 +5186,14 @@ int64_t Engine::vram_free_mib() const {
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
+}
+
+int64_t Engine::vram_used_mib() const {
+#if defined(STRATA_GPU_METAL)
+    return (int64_t) (metal_current_allocated_bytes() >> 20);
+#else
+    return 0;
+#endif
 }
 
 // Experts go to VRAM by use per byte when there are counts, the profile's and this run's, and otherwise the same
@@ -5054,7 +5224,7 @@ Engine::PostCacheVramBreakdown Engine::post_cache_vram_breakdown() const {
         // Solo / window CUDA graphs captured after load() (Basalt 096440a1 / #1461):
         // ~48 MiB base for solo pass graphs, +32 MiB when drafting (MTP / DFlash2 / DMTP), +64 MiB for batched steps.
         bd.graphs = size_t(48) << 20;
-        if (draft_ || block_guess_ || !opt_.draft_model.empty() || dmtp_on) bd.draft = size_t(32) << 20;
+        if (draft_ || block_guess_ || (opt_.draft && !opt_.draft_model.empty()) || dmtp_on) bd.draft = size_t(32) << 20;
         if (opt_.batch > 0) bd.batch = size_t(64) << 20;
     }
 #if !defined(STRATA_GPU_METAL)
@@ -5274,6 +5444,28 @@ void Engine::fill_expert_cache() {
     if (expert_cap_ == 0) std::fprintf(stderr, "strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
     if (!claim_later && free_b <= reserve) return short_of(0, 0);
 
+    // Opt-in per-model VRAM ceiling (--max-vram-mib / STRATA_MAX_VRAM_MIB, #758)
+    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (max_vram_bytes > 0) {
+        const VramBudgetSnapshot cap_snap = query_vram_snapshot(0, /*force=*/true);
+        const uint64_t requested_room = vram_saturating_sub(static_cast<uint64_t>(free_b), static_cast<uint64_t>(reserve));
+        const MaxVramCacheCapResult cap = clamp_cache_budget_to_max_vram(
+            requested_room, max_vram_bytes, cap_snap.engine_used_bytes,
+            static_cast<uint64_t>(post_cache), cap_snap.vpool_bytes);
+        if (cap.mandatory_exceeds_cap && !max_vram_exceeded_warned_) {
+            max_vram_exceeded_warned_ = true;
+            const uint64_t mandatory_mib = (cap.mandatory_bytes + (uint64_t(1) << 20) - 1) >> 20;
+            std::fprintf(stderr,
+                         "strata-poly: warning: mandatory non-expert VRAM footprint (%llu MiB) exceeds "
+                         "--max-vram-mib (%d MiB); keeping 0 routed experts in VRAM\n",
+                         static_cast<unsigned long long>(mandatory_mib), opt_.max_vram_mib);
+        }
+        if (cap.capped_cache_bytes == 0) return short_of(0, 0);
+        if (cap.clamped) {
+            free_b = static_cast<size_t>(vram_saturating_add(static_cast<uint64_t>(reserve), cap.capped_cache_bytes));
+        }
+    }
+
     struct Cand {
         int il, e;
         size_t bytes;
@@ -5382,6 +5574,7 @@ void Engine::fill_expert_cache() {
         arena = std::min(arena, cap_arena);
     }
 #if defined(STRATA_GPU_METAL)
+    metal_stage_fit_cap_ = 0;
     size_t metal_cap = 0, metal_stage_need = 0;
     if (opt_.metal_balanced) {
         for (const Layer& L : layers_) {
@@ -5412,7 +5605,24 @@ void Engine::fill_expert_cache() {
             // Only reserve post-fill allocations that have not happened yet: stage_, kSwapPins pinned swap
             // buffers (2, not 64), h_state_, and init_cushion. scratch_ and state_ were already allocated
             // in alloc() before fill_expert_cache() and are already reflected in free_b / currentAllocatedSize().
-            if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail;
+            if (mmq_ && !stage_) {
+                if (opt_.stage_fit && opt_.stage_mib <= 0) {
+                    const int trunk_lim = std::min((int) layers_.size(), n_layer_);
+                    const bool ring = stage_ring_enabled();
+                    size_t layer_full = stage_bytes_;
+                    for (int il = 0; il < trunk_lim; ++il) {
+                        const Layer& L = layers_[(size_t) il];
+                        if (!L.moe) continue;
+                        layer_full = std::max(
+                            layer_full, metal_stage_fit_bytes(L.gu_step, L.d_bytes, n_expert_, ring, stage_bytes_, SIZE_MAX));
+                    }
+                    const size_t fit_cap = std::min(layer_full, std::max(stage_bytes_, arena / 4));
+                    metal_stage_fit_cap_ = fit_cap;
+                    metal_stage_need += fit_cap + 256 + kTail;
+                } else {
+                    metal_stage_need += stage_bytes_ + 256 + kTail;
+                }
+            }
             if (!swap_ && opt_.expert_swaps != 0)
                 metal_stage_need += size_t(kSwapPins) * slot_max_;
             const size_t init_cushion =
@@ -5420,7 +5630,7 @@ void Engine::fill_expert_cache() {
             if (metal_cache_limit_ == SIZE_MAX && !recorded_) {
                 if (!h_state_) metal_stage_need += card_raw_state_bytes();
                 metal_stage_need += init_cushion;
-            } else if (arena > (size_t(512) << 20)) {
+            } else if (metal_cache_limit_ == SIZE_MAX && arena > (size_t(512) << 20)) {
                 metal_stage_need += kMetalRefillCushion;
             }
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;
@@ -5492,10 +5702,6 @@ void Engine::fill_expert_cache() {
     }
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = arena + 256;
-    if (opt_.metal_balanced) {
-        metal_last_resize_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
     if (!opt_.metal_balanced)
 #endif
     zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
@@ -5598,6 +5804,7 @@ void Engine::fill_expert_cache() {
         }
 #endif
         L.slot[e] = s;
+        invalidate_trim_dropped(c.il, c.e);
         ++cached_;
         slots_table_dirty_ = true;
     }
@@ -6086,6 +6293,7 @@ void Engine::resize_card_cache(int mib) {
     }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
+    trim_dropped_slot_.clear();
     slots_table_dirty_ = true;
     refill_.clear();
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
@@ -6122,10 +6330,7 @@ void Engine::resize_card_cache(int mib) {
     if (opt_.metal_balanced && exp_ && metal_cache_bytes_ > 0 && metal_cache_limit_ == SIZE_MAX) {
         metal_free_snap.freed_bytes = metal_cache_bytes_;
         metal_free_snap.pre_file_backed = metal_host_available();
-        const MetalVmStats pre_vm = metal_vm_stats();
-        metal_free_snap.pre_vm = {
-            pre_vm.wired_bytes, pre_vm.compressor_bytes, pre_vm.reclaimable_bytes,
-            pre_vm.swap_used_bytes, pre_vm.valid};
+        metal_free_snap.pre_vm = metal_vm_stats();
     }
 #endif
     if (exp_ && vmm_) {
@@ -6133,6 +6338,7 @@ void Engine::resize_card_cache(int mib) {
         exp_ = nullptr;
     } else if (exp_) {
         dev_allocs_.erase(std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) exp_));
+        untrack_dev_alloc(exp_);
         ck(cudaFree(exp_), "resize");
         exp_ = nullptr;
     }
@@ -6165,7 +6371,12 @@ void Engine::resize_card_cache(int mib) {
             dxgi_reclaim_.note_reclaim(pre_unmap_snap.dxgi_valid, pre_unmap_snap.dxgi_usage_bytes, rel);
             if (rel > 0) vram_limiter_.reset();
         } else if (plan.claim_cap_bytes >= pg_) {
-            const size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+            size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+            const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+            if (max_vram_bytes > 0) {
+                const uint64_t cap_headroom = vram_saturating_sub(max_vram_bytes, engine_vram_used_bytes(&pre_unmap_snap));
+                add_cap = std::min<size_t>(add_cap, static_cast<size_t>(std::min<uint64_t>(cap_headroom, (uint64_t) SIZE_MAX)));
+            }
             size_t claimed = 0;
             const size_t limit_pool = vpool_bytes() + add_cap;
             if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
@@ -6227,20 +6438,17 @@ void Engine::resize_card_cache(int mib) {
         MetalPendingFreeGuard free_guard(metal_pending_free_, metal_free_snap);
         fill_expert_cache();
     }
-    if (opt_.metal_balanced) {
-        metal_growth_samples_ = 0;
-        metal_last_resize_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        const MetalVmStats post_vm = metal_vm_stats();
-        if (post_vm.valid) {
-            metal_swap_prev_bytes_ = post_vm.swap_used_bytes;
-            metal_swap_low_bytes_ = post_vm.swap_used_bytes;
-        }
+    if (opt_.metal_balanced && metal_cache_limit_ == SIZE_MAX) {
+        metal_refresh_vm_baseline(&metal_free_snap.pre_vm);
+        if (metal_cache_bytes_ < metal_free_snap.freed_bytes) metal_last_shrink_ms_ = metal_now_ms();
     }
 #else
     fill_expert_cache();
 #endif
     trim_stage();
+#if defined(STRATA_GPU_METAL)
+    fit_metal_stage();
+#endif
     ensure_stage();
     if (prompt_lends_) {
         prompt_cut_ = (!prompt_lent_ ? prompt_map_.mapped : 0) +
@@ -6299,19 +6507,7 @@ bool Engine::mind_vram() {
 
 bool Engine::mind_card_vram(bool allow_grow) {
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced) {
-        if (!allow_grow) {
-            constexpr int64_t kMidGenVramPollIntervalMs = 500;
-            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (vram_last_mid_poll_ms_ >= 0 && now_ms >= vram_last_mid_poll_ms_ &&
-                (now_ms - vram_last_mid_poll_ms_) < kMidGenVramPollIntervalMs) {
-                return false;
-            }
-            vram_last_mid_poll_ms_ = now_ms;
-        }
-        return metal_mind_memory(allow_grow);
-    }
+    if (opt_.metal_balanced) return metal_mind_memory(allow_grow);
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
@@ -6773,6 +6969,17 @@ void Engine::end_read() {
     OnCard here(device_, split_);
     on_end_read();
     lend_give();
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced &&
+        (h_res_buf_.ptr != nullptr || agg_rows_ > 0 || agg_cpu_rows_ > 0 || metal_dq_cache_used_) &&
+        metal_small_ram_cap() != SIZE_MAX) {
+        if (st_) sync_st("metal end_read");
+        free_h_res();
+        free_agg_buffers();
+        if (metal_dq_cache_used_) dq_cache_free(st_);
+        metal_dq_cache_used_ = false;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
         sync_st("dense_tc release");
@@ -7081,6 +7288,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
             h2d(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
         }
         L.slot[e] = s;
+        invalidate_trim_dropped(c.il, c.e);
         ++cached_;
         slots_table_dirty_ = true;
     }
@@ -7113,6 +7321,7 @@ void Engine::fill_now() {
             h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
         }
         L.slot[e] = r.slot;
+        invalidate_trim_dropped(r.il, r.e);
         coming_[(size_t) r.il * n_expert_ + e] = 0;
         ++cached_;
         slots_table_dirty_ = true;
@@ -7149,6 +7358,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                     h2d(le.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
                 }
                 L.slot[e] = le.slot;
+                invalidate_trim_dropped(le.il, le.e);
                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
                 ++cached_;
                 slots_table_dirty_ = true;
@@ -7205,6 +7415,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 h2d(le.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             L.slot[e] = le.slot;
+            invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
             ++cached_;
             slots_table_dirty_ = true;
@@ -7313,6 +7524,7 @@ void Engine::finish_async_loan_return(bool wait) {
         for (size_t i = loan_ret_.published; i < loan_ret_.landed; ++i) {
             const LoanEntry& le = loan_ret_.entries[i];
             layers_[(size_t) le.il].slot[(size_t) le.e] = le.slot;
+            invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * ne + (size_t) le.e] = 0;
             if (le.mirror && !refills_mirror()) {
                 // This batch's completion event on up_ has already passed (and up_busy() kept vram_ahead() off up_
@@ -7440,7 +7652,7 @@ void Engine::plan_ahead(Layer& L, int il) {
     }
     size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
     int half = 0;
-    if ((opt_.stage_ring || metal_stage_ring_) && ring_plan(&half))
+    if (stage_ring_enabled() && ring_plan_for(L, &half))
         cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
     L.ahead.resize(std::min(L.ahead.size(), cap));
 }
@@ -7507,7 +7719,118 @@ void Engine::reset_call_state() {
     reset_call();
 }
 
+size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
+                                     size_t min_bytes, size_t cap_bytes) noexcept {
+    if (target_cold <= 0 || step_max + down_max == 0) return min_bytes;
+    const auto stride = [&](size_t h) noexcept -> size_t {
+        return pad(pad(h * step_max) + h * down_max + kTail);
+    };
+    size_t need = 0;
+    if (ring) {
+        const size_t h_want = (size_t) std::max(1, (target_cold + 1) / 2);
+        need = 2 * stride(h_want);
+    } else {
+        need = stride((size_t) target_cold);
+    }
+    return std::clamp(need, min_bytes, std::max(min_bytes, cap_bytes));
+}
+
+size_t Engine::metal_ring_half_bytes(size_t stage_bytes) noexcept {
+    return ((stage_bytes + 256 + kTail) / 2) & ~(size_t) 255;
+}
+
+int Engine::metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept {
+    if (step + down == 0 || half_bytes <= kTail) return 0;
+    int h = (int) std::min<size_t>((half_bytes - kTail) / (step + down), (size_t) INT_MAX);
+    while (h > 0 && pad((size_t) h * step) + (size_t) h * down + kTail > half_bytes) --h;
+    return h;
+}
+
 #if defined(STRATA_GPU_METAL)
+bool Engine::parse_metal_bool_env(const char* raw, const char* name) {
+    if (!raw || !*raw) return false;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "0" || s == "false" || s == "off") return false;
+    if (s == "1" || s == "true" || s == "on") return true;
+    throw std::runtime_error(std::string("invalid ") + (name ? name : "env") + " (expected 0/1/on/off): " + raw);
+}
+
+void Engine::fit_metal_stage() {
+    if (!opt_.metal_balanced || !opt_.stage_fit || opt_.stage_mib > 0 || !mmq_ || stage_ || all_cached()) return;
+    const int lim = std::min((int) layers_.size(), n_layer_);
+    const int headroom = metal_small_ram_cap() != SIZE_MAX ? 24 : 0;
+    const bool ring = stage_ring_enabled();
+    size_t cap = metal_stage_fit_cap_;
+    if (cap == 0) {
+        cap = stage_bytes_;
+        for (int il = 0; il < lim; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            cap = std::max(cap, metal_stage_fit_bytes(L.gu_step, L.d_bytes, n_expert_, ring, stage_bytes_, SIZE_MAX));
+        }
+    }
+    int trunk_max_cold = 0;
+    int win_target = 0;
+    size_t fit_bytes = stage_bytes_;
+    bool any_cold = false;
+    for (int il = 0; il < lim; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.moe || L.gu_step + L.d_bytes == 0) continue;
+        int cold = 0;
+        for (int e = 0; e < n_expert_; ++e)
+            if ((size_t) e >= L.slot.size() || !L.slot[(size_t) e]) ++cold;
+        if (cold <= 0) continue;
+        any_cold = true;
+        trunk_max_cold = std::max(trunk_max_cold, cold);
+        const int target_il = std::min(n_expert_, cold + headroom);
+        const size_t need_il = metal_stage_fit_bytes(L.gu_step, L.d_bytes, target_il, ring, stage_bytes_, cap);
+        if (need_il > fit_bytes || (need_il == fit_bytes && target_il > win_target)) {
+            fit_bytes = need_il;
+            win_target = target_il;
+        }
+    }
+    if (!any_cold) return;
+    if (fit_bytes > stage_bytes_) {
+        stage_bytes_ = stage_narrow_ = stage_wide_ = fit_bytes;
+        ring_for_ = 0;
+    }
+    std::fprintf(stderr, "strata-poly: --stage-fit: Metal stage buffer %.1f MiB (trunk_max_cold=%d, target=%d, ring=%s)\n",
+                 (double) stage_bytes_ / 1048576.0, trunk_max_cold, win_target, ring ? "on" : "off");
+}
+
+int Engine::parse_metal_moe_dq_min_rows_env(const char* raw) {
+    if (!raw || !*raw) return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || v < 0 || v > INT_MAX)
+        throw std::runtime_error(std::string("invalid STRATA_METAL_MOE_DQ_MIN_ROWS (expected integer >= 0): ") + raw);
+    return (int) v;
+}
+int Engine::parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes) {
+    if (!raw || !*raw) return kMaxAggWindow;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "auto") {
+        return total_ram_bytes >= (uint64_t(64) << 30) ? 16384 : kMaxAggWindow;
+    }
+    if (!std::isdigit((unsigned char) raw[0]))
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_MOE_AGG_WINDOW (expected auto or multiple of 1024 in 4096..32768): ") +
+            raw);
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || v < 4096 || v > 32768 || (v % 1024) != 0)
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_MOE_AGG_WINDOW (expected auto or multiple of 1024 in 4096..32768): ") +
+            raw);
+    return (int) v;
+}
+int Engine::parse_metal_moe_agg_window_env(const char* raw) {
+    return parse_metal_moe_agg_window_env(raw, metal_system_ram_bytes());
+}
 void Engine::metal_stage_loop() {
     lower_background_thread_priority();
     for (;;) {
@@ -7627,6 +7950,32 @@ void Engine::metal_stage_stop() {
 }
 #endif
 
+// Per-layer ring planning on Metal: both halves share fixed 256-byte-aligned `ring_stride_ = metal_ring_half_bytes(stage_bytes_)`,
+// while each layer computes its own expert capacity from (L.gu_step, L.d_bytes) so a large draft layer (e.g. Q4_K blk.40)
+// never shrinks smaller trunk IQ* layers' ring halves.  Non-Metal delegates to ring_plan().
+bool Engine::ring_plan_for(const Layer& L, int* half) {
+#if defined(STRATA_GPU_METAL)
+    const size_t hb = metal_ring_half_bytes(stage_bytes_);
+    if (ring_for_ != stage_bytes_ || ring_stride_ != hb) {
+        ring_for_ = stage_bytes_;
+        ring_stride_ = hb;
+        int worst_h = INT_MAX;
+        bool any = false;
+        for (const Layer& layer : layers_) {
+            if (!layer.moe) continue;
+            any = true;
+            worst_h = std::min(worst_h, metal_ring_half_for_layer(hb, layer.gu_step, layer.d_bytes));
+        }
+        ring_half_ = any ? worst_h : 0;
+    }
+    const int h = metal_ring_half_for_layer(hb, L.gu_step, L.d_bytes);
+    *half = h;
+    return h >= 1 && (up_ || metal_stage_ring_ || opt_.stage_ring) && ev_slot_free_[0] && ev_slot_free_[1];
+#else
+    (void) L;
+    return ring_plan(half);
+#endif
+}
 // The follower: an asked-for expert goes from the mapped file to a pinned buffer, and from there to its slot.
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
 // expert is copied into one while the other uploads, and the upload is the quicker of the two.  (A buffer for
@@ -7864,6 +8213,7 @@ void Engine::follow(int written) {
             if (arrived == cudaErrorNotReady) continue;
             ck(arrived, "expert upload");
             layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
+            invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
             if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
@@ -7948,7 +8298,7 @@ void Engine::follow(int written) {
         // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
         if (!swap_avail_valid_ || (now - swap_avail_at_) >= std::chrono::milliseconds(250)) {
-            swap_avail_cached_ = strata::core::available_host_bytes();
+            swap_avail_cached_ = effective_host_avail_bytes();
             swap_avail_at_ = now;
             swap_avail_valid_ = true;
         }
@@ -7977,6 +8327,7 @@ void Engine::follow(int written) {
         s->e = in_e;
         s->slot = given;
         given = nullptr;
+        invalidate_trim_dropped(out_il, out_e);
         slots_table_dirty_ = true;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -8331,15 +8682,61 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_PIN_WORKERS=auto|off|LIST: --pin-workers
     if (const char* v = std::getenv("STRATA_POLY_PIN_WORKERS"); v && *v) opt_.pin_workers = v;
+#if defined(STRATA_GPU_METAL)
+    // Metal UMA ping-pong staging ring precedence:
+    //   1. Explicit CLI --stage-ring 0|1
+    //   2. STRATA_METAL_STAGE_RING (0/1/false/true/off/on)
+    //   3. STRATA_POLY_STAGE_RING (0/1)
+    //   4. Default auto: opt_.metal_optimize
+    if (opt_.stage_ring_explicit) {
+        metal_stage_ring_ = opt_.stage_ring;
+    } else if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && *v) {
+        const bool parsed = parse_metal_bool_env(v, "STRATA_METAL_STAGE_RING");
+        metal_stage_ring_ = parsed;
+        opt_.stage_ring = parsed;
+    } else if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) {
+        const bool on = (v[0] != '0');
+        opt_.stage_ring = on;
+        metal_stage_ring_ = on;
+    } else {
+        metal_stage_ring_ = opt_.metal_optimize;
+    }
+#else
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
     else if (prefill_fast_enabled()) opt_.stage_ring = true;
+#endif
     // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
     if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
         if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
         else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
     }
 #if defined(STRATA_GPU_METAL)
+    metal_detail::metal_autotune_validate_env();
+    metal_detail::log_metal_hw_topo();
+    const bool metal_auto = opt_.metal_optimize && metal_detail::metal_autotune_enabled();
+    if (const char* v = std::getenv("STRATA_METAL_STAGE_FIT"); v && *v) {
+        opt_.stage_fit = parse_metal_bool_env(v, "STRATA_METAL_STAGE_FIT");
+    } else if (!opt_.stage_fit_explicit) {
+        opt_.stage_fit = opt_.stage_mib <= 0 && metal_auto;
+    }
+    if (const char* v = std::getenv("STRATA_METAL_MOE_AGG"); v && *v) {
+        opt_.moe_agg = parse_metal_bool_env(v, "STRATA_METAL_MOE_AGG");
+    } else if (!opt_.moe_agg_explicit) {
+        opt_.moe_agg = metal_auto;
+    }
+    {
+        const char* moe_dq_env = std::getenv("STRATA_METAL_MOE_DQ_MIN_ROWS");
+        metal_moe_dq_explicit_ = (moe_dq_env && *moe_dq_env);
+        metal_moe_dq_min_rows_ = parse_metal_moe_dq_min_rows_env(moe_dq_env);
+    }
+    metal_moe_agg_window_ =
+        parse_metal_moe_agg_window_env(std::getenv("STRATA_METAL_MOE_AGG_WINDOW"), metal_host_total_bytes());
+    dq_cache_validate_env();
+    metal_detail::moe_i8_validate_env();
+    metal_zero_copy_res_ = metal_auto;
+    if (const char* v = std::getenv("STRATA_METAL_ZERO_COPY_RES"); v && *v)
+        metal_zero_copy_res_ = parse_metal_bool_env(v, "STRATA_METAL_ZERO_COPY_RES");
     metal_stage_sort_ = parse_metal_stage_sort_env(std::getenv("STRATA_METAL_STAGE_SORT"));
     metal_stagers_ = parse_metal_stagers_env(std::getenv("STRATA_METAL_STAGERS"));
     if (metal_stage_sort_ || metal_stagers_ != 4) {
@@ -8357,6 +8754,7 @@ void Engine::load(const Options& o) {
     // STRATA_VRAM_PHYSICAL=1: --vram-physical (opt-in; default off).  STRATA_VRAM_POOL_PHYSICAL=1, the older name, is
     // the same; when both are set the new name decides.
     opt_.vram_physical = resolve_vram_physical_opt(opt_.vram_physical);
+    if (opt_.host_min_free_bytes > 0) host_min_free_bytes_ = opt_.host_min_free_bytes;
 #if !defined(STRATA_GPU_METAL)
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -8431,10 +8829,8 @@ void Engine::load(const Options& o) {
     async_return_ = false;
     trim_stack_ = false;
     pass_graph_cap_ = 0;
-    if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && std::strcmp(v, "1") == 0)
-        metal_stage_ring_ = true;
-    if (const char* v = std::getenv("STRATA_METAL_MUL_AT"); v && std::strcmp(v, "1") == 0)
-        metal_mul_at_ = true;
+    const int mul_at_env = metal_detail::parse_optional_bool_env("STRATA_METAL_MUL_AT");
+    metal_mul_at_ = mul_at_env >= 0 ? mul_at_env != 0 : metal_auto;
 #endif
     // STRATA_POLY_ASYNC_SWAP: single-scan usable-pair + once-routed fill + overlapped async swap ranker (default ON).
     {
@@ -8576,16 +8972,9 @@ void Engine::load(const Options& o) {
     }
 #elif defined(STRATA_GPU_METAL)
     // Large-RAM Apple10 Macs (>= 64 GiB unified memory) amortize dense Q8_0 dequant and boost MoE matmul2d
-    // tile utilization 4x by using prompt_batch=4096 when the caller left the default 1024.
-    // Small-RAM Macs (<= 32 GiB) keep prompt_batch=1024 to stay strictly inside memory headroom.
-    if (!opt_.dump && opt_.metal_optimize && opt_.prompt_batch == 1024 && opt_.max_context >= 4096 &&
-        metal_small_ram_cap() == SIZE_MAX && metal_host_total_bytes() >= (uint64_t(64) << 30)) {
-        gpu::DeviceProp prop{};
-        if (gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
-            std::string_view(prop.gcnArchName) == "apple10") {
-            opt_.prompt_batch = 4096;
-        }
-    }
+    // tile utilization 4x by using prompt_batch=4096 when --prompt-batch is omitted and autotune is on.
+    // Small-RAM Macs (<= 32 GiB), explicit --prompt-batch, or STRATA_METAL_AUTOTUNE=0 keep the caller's value.
+    opt_.prompt_batch = resolve_metal_prompt_batch(opt_, metal_small_ram_cap());
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {
@@ -8715,6 +9104,7 @@ void Engine::load(const Options& o) {
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
+        trim_dropped_slot_.clear();
         n_moe_ = 0;
         dense_at_ = 0;
         if (pass == 1) {
@@ -8897,6 +9287,9 @@ void Engine::load(const Options& o) {
     fill_expert_card();
 #endif
     trim_stage();
+#if defined(STRATA_GPU_METAL)
+    fit_metal_stage();
+#endif
     ensure_stage();
     if (all_cached() && prompt_lends_ && (prompt_lent_ || work_lent_)) {
         take_prompt(rows_);
@@ -8965,7 +9358,7 @@ void Engine::load(const Options& o) {
     // UD-Q3_K_M wrote 51, 73 and 99 tokens/s (a chat, after a 24,000-token prompt, a chat again) with every expert
     // mapped and 61, 88 and 120 with a budget of 6 GiB.
     //
-    // Under a cgroup's limit (a container) as well: on lab-241 under MemoryMax=8G, Qwen3.6 UD-Q3_K_M at 8 GB of VRAM
+    // Under a cgroup's limit (a container) as well: under a cgroup MemoryMax=8G limit, Qwen3.6 UD-Q3_K_M at 8 GB of VRAM
     // with 1.5 GiB left budgeted 6,389 MiB and peaked at 8,034 MiB; with the 4 GiB, 3,834 MiB, it peaked at 5,507
     // and still read 1.27 and wrote 2.13 times as fast as poly.10 with the same budget.
     {
@@ -8986,15 +9379,17 @@ void Engine::load(const Options& o) {
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
     ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     if (opt_.ram_experts_mib < -1) {
-        const bool relaxed_ram = prefill_fast_enabled() || should_win_direct_mirror();
-        const size_t kRamHeadroom = relaxed_ram ? (size_t(2) << 30) : (size_t(4) << 30);
+        const bool fast_ram = prefill_fast_enabled();
+        const bool win_direct = should_win_direct_mirror();
+        const size_t base_headroom = fast_ram ? (size_t(2) << 30) : (size_t(4) << 30);
+        const size_t kRamHeadroom = std::max(base_headroom, (size_t) host_min_free_bytes_);
         size_t avail = ram_available();
 #ifdef _WIN32
         // fill_expert_cache() let the card's experts go from the working set to the standby list, which Windows
         // counts as available: the budget would take for the CPU's experts the RAM the load just saved.  They are
         // counted as used, as they were before they went.  On the laptop Qwen3.6 UD-Q3_K_M saw 11.0 GiB free with
         // its 3.6 GiB of cached experts let go, and 7.3 GiB held.  Linux counts file pages as available either way.
-        const size_t held = relaxed_ram ? 0 : cached_file_bytes();
+        const size_t held = (fast_ram || win_direct) ? 0 : cached_file_bytes();
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
 #endif
         opt_.ram_experts_mib = -1;
@@ -9039,7 +9434,7 @@ void Engine::load(const Options& o) {
     }
     // Under a budget the experts swapped into VRAM come from the pool or the disk, as the CPU's own do, and the one
     // that goes out is read back for the CPU.  The cache that follows the answer is worth those reads all the same.
-    // On lab-241 (RTX 4090 D, RAM held by a scope, the file's pages dropped first), the answers after four long
+    // On an RTX 4090 D ( RAM held by a scope, the file's pages dropped first), the answers after four long
     // prompts found 30-76% of their experts in VRAM with none and 63-98% with 64, and wrote, tokens/s, with none
     // and with 64: Qwen3.6 UD-Q3_K_M at 8 GB of VRAM and 6,000 MiB for the pool under 8 GiB 120 and 174, at 4.8 GB
     // and 5,120 MiB 87 and 98, UD-Q4_K_M there 31 and 38, Gemma 4 UD-Q6_K_XL with 5,120 MiB under 11 GiB at 6.9 GB
@@ -9290,6 +9685,20 @@ void Engine::load(const Options& o) {
     // bounded pinned, cold LUT, or an opt-in/cgroup uncached pool (whose cold misses bypass the OS file cache)
     if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
         (!cold_lut_active() || !outside.empty())) {
+        // Until the mapper finishes it may fault pages back in after trim() drops them.
+        const auto start_mapper = [this](auto work) {
+            mapper_done_.store(false, std::memory_order_release);
+            try {
+                mapper_ = std::thread([this, work = std::move(work)] {
+                    lower_background_thread_priority();
+                    work();
+                    mapper_done_.store(true, std::memory_order_release);
+                });
+            } catch (...) {
+                mapper_done_.store(true, std::memory_order_release);
+                throw;
+            }
+        };
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             if (metal_warm_bytes_ > 0) {
@@ -9312,8 +9721,7 @@ void Engine::load(const Options& o) {
                 }
                 std::stable_sort(cold.begin(), cold.end(), [](const Warm& a, const Warm& b) { return a.used > b.used; });
                 const size_t warm_cap = metal_warm_bytes_;
-                mapper_ = std::thread([this, cold = std::move(cold), warm_cap] {
-                    lower_background_thread_priority();
+                start_mapper([this, cold = std::move(cold), warm_cap] {
                     constexpr size_t page = 16384, check_every = size_t(16) << 20;
                     size_t touched = check_every, total_warmed = 0;
                     bool warned = false;
@@ -9340,8 +9748,7 @@ void Engine::load(const Options& o) {
             }
         } else
 #endif
-        mapper_ = std::thread([this, cpu = std::move(cpu), outside = std::move(outside)] {
-            lower_background_thread_priority();
+        start_mapper([this, cpu = std::move(cpu), outside = std::move(outside)] {
             map_pages(cpu, *gg_, map_quit_);
             if (!outside.empty()) lock_outside(outside);
         });
@@ -9486,6 +9893,12 @@ void Engine::alloc() {
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
+    wlogits_host_ = h_wlogits_;
+#if defined(STRATA_GPU_METAL)
+    if (const auto* hv = static_cast<const float*>(gpu::host_view(wlogits_))) {
+        wlogits_host_ = hv;
+    }
+#endif
     const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? 16u : 0u);
     d_picks_rows_ = (int) pick_rows;
     d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
@@ -9568,6 +9981,9 @@ void Engine::alloc() {
                                            (size_t) card_rows() * kernels::native_q8_1_bytes(n_ff_exp_))
                                 : n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
     q8_ = dmalloc(q8_bytes, "scratch");
+#if defined(STRATA_GPU_METAL)
+    q8_bytes_ = q8_bytes;
+#endif
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
@@ -9587,6 +10003,12 @@ void Engine::alloc() {
         }
     }
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
+    logits_host_ = h_logits_;
+#if defined(STRATA_GPU_METAL)
+    if (const auto* hv = static_cast<const float*>(gpu::host_view(logits_))) {
+        logits_host_ = hv;
+    }
+#endif
 
     if (mmq_) {
         const size_t rr = n * n_used_,
@@ -9715,7 +10137,12 @@ void Engine::alloc() {
         zero_vram(d_use_, layers_.size() * (size_t) n_expert_ * sizeof(int32_t));
         // the doorbell (bell_on()): every layer's experts by picks on the card, or none of them; STRATA_POLY_BELL=0: none
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
-        bool bell = bells() && (!split_ || split_elastic_) && !(bell_env && bell_env[0] == '0');
+        const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
+        const bool launch_blocking = lb_env && *lb_env && std::strcmp(lb_env, "0") != 0;
+        if (launch_blocking && bells() && !(bell_env && bell_env[0] == '0')) {
+            std::fprintf(stderr, "strata-poly: CUDA_LAUNCH_BLOCKING is set; disabling GPU doorbell to avoid launch deadlock\n");
+        }
+        bool bell = bells() && (!split_ || split_elastic_) && !(bell_env && bell_env[0] == '0') && !launch_blocking;
         size_t most = 0;
         for (int il = 0; il < n_layer_ && bell; ++il) {
             const Layer& L = layers_[(size_t) il];
@@ -9990,7 +10417,7 @@ void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const
 }
 
 void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
-    if (!checkpoint_bf16()) {
+    if (!checkpoint_packed()) {
         copy_parallel(raw, dst, card_raw_state_bytes());
         return;
     }
@@ -9999,7 +10426,10 @@ void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
         else
             for (int i = 0; i < pieces; ++i) fn(i);
     };
-    pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
+    if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+        pack_state_f32_to_q8_0(raw, dst, state_n_, extra_bytes(), run_chunks);
+    else
+        pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
 }
 
 // Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
@@ -10094,7 +10524,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     sync_st("load state");
-    if (checkpoint_bf16()) {
+    if (checkpoint_packed()) {
         if (state_n_ > 0) {
             const size_t raw_bytes = card_raw_state_bytes();
             if (h_state_bytes_ < raw_bytes) {
@@ -10109,7 +10539,10 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
                 else
                     for (int i = 0; i < pieces; ++i) fn(i);
             };
-            unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
+            if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+                unpack_state_q8_0_to_f32(src, h_state_, state_n_, run_chunks);
+            else
+                unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
             h2d(state_, h_state_, state_n_ * sizeof(float));
             sync_st("load state");
         }
@@ -10253,6 +10686,7 @@ void Engine::relock() {
                 if (pass == 0 && k && !outside) {
                     expert_bytes(L, e, e + 1, [](const uint8_t* p, size_t n) { lock_pages(p, n, false); });
                     k = 0;
+                    invalidate_trim_dropped((int) il, e);
                 } else if (pass == 1 && !k && outside) {
                     bool ok = true;
                     expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) { ok = ok && lock_pages(p, n, true); });
@@ -10295,11 +10729,17 @@ void Engine::warn_host_ram_config() const {
 
 size_t Engine::pending_cold_expert_ram_bytes() const {
     size_t pending = 0;
-    // The preferred mapped LUT pages have not been faulted in at load, except for successful locks.
-    if (cold_lut_mapped_) {
-        for (size_t x = 0; x < cold_lut_preferred_.size(); ++x)
-            if (cold_lut_preferred_[x] && !cold_lut_locked_[x] && !cold_lut_touched_[x])
-                pending += up_to(cold_lut_layers_[x / size_t(n_expert_)].packed(), page_bytes());
+    // Any unlocked, untouched expert in a file-backed .tmaclut mapping can fault on CPU misses
+    // whenever routed experts live outside VRAM (both unpreferred cold experts and VRAM experts
+    // later evicted by swaps). Only this card's MoE layers are summed so split cards do not double-count.
+    if (cold_lut_mapped_ && !all_cached()) {
+        std::vector<size_t> layer_packed(layers_.size(), 0);
+        for (size_t il = 0; il < layers_.size() && il < cold_lut_layers_.size(); ++il) {
+            if (layers_[il].moe) layer_packed[il] = cold_lut_layers_[il].packed();
+        }
+        pending = saturating_add_sz(
+            pending, pending_mapped_cold_lut_bytes(/*all_cached=*/false, (size_t) n_expert_, page_bytes(),
+                                                   layer_packed, cold_lut_locked_, cold_lut_touched_));
     }
     if (!all_cached() && mirror_of_.empty()) {
         if (pool_ && !opt_.lock_experts) pending = saturating_add_sz(pending, pool_bytes_);
@@ -10318,6 +10758,12 @@ size_t Engine::pending_cold_expert_ram_bytes() const {
         }
     }
     return next_ ? saturating_add_sz(pending, next_->pending_cold_expert_ram_bytes()) : pending;
+}
+
+size_t Engine::conversation_cache_ram_bytes() const {
+    return opt_.conversation_cache_mib > 0
+               ? saturating_mul_sz((size_t) opt_.conversation_cache_mib, size_t(1) << 20)
+               : 0;
 }
 
 // The bytes of the experts outside VRAM that take pct% of their uses in the profile (prior_), the most used first;
@@ -10359,21 +10805,45 @@ void Engine::trim() {
     };
     std::vector<Held> held;
     const bool answered = std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; });
-    for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
-        if (layers_[(size_t) il].moe)
-            for (int e = 0; e < n_expert_; ++e)
-                if (layers_[(size_t) il].slot[(size_t) e]) {
-                    const size_t i = (size_t) il * n_expert_ + e;
+    if ((answered || opt_.ram_experts_mib >= 0) && n_expert_ > 0) {
+        const size_t total = layers_.size() * (size_t) n_expert_;
+        if (trim_dropped_slot_.size() != total) trim_dropped_slot_.assign(total, nullptr);
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                if (L.slot[(size_t) e]) {
                     held.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i],
                                     il, e});
+                } else {
+                    trim_dropped_slot_[i] = nullptr;
                 }
+            }
+        }
+    }
     const size_t n = (pool_ || opt_.ram_experts_mib >= 0) ? held.size() : held.size() / 2;
     std::partial_sort(held.begin(), held.begin() + (ptrdiff_t) n, held.end(), [](const Held& a, const Held& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
-    for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
+    const bool track_dropped = mapper_done_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        const Layer& L = layers_[(size_t) held[i].il];
+        const int e = held[i].e;
+        const size_t idx = (size_t) held[i].il * (size_t) n_expert_ + (size_t) e;
+        const uint8_t* s = L.slot[(size_t) e];
+        if (track_dropped && trim_dropped_slot_[idx] == s) continue;
+        expert_bytes(L, e, e + 1, drop_pages);
+        ++trim_drop_calls_;
+        trim_dropped_slot_[idx] = track_dropped ? s : nullptr;
+    }
     if ((pool_ || soft_mmap_) && !kept_.empty()) trim_mapped_experts(false, 0);
     free_h_res();
+#if defined(STRATA_GPU_METAL)
+    free_agg_buffers();
+    if (metal_dq_cache_used_) dq_cache_free(st_);
+    metal_dq_cache_used_ = false;
+#endif
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
         const size_t count = layers_.size() * (size_t) n_expert_;
@@ -10400,6 +10870,92 @@ void Engine::trim() {
     if (next_) next_->trim();
     else drop_images();   // once, by the last card's engine
 }
+
+#if defined(STRATA_GPU_METAL)
+void Engine::pool_drain() {
+    if (!pool_) return;
+    while (pool_help()) {}
+    const size_t n_slots = pool_who_.size();
+    for (;;) {
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> l(pool_m_);
+            busy = !pool_jobs_.empty();
+        }
+        if (!busy && pool_state_) {
+            for (size_t v = 0; v < n_slots; ++v) {
+                if (pool_state_[v].load(std::memory_order_acquire) == 1) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (!busy) break;
+        if (!pool_help()) std::this_thread::yield();
+    }
+}
+
+void Engine::warmup_serve_graphs() {
+    if (!metal_detail::metal_serve_warmup_enabled()) return;
+    if (!opt_.graphs || opt_.dump || pos_ != 0 || next_ || n_vocab_ <= 0 || opt_.max_context < 2) return;
+    const Clock::time_point t0 = Clock::now();
+    struct WarmupGuard {
+        Engine& e;
+        bool prev_freeze;
+        bool prev_recorded;
+        Stats prev_stats;
+        std::vector<int64_t> prev_use;
+        std::vector<float> prev_recent;
+        bool done = false;
+        ~WarmupGuard() {
+            if (!done) {
+                try {
+                    e.reset();
+                    e.sync_st("serve warmup cleanup");
+                } catch (...) {}
+                try {
+                    e.pool_drain();
+                } catch (...) {}
+            }
+            e.picks_ = false;
+            e.picks_has_logits_ = false;
+            e.eval_picks_ = false;
+            e.eval_picks_keep_logits_ = false;
+            e.freeze_experts_ = prev_freeze;
+            e.recorded_ = prev_recorded;
+            e.stats_ = prev_stats;
+            e.use_ = std::move(prev_use);
+            e.recent_ = std::move(prev_recent);
+        }
+    } guard{*this, freeze_experts_, recorded_, stats_, use_, recent_};
+    try {
+        freeze_experts_ = true;
+        const int32_t tok0 = 0;
+        eval(&tok0, 1, /*want_logits=*/true);
+        reset();
+        if (d_picks_) {
+            eval_picks();
+            eval(&tok0, 1, /*want_logits=*/true);
+            reset();
+        }
+        sync_st("serve warmup");
+        pool_drain();
+        guard.done = true;
+        std::fprintf(stderr, "strata-poly: Metal serve warmup completed in %.0f ms\n", ms_since(t0));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata-poly: Metal serve warmup skipped: %s\n", e.what());
+    }
+}
+
+int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept {
+    if (opt.dump || !opt.metal_optimize || opt.prompt_batch_explicit || opt.prompt_batch != 1024 ||
+        small_ram_cap != SIZE_MAX || !metal_detail::metal_autotune_enabled()) {
+        return opt.prompt_batch;
+    }
+    const int auto_pb = metal_detail::topo_default_prompt_batch(metal_detail::hw_topo());
+    return (auto_pb > opt.prompt_batch && opt.max_context >= auto_pb) ? auto_pb : opt.prompt_batch;
+}
+#endif
 
 // Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
 // reports enough available RAM. A later poll can trim pages that have since been faulted back in.
@@ -10465,6 +11021,42 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
             }
             free_next_pin();
         }
+#if defined(STRATA_GPU_METAL)
+        const size_t agg_b = agg_buffers_bytes();
+        if (agg_b > 0 || metal_dq_cache_used_) {
+            if (st_) sync_st("metal shrink_host_ram");
+            if (agg_b > 0) {
+                freed += agg_b;
+                free_agg_buffers();
+            }
+            if (metal_dq_cache_used_) {
+                dq_cache_free(st_);
+                metal_dq_cache_used_ = false;
+            }
+        }
+#endif
+    }
+    // Stop architecture-owned background mmap warmers and release their mapped pages (e.g. Qwen4 PLE)
+    // before evicting hot cold routed experts. Always invoke the hook so an active warmer stops even
+    // when temporary scratch buffers already met target_bytes.
+    {
+        const size_t arch_target =
+            target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0);
+#ifdef _WIN32
+        const size_t avail_before = (target_bytes != SIZE_MAX && arch_target > 0) ? ram_available() : 0;
+#endif
+        const size_t arch_freed = shrink_arch_host_ram(arch_target);
+#ifdef _WIN32
+        if (target_bytes != SIZE_MAX && avail_before > 0) {
+            const size_t avail_after = ram_available();
+            const size_t gained = avail_after > avail_before ? (avail_after - avail_before) : 0;
+            freed = saturating_add_sz(freed, std::min(arch_freed, gained));
+        } else {
+            freed = saturating_add_sz(freed, arch_freed);
+        }
+#else
+        freed = saturating_add_sz(freed, arch_freed);
+#endif
     }
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
@@ -10496,6 +11088,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
             trim_soft_budget(host_min_free_bytes_);
         } else if (!kept_.empty()) {
             std::lock_guard<std::mutex> l(swap_m_);
+            const size_t total = layers_.size() * ne;
+            if (!pool_ && host_dropped_.size() != total) host_dropped_.assign(total, 0);
             if (target_bytes == SIZE_MAX) {
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -10503,6 +11097,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // Emergency shrink re-drops already-dropped experts too
@@ -10520,8 +11115,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     }
                 }
             } else {
-                const size_t total = layers_.size() * ne;
-                if (!pool_ && host_dropped_.size() != total) host_dropped_.assign(total, 0);
                 std::vector<DropCand> cands;
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -10529,6 +11122,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
@@ -10549,6 +11143,8 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                 }
             }
         } else if (!bounded_pinned_ && (target_bytes == SIZE_MAX || !host_pages_dropped_)) {
+            const size_t total = layers_.size() * ne;
+            if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
             if (target_bytes == SIZE_MAX) {
                 size_t dropped = 0;
                 for (size_t il = 0; il < layers_.size(); ++il) {
@@ -10557,6 +11153,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // As in the kept_ emergency branch: re-drop covers
@@ -10575,8 +11172,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     freed += dropped;
                 }
             } else {
-                const size_t total = layers_.size() * ne;
-                if (host_dropped_.size() != total) host_dropped_.assign(total, 0);
                 std::vector<DropCand> cands;
                 for (size_t il = 0; il < layers_.size(); ++il) {
                     const Layer& L = layers_[il];
@@ -10584,6 +11179,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || host_dropped_[x]) continue;
+                        if (mirror((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         cands.push_back({hotness(x), il, e});
@@ -10801,11 +11397,12 @@ void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void*
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
 
-const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows) const {
+const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows) {
 #if defined(STRATA_GPU_METAL)
     if (!mmq_ || !mqx_ || n < kStageRows || cols <= 0 || (cols % 4) != 0) return nullptr;
     if ((size_t) n * (size_t) cols * 2 > mqx_bytes_) return nullptr;
     if (require_mm_rows ? !mm_rows_active(cols) : !opt_.metal_optimize) return nullptr;
+    drop_held_x();
     to_half(x, mqx_, cols, cols, n, st_);
     return mqx_;
 #else
@@ -10855,7 +11452,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
         return;
 #else
-    if (n >= kStageRows && w1.n_in == w2.n_in) {
+    if (n >= kStageRows && w1.n_in == w2.n_in && !quantize_once()) {
         const bool bf16_pair = (w1.type == kTypeBF16 && w2.type == kTypeBF16);
         if (const void* xh = prepare_half_x(x, w1.n_in, n, !bf16_pair)) {
             lin_half(w1, x, y1, n, xh);
@@ -10863,14 +11460,14 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             return;
         }
     }
-    if (n >= 1 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+    if (n >= 1 && n <= 16 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
         w1.type != kTypeF32 && w1.type != kTypeBF16 && !(mmq_ && n >= kStageRows)) {
-        const void* qin = xq;
-        if (!qin && (w1.n_in % 32) == 0) {
+        // The separate launches can share the quantized rows if no combined tile fits.
+        if (!xq && (w1.n_in % 32) == 0) {
             kernels::native_quantize_q8_1(x, q8_, w1.n_in * n, 1, st_);
-            qin = q8_;
+            xq = q8_;
         }
-        if (qin) {
+        if (const void* qin = xq) {
             kernels::NativeMmvqMany many{};
             many.w[0] = w1.p; many.x_q8_1[0] = qin; many.y[0] = y1; many.n_out[0] = w1.n_out;
             many.w[1] = w2.p; many.x_q8_1[1] = qin; many.y[1] = y2; many.n_out[1] = w2.n_out;
@@ -10896,6 +11493,22 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
     return s;
 }
 
+#if defined(STRATA_GPU_METAL)
+static int metal_small_n_mmvq_max_no() noexcept {
+    static const int env_max_no = [] {
+        const char* v = std::getenv("STRATA_METAL_SMALL_N_MMVQ");
+        if (!v || !*v) return -1;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) return 0;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0) return 4096;
+        const int parsed = std::atoi(v);
+        return parsed > 0 ? std::clamp(parsed, 256, 16384) : 0;
+    }();
+    if (!gpu::metal::optimize() || !metal_detail::hw_topo().is_apple10) return 0;
+    if (env_max_no >= 0) return env_max_no;
+    return metal_detail::metal_autotune_enabled() ? 4096 : 0;
+}
+#endif
+
 bool Engine::quantize_once() {
 #if defined(STRATA_GPU_SYCL)
     static const bool on = [] {
@@ -10913,6 +11526,21 @@ bool Engine::quantize_once() {
     return false;
 #endif
 }
+
+#if defined(STRATA_GPU_METAL)
+// Allocate an epoch only when a held input can actually be reused for dense INT8.
+uint64_t Engine::held_x_epoch() noexcept {
+    if (recording_ || !held_x_ || !metal_detail::dense_i8_x_cache_active()) return 0;
+    static std::atomic<uint64_t> next_epoch{1};
+    while (!held_x_epoch_) held_x_epoch_ = next_epoch.fetch_add(1, std::memory_order_relaxed);
+    return held_x_epoch_;
+}
+
+void Engine::invalidate_held_x_epoch() noexcept {
+    poly::invalidate_dense_i8_x_cache_if(held_x_epoch_);
+    held_x_epoch_ = 0;
+}
+#endif
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -10939,10 +11567,15 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
-        if (n >= kStageRows && w.type == kTypeBF16) {
+        const int max_no = metal_small_n_mmvq_max_no();
+        const bool skip_bf16_gemm =
+            max_no > 0 && w.type == kTypeBF16 && in_step_ && n <= 64 && per == w.n_out &&
+            w.n_out <= std::min(max_no, 1024) && (w.n_in & 3) == 0;
+        if (!skip_bf16_gemm && n >= kStageRows && w.type == kTypeBF16) {
             const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
             const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
             const void* xh = xq_is_half ? xq : (held ? mqx_ : nullptr);
+            if (!xh) drop_held_x();
             if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
                 if (!xh) {
                     held_x_ = keep ? x : nullptr;
@@ -10953,8 +11586,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 return;
             }
         }
+#else
+        constexpr bool skip_bf16_gemm = false;
 #endif
-        if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+        if (!skip_bf16_gemm && n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
             const float* wf = fp(w);
             if (w.type == kTypeBF16) {
                 bf16_to_f32((const uint16_t*) w.p, wf_, count, st_);
@@ -10965,14 +11600,30 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
+#if defined(STRATA_GPU_METAL)
+    const int max_no = metal_small_n_mmvq_max_no();
+    // A fused norm can leave only the held halves valid. Other matrix-path callers may
+    // pass their usual Q8 buffer without filling it, so regenerate Q8 when switching paths.
+    const bool skip_mmq =
+        max_no > 0 && in_step_ && n >= kStageRows && n <= 64 && n <= rows_ && w.n_out <= max_no &&
+        x && !xq_is_half && !(same_x_ && held_x_ == x) && w.n_in > 0 && (w.n_in % 32) == 0 &&
+        kernels::native_mmvq_supported((int) w.type) && q8_ &&
+        (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_;
+#else
+    constexpr bool skip_mmq = false;
+#endif
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
-    if (mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+    if (!skip_mmq && mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         if (prompt_lent_ || work_lent_)
             throw std::logic_error("a prompt's product with its buffers lent to the expert cache");
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
         // left as it was for whatever reads it next (both exact): its product comes out divided by the same.
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
         if (!guard && xq_is_half && xq && mm_rows_active(w.n_in)) {
+#if defined(STRATA_GPU_METAL)
+            const bool held = same_x_ > 0 && xq == mqx_ && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+            poly::DenseI8EpochScope i8_ep(held ? held_x_epoch() : 0);
+#endif
             mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq, nullptr, nullptr, n, n, y, w.n_out, st_);
             return;
         }
@@ -10984,6 +11635,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
 #endif
         if (!held) {
+            drop_held_x();
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
             Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
@@ -10991,10 +11643,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         }
         held_x_ = keep ? x : nullptr;
         held_cols_ = w.n_in, held_n_ = n, held_type_ = (int) w.type;
+#if defined(STRATA_GPU_METAL)
+        poly::DenseI8EpochScope i8_ep(keep ? held_x_epoch() : 0);
+#endif
         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    if (skip_mmq || xq_is_half) xq = nullptr;
+#endif
     if (!xq) {
         // the tokens' blocks are back to back, so they quantize as one long vector
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
@@ -11004,28 +11662,47 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
         return;
 #endif
-    // a launch takes up to 8 tokens, and each comes out as it would alone
+    // a launch takes up to 8 tokens (16 where Apple10's 16-row kernels take the matrix), and each comes out as it
+    // would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
-    for (int at = 0; at < n; at += 8)
+#if defined(STRATA_GPU_METAL)
+    const int step = kernels::native_mmvq_max_rows((int) w.type, w.n_in, w.n_out);
+#else
+    const int step = 8;
+#endif
+    for (int at = 0; at < n; at += step)
         kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
-                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
+                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(step, n - at), st_);
 }
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
 
 int Engine::moe_stage_min_rows() const {
 #if defined(STRATA_GPU_METAL)
-    // Partial-cache Metal prompts of 17..31 tokens are above kMetalBellMaxRows (16) and below kStageRows (32),
+    // Partial-cache Metal prompts of 17..31 tokens exceed kMetalBellMaxRows (16) and fall below kStageRows (32),
     // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
-    // Keep kStageRows when all_cached() (already 100% GPU with zero CPU cliff, preserving moe_card parity)
-    // and during step()/window()/block_pass_.
-    return (!all_cached() && !in_step_ && !windowed_ && !block_pass_) ? (kMetalBellMaxRows + 1) : kStageRows;
-#else
-    return kStageRows;
+    // When all_cached() and autotune is enabled, close the analogous [card_max + 1 .. 31] dead zone where
+    // card_moe(n) refuses n > card_max. Keep step(), window() and block passes at kStageRows.
+    if (!in_step_ && !windowed_ && !block_pass_) {
+        if (!all_cached()) return kMetalBellMaxRows + 1;
+        if (n_used_ > 0 && metal_detail::metal_autotune_enabled()) {
+            const int card_max = std::max(1, card_rows() / n_used_);
+            if (card_max + 1 < kStageRows) return card_max + 1;
+        }
+    }
 #endif
+    return kStageRows;
 }
 
-bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= moe_stage_min_rows(); }
+bool Engine::batched(const Layer& L, int n) const {
+#if defined(STRATA_GPU_METAL)
+    // Aggregation routes even the last short pack after its layer head.
+    if (agg_layer_head_) return true;
+    // Layer heads use this same decision to select their router.
+    if (in_step_ && n == 32 && metal_step_moe_card()) return false;
+#endif
+    return mmq_ && L.mmq && n >= moe_stage_min_rows();
+}
 
 // The routed experts' rows a call routed on the card can have: window()'s with guesses, and step()'s, every
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
@@ -11058,6 +11735,12 @@ int Engine::card_rows() const {
 
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
+#if defined(STRATA_GPU_METAL)
+    // At the prompt threshold a layer head may have skipped writing Q8_1. The
+    // card's gate/up kernels still consume it, including on recorded steps.
+    if (in_step_ && n == 32 && metal_step_moe_card())
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+#endif
     const size_t ne = (size_t) n_expert_;
     int j = (int) (&L - layers_.data()) + 1;   // the next MoE layer, whose router on this layer's input guesses ahead
     while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
@@ -11083,7 +11766,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if ((whole_rec_ || direct_bell_pass_) && bell_) return;
+    if ((whole_rec_ || metal_bell_in_pass()) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -11285,19 +11968,23 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
 // experts that leave it go, and those that come in are read into the working set, by the read threads.
 void Engine::rekeep() {
     rekeep_backed_off_ = false;
+    rekeep_backoff_reason_ = nullptr;
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
 #if defined(STRATA_GPU_METAL)
     // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
-    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ is race-free;
-    // never mutate them here so metal_mind_memory()'s swap-growth baseline stays untouched.
+    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ and
+    // metal_swapout_prev_bytes_ is race-free; never mutate them here so metal_mind_memory()'s baseline stays untouched.
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const size_t avail =
         (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
             .value_or(0);
+    const char* deny_reason = nullptr;
     if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
-                                   metal_swap_prev_bytes_, metal_swap_low_bytes_)) {
+                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &deny_reason,
+                                   metal_swapout_prev_bytes_)) {
         rekeep_backed_off_ = true;
+        rekeep_backoff_reason_ = deny_reason;
         shrink_host_ram();
         return;
     }
@@ -11380,6 +12067,7 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
             if (new_dev) {
                 auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) new_dev);
                 if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+                untrack_dev_alloc(new_dev);
                 cudaFree(new_dev);
             }
             throw;
@@ -11674,7 +12362,9 @@ void Engine::pool_reseed() {
     last_pool_reseed_fills_ = 0;
     last_pool_reseed_bytes_ = 0;
     const bool backed_off = rekeep_backed_off_;
+    [[maybe_unused]] const char* backed_off_reason = rekeep_backoff_reason_;
     rekeep_backed_off_ = false;
+    rekeep_backoff_reason_ = nullptr;
 #if defined(STRATA_GPU_METAL)
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
@@ -11683,16 +12373,18 @@ void Engine::pool_reseed() {
             .value_or(0);
     const char* skip_reason = nullptr;
     const bool allowed = metal_pool_reseed_allowed(backed_off, avail, host_min_free_bytes_, total_ram, vm,
-                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason);
+                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason,
+                                                   metal_swapout_prev_bytes_);
     if (!allowed) {
         ++pool_reseed_skips_;
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        const char* shown_reason = (backed_off && backed_off_reason) ? backed_off_reason : skip_reason;
         std::fprintf(stderr,
                      "strata-poly: skipping pool_reseed under host memory pressure "
                      "(avail=%zu MiB, floor=%zu MiB, swap=%.2f GiB, reason=%s)\n",
                      avail >> 20, (size_t) (host_min_free_bytes_ >> 20),
                      double(vm.swap_used_bytes) / double(uint64_t(1) << 30),
-                     skip_reason ? skip_reason : "pressure");
+                     shown_reason ? shown_reason : "pressure");
         return;
     }
 #else
@@ -12651,6 +13343,13 @@ void Engine::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) 
     bell_add_defer(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1],
                    prev_il >= 0 ? fo_ : nullptr, n * n_embd_, st_);
 }
+#else
+void Engine::metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) {
+    (void) prev_il;
+    const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
+    const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
+    metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+}
 #endif
 
 void Engine::defer_finish(DeferState& pending) {
@@ -13296,14 +13995,30 @@ void Engine::route_rows_card(int n, int gate, float in_scale, const float* bias,
 }
 
 #if defined(STRATA_GPU_METAL)
-bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur) {
+bool Engine::metal_route_card(Layer& L, int il, int n) {
     if (L.card == 0) return false;
-    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+    bool routed = false;
+    if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+        kernels::native_mmvq_ids_supported((int) L.u_type) &&
+        kernels::native_mmvq_ids_supported((int) L.d_type)) {
+        struct PruneGuard {
+            bool& flag;
+            bool prev;
+            PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
+            ~PruneGuard() { flag = prev; }
+        } pg(route_card_prune_, true);
+        routed = route_card(il, n, d_ids_, d_wts_);
+    }
+    if (!routed) {
         L.card = 0;
         return false;
     }
     L.card = 1;
+    return true;
+}
+
+bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur) {
+    if (!metal_route_card(L, il, n)) return false;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     const int defer_from = (defer_cur && opt_.defer_rank >= 0) ? std::min(opt_.defer_rank, n_used_) : n_used_;
     const float* esc_dev = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale_dev(il) : nullptr;
@@ -13324,7 +14039,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
 #if defined(STRATA_GPU_METAL)
-    (void) defer_active, (void) prev_il, (void) prev_pass, (void) defer_cur, (void) pre_rung;
+    (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
     const bool rings_metal = bell_ && n >= 1;
     int bell_slot = -1;
     int bell_prev_slot = -1;
@@ -13344,15 +14059,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             }
             if (!recording_ || direct_) bell_pending_ = true;
         }
-    } else {
-        if (L.card == 0) return false;
-        if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
-            !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-            !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
-            L.card = 0;
-            return false;
-        }
-        L.card = 1;
+    } else if (!metal_route_card(L, il, n)) {
+        return false;
     }
     const int32_t* const mmvq_ids = rings_metal ? d_bell_ids_ : d_ids_;
 #else
@@ -13362,14 +14070,6 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
             kernels::native_mmvq_ids_supported((int) L.u_type) &&
             kernels::native_mmvq_ids_supported((int) L.d_type)) {
-#if defined(STRATA_GPU_METAL)
-            struct PruneGuard {
-                bool& flag;
-                bool prev;
-                PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
-                ~PruneGuard() { flag = prev; }
-            } pg(route_card_prune_, true);
-#endif
             routed = route_card(il, n, d_ids_, d_wts_);
         }
         if (!routed) {
@@ -13488,14 +14188,18 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     {
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
-    static const int max_grp = [] {
-        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
-        gpu::DeviceProp p{};
-        return (gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10")
-                   ? 256
-                   : 64;
-    }();
+    if (!rings_metal && all_cached() && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f &&
+        metal_moe_mpp_verify_run(table, (int) L.gu_type, (int) L.d_type, L.gu_bytes, L.gu2(),
+                                 n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                 clamp_exp_[(size_t) il], xn_, mmvq_ids, d_, st_)) {
+        moe_left_scale_ = nullptr;
+        if (moe_sum_later(n)) moe_left_ = true;
+        else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+        return true;
+    }
+    const int max_grp = metal_detail::metal_dedup_max_count();
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
 #else
@@ -13592,9 +14296,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (rings_metal) {
         ck(metal_bell::record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
            "metal bell wait");
-        const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
-        const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
-        metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+        metal_bell_apply_deferred(bell_slot, bell_prev_slot, prev_il, n);
     }
 #else
     if (rings) {
@@ -13635,13 +14337,15 @@ int Engine::metal_bell_chunk_size() const {
     return (int) std::clamp<long long>(parsed, 1, 64);
 }
 
-bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+bool Engine::metal_bell_direct_enabled() noexcept {
+    const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
+    return !(v && std::strcmp(v, "0") == 0);
+}
+
+bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,
+                               const std::function<void(Layer&, int)>& head,
                                const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    if (!on || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
+    if (!metal_bell_direct_enabled() || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
     int n_bell_layers = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         const Layer& L = layers_[(size_t) il];
@@ -13649,13 +14353,14 @@ bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& he
         if (L.moe) ++n_bell_layers;
     }
     if (n_bell_layers == 0 || n_bell_layers > metal_bell_slots_) return false;
+    on_before_direct_bell(seqs, n_seqs, tokens_per_seq);
     struct Pass {
         Engine& e;
         ~Pass() { e.direct_bell_pass_ = false; }   // (a throw leaves the slots to the caller's bell_unwind())
     } pass{*this};
     static bool told = false;
     if (!std::exchange(told, true))
-        std::fprintf(stderr, "strata-poly: STRATA_METAL_BELL_DIRECT=1: unrecorded calls ring the doorbell in chunks\n");
+        std::fprintf(stderr, "strata-poly: metal doorbell direct chunking active (STRATA_METAL_BELL_DIRECT=0 to disable)\n");
     direct_bell_pass_ = true;
     metal_bell_base_ = metal_bell::begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
     metal_bell_active_slots_ = n_bell_layers;
@@ -13726,10 +14431,23 @@ bool Engine::bell_on(int n) const {
     // immediate waits: +26.7%..+37.3% on M4), high-core Macs (>= 12 workers; +24.1%..+106.8% on 21-worker M5 Ultra),
     // or explicit STRATA_METAL_BELL_FORCE=1.
     const char* force = std::getenv("STRATA_METAL_BELL_FORCE");
+    const bool bell_force = force && std::strcmp(force, "1") == 0;
+    const bool low_workers = !workers_ || workers_->threads() < 12;
     const bool step_bell_ok = !in_step_ ||
                               (opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok()) ||
-                              (workers_ && workers_->threads() >= 12) ||
-                              (force && std::strcmp(force, "1") == 0);
+                              !low_workers || bell_force;
+    const int rec_n = in_step_ ? (in_step_guesses_ ? 2 : 1) : n;
+    const bool will_record = opt_.graphs && can_record(rec_n);
+    const bool defer_eligible =
+        opt_.defer_rank >= 0 && metal_bell_defer_ok() && (!in_step_ || !tail_by_rows());
+    const bool will_direct =
+        !next_ && defer_eligible && metal_bell_direct_enabled() && can_direct_bell(n);
+    // Defensive guard: if neither whole-pass graph recording nor chunked direct doorbell can run,
+    // never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false on step()
+    // or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
+    if (!bell_force && !will_record && !will_direct && (in_step_ || (opt_.defer_rank >= 0 && low_workers))) {
+        return false;
+    }
     return metal_bell::kHasNativeBell<gpu::Stream> && opt_.metal_optimize && gpu::metal::prof_level() < 2 &&
            metal_bell_ready_ &&
            metal_bell_cache_ok() && step_bell_ok &&
@@ -13743,6 +14461,7 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
+    if (const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING"); lb && *lb && std::strcmp(lb, "0") != 0) return false;
     if (!bell_retain_ && started_all_cached_) return false;
     const bool bell_pool_force = pool_bell && std::strcmp(pool_bell, "pool") == 0;
     const int max_rows = bell_multi_ ? std::min(kBellMaxRows, kStageRows - 1) : kCpuRows;
@@ -14273,11 +14992,13 @@ bool Engine::prefill_bias_active(int n) const {
 }
 
 bool Engine::moe_rows_ahead(int n) const {
-    return !prefill_bias_active(n) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool suppress_ahead = prefill_bias_active(n) && opt_.cache_bias_from_rank <= 0;
+    return !suppress_ahead && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
 }
 
 bool Engine::read_cross_layer_prefetch(int all) const {
-    return opt_.prefill_prefetch && !host_pages_dropped_ && !prefill_bias_active(all);
+    const bool suppress_prefetch = prefill_bias_active(all) && opt_.cache_bias_from_rank <= 0;
+    return opt_.prefill_prefetch && !host_pages_dropped_ && !suppress_prefetch;
 }
 
 void Engine::sync_prefill_bias() {
@@ -15119,11 +15840,12 @@ void Engine::build_mirror() {
         }
     };
     count_total();
-    const bool relaxed_headroom = prefill_fast_enabled() || win_direct;
-    const size_t kHeadroom = relaxed_headroom ? (size_t(2) << 30) : (size_t(4) << 30);   // as the RAM budget's (load())
+    const bool fast_headroom = prefill_fast_enabled();
+    const size_t base_headroom = fast_headroom ? (size_t(2) << 30) : (size_t(4) << 30);
+    const size_t kHeadroom = std::max(base_headroom, (size_t) host_min_free_bytes_);   // as the RAM budget's (load())
     size_t avail = ram_available();
 #ifdef _WIN32
-    if (avail && !relaxed_headroom) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
+    if (avail && !fast_headroom && !win_direct) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
@@ -15386,7 +16108,7 @@ void Engine::build_mirror() {
     // each MoE layer a round trip: the router's scores to the host, the card waiting for the host's launches.  Both
     // are measured here, the copy as far_pull() makes it, the round trip as moe_router() and moe() make it, and the
     // way that takes less a token is the one taken.  The bytes are the profile's: each layer's picks times the share
-    // of its picks the cache lacks.  With no profile, nothing to say what an answer misses: on the host.  On lab-241's
+    // of its picks the cache lacks.  With no profile, nothing to say what an answer misses: on the host.  On a 24 GB RTX 4090 D's
     // RTX 4090 D (PCIe 4.0 x8: 12.6 GB/s, round trips of 11-12 us) Qwen3.6 UD-Q3_K_M goes to the host with 95% and
     // 97% of the profile's picks cached, where the card wrote 10-25% slower, and to the card with 99%, where it wrote
     // as fast or faster.  STRATA_POLY_CARD_FAR=1 takes the card, any other value the host.
@@ -15538,7 +16260,7 @@ void Engine::lock_queue(int il, int e) {
 // The experts lock_queue() asks for, read from the files into slots of pieces of 32 MiB, pinned as the mirror's own
 // are, between requests only: from trim() to the next read() or run().  cudaHostRegister() holds the CUDA calls of
 // every other thread while it pins: a launch and a sync on another thread waited out all of it, 80-100 ms for 256
-// MiB on lab-pro6000 and 128-130 ms on lab-241, 11-14 ms for 32 MiB.  A piece begun as a request comes holds the
+// MiB on a 96 GB workstation GPU and 128-130 ms on a 24 GB RTX 4090 D, 11-14 ms for 32 MiB.  A piece begun as a request comes holds the
 // request up no longer than that.  Only this thread touches lock_blocks_ until the engine joins it; it reads none
 // of what the main thread changes (the slots, mirror_of_).
 void Engine::lock_loop() {
@@ -15682,7 +16404,7 @@ bool Engine::metal_cpu_has_sme() {
 
 Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme,
                                                     const char* sh, const char* mr, const char* f32,
-                                                    const char* lng) {
+                                                    const char* lng, const char* disk_cap, const char* max_req) {
     SmePrefillEnv cfg;
     bool long_req = false;
     if (lng && *lng) {
@@ -15728,6 +16450,25 @@ Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme
             cfg.share = std::clamp(v, 0.0f, 1.0f);
     }
     if (mr && *mr) cfg.min_rows = std::max(1, std::atoi(mr));
+    if (disk_cap && *disk_cap) {
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(disk_cap, &end, 10);
+        if (end != disk_cap && *end == '\0') {
+            if (errno == ERANGE) cfg.disk_exp_cap = (v < 0) ? 0 : INT_MAX;
+            else cfg.disk_exp_cap = (v <= 0) ? 0 : (v > INT_MAX ? INT_MAX : (int) v);
+        }
+    }
+    if (max_req && *max_req) {
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(max_req, &end, 10);
+        if (end != max_req && *end == '\0') {
+            if (errno == ERANGE) cfg.max_req_tokens = (v < 0) ? 64 : INT_MAX;
+            else if (v == 0) cfg.max_req_tokens = 0;
+            else cfg.max_req_tokens = (v > INT_MAX) ? INT_MAX : (int) std::max<long>(64L, v);
+        }
+    }
     cfg.fp32 = (f32 && std::strcmp(f32, "1") == 0);
     cfg.long_prefill = long_req;
     return cfg;
@@ -15736,7 +16477,8 @@ Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme
 Engine::SmePrefillEnv Engine::read_sme_prefill_env() {
     return parse_sme_prefill_env(std::getenv("STRATA_POLY_SME_PREFILL"), metal_cpu_has_sme(),
                                  std::getenv("STRATA_POLY_SME_SHARE"), std::getenv("STRATA_POLY_SME_MIN_ROWS"),
-                                 std::getenv("STRATA_POLY_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"));
+                                 std::getenv("STRATA_POLY_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"),
+                                 std::getenv("STRATA_POLY_SME_DISK_CAP"), std::getenv("STRATA_POLY_SME_MAX_REQ"));
 }
 
 bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
@@ -15745,7 +16487,8 @@ bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbia
     if (!sme_can_dequant(gu_type) || !sme_can_dequant(u_type) || !sme_can_dequant(d_type)) return false;
     if (cfg.auto_mode) {
         if (cfg.long_prefill && n >= 64) return true;
-        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 && prefill_request_tokens_ <= 1024;
+        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 &&
+               (cfg.max_req_tokens == 0 || prefill_request_tokens_ <= cfg.max_req_tokens);
     }
     return n >= 64;
 }
@@ -15801,7 +16544,7 @@ int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillE
         return count_[(size_t) a] > count_[(size_t) b];
     });
     const int disk_row_cap = sme_env.auto_mode ? std::max(1, target_rows / 2) : INT_MAX;
-    const int disk_exp_cap = sme_env.auto_mode ? 16 : INT_MAX;
+    const int disk_exp_cap = sme_env.auto_mode ? std::max(0, sme_env.disk_exp_cap) : INT_MAX;
     int sme_cpu_rows = 0;
     int disk_rows = 0;
     int disk_exps = 0;
@@ -15980,9 +16723,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int ring_n = 0;
 #if defined(STRATA_GPU_METAL)
     const bool split_ok = false;
-    const bool metal_ring = (metal_stage_ring_ || opt_.stage_ring) && ring_plan(&ring_n) && stage_ &&
-                            gpu::host_view(stage_) != nullptr;
-    const bool ring = metal_ring || (opt_.stage_ring && (ahead || split_ok) && ring_plan(&ring_n));
+    const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
+    const bool metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
+    const bool ring = metal_ring || (opt_.stage_ring && (ahead || split_ok) && ring_ok);
 #else
     const bool split_ok = Mmq::split_exact((int) L.gu_type, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_) &&
                           (!L.mixed() || Mmq::split_exact((int) L.u_type, n_ff_exp_)) &&
@@ -16031,10 +16774,74 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // STRATA_POLY_STAGED_TILES: per size class and round, the staged experts' first rows (tb), and the same counted
     // from the round's first row (tb + n_tile * tile_row)
     int32_t* tb = cb + kClasses * ((size_t) n_expert_ + 1);
+#if defined(STRATA_GPU_METAL)
+    std::optional<SameX> moe_same;
+    if (quantize_once()) moe_same.emplace(*this);
+#endif
     router_scores(L, n);
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
     const bool on_card = route_card(il, n, d_ids_, d_wts_);
+#if defined(STRATA_GPU_METAL)
+    bool shared_done = false;
+    if (all_cached() && on_card && d_slots_ && !opt_.dump && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+        const bool include_draft =
+            draft_ && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
+        const size_t slot_layers = include_draft ? layers_.size() : (size_t) n_layer_;
+        bool layer_nonnull = il >= 0 && (size_t) il < slot_layers && (int) L.slot.size() == n_expert_;
+        for (int e = 0; e < n_expert_ && layer_nonnull; ++e) layer_nonnull = L.slot[(size_t) e] != nullptr;
+        if (layer_nonnull) {
+            bool slots_ok = h_slots_.size() == slot_layers * (size_t) n_expert_ && !slots_table_dirty_;
+            if (!slots_ok && h_slots_.size() == slot_layers * (size_t) n_expert_) {
+                slots_ok = true;
+                for (int jl = lo_; jl < hi_ && slots_ok; ++jl) {
+                    const Layer& LL = layers_[(size_t) jl];
+                    for (int e = 0; e < n_expert_ && slots_ok && LL.moe; ++e)
+                        slots_ok = h_slots_[(size_t) jl * n_expert_ + (size_t) e] == LL.slot[(size_t) e];
+                }
+                if (include_draft && slots_ok) {
+                    const Layer& LL = layers_[(size_t) n_layer_];
+                    for (int e = 0; e < n_expert_ && slots_ok; ++e)
+                        slots_ok = h_slots_[(size_t) n_layer_ * n_expert_ + (size_t) e] == LL.slot[(size_t) e];
+                }
+            }
+            if (!slots_ok) {
+                h_slots_.assign(slot_layers * (size_t) n_expert_, nullptr);
+                for (int jl = lo_; jl < hi_; ++jl) {
+                    if (!layers_[(size_t) jl].moe) continue;
+                    std::copy(layers_[(size_t) jl].slot.begin(), layers_[(size_t) jl].slot.end(),
+                              h_slots_.begin() + (ptrdiff_t) jl * n_expert_);
+                }
+                if (include_draft) {
+                    const Layer& LL = layers_[(size_t) n_layer_];
+                    std::copy(LL.slot.begin(), LL.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
+                }
+                h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+                sync_st("expert slots");
+                slots_moved();
+                ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
+                if (!d_zslots_) slots_table_dirty_ = false;
+            }
+            moe_shared(L, il, n);
+            moe_same.reset();
+            shared_done = true;
+            // The MPP path routes on the card without a host sync, so it skips the host use_ / prompt_use_ /
+            // prompt_rows_ counts the paths below keep.  It needs all_cached(): no eviction decisions this run read
+            // them; only a later --profile save sees fewer prompt picks.
+            bool combined = false;
+            if (metal_moe_mpp_run(d_slots_ + (size_t) il * n_expert_, (int) L.gu_type, (int) L.d_type,
+                                  L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                  clamp_exp_[(size_t) il], xn_, d_ids_, dx_, st_, d_wts_, fo_, &combined)) {
+                stats_.batch_cached += rr;
+                stats_.gpu_experts += rr;
+                if (!combined) moe_sum(dx_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+                return;
+            }
+        }
+    }
+#endif
     if (on_card) {
         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
@@ -16046,7 +16853,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
 
+#if defined(STRATA_GPU_METAL)
+    if (!shared_done) moe_shared(L, il, n);
+    moe_same.reset();
+#else
     moe_shared(L, il, n);
+#endif
 
     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A
@@ -16855,6 +17667,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             // 4. Execute each round in order; right after encoding & submitting round `idx` on `slot`, launch
             //    async staging for the next round targeting `slot` (waiting on ev_slot_free_[slot]).
+            bool next_layer_launched = false;
             for (size_t idx = 0; idx < order.size(); ++idx) {
                 const int r = order[idx].r;
                 const unsigned slot = order[idx].slot;
@@ -16919,12 +17732,32 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "expert staging");
                 mstage_ev_recorded_[slot] = true;
                 ck(gpu::metal::submit(cs(st_)), "expert staging");
+                bool slot_reused = false;
                 for (size_t nxt = idx + 1; nxt < order.size(); ++nxt) {
                     if (order[nxt].slot == slot) {
                         const int nr = order[nxt].r;
                         const int ng0 = round_[(size_t) nr], nm = round_[(size_t) nr + 1] - ng0;
                         metal_stage_launch(L, il, group_.data() + ng0, nm, slot);
+                        slot_reused = true;
                         break;
+                    }
+                }
+#if defined(STRATA_HAS_METAL_SME)
+                const bool skip_cross_layer = sme_active;
+#else
+                const bool skip_cross_layer = false;
+#endif
+                if (!slot_reused && idx + 1 < order.size() && !next_layer_launched && read_next_moe_il_ >= 0 &&
+                    !skip_cross_layer && ahead) {
+                    Layer& Lnext = layers_[(size_t) read_next_moe_il_];
+                    plan_ahead(Lnext, read_next_moe_il_);
+                    int ring_n_next = 0;
+                    if (ring_plan_for(Lnext, &ring_n_next)) {
+                        const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                        if (m0 > 0 && !mstage_half_[slot].matches(read_next_moe_il_, Lnext.ahead.data(), m0)) {
+                            metal_stage_launch(Lnext, read_next_moe_il_, Lnext.ahead.data(), m0, slot);
+                        }
+                        next_layer_launched = true;
                     }
                 }
             }
@@ -16935,13 +17768,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
             const bool skip_cross_layer = false;
 #endif
-            if (read_next_moe_il_ >= 0 && !skip_cross_layer && !order.empty() && ahead) {
+            if (!next_layer_launched && read_next_moe_il_ >= 0 && !skip_cross_layer && !order.empty() && ahead) {
                 const unsigned other = order.back().slot ^ 1u;
                 Layer& Lnext = layers_[(size_t) read_next_moe_il_];
                 plan_ahead(Lnext, read_next_moe_il_);
-                const int m0 = std::min(ring_n, (int) Lnext.ahead.size());
-                if (m0 > 0 && !mstage_half_[other].matches(read_next_moe_il_, Lnext.ahead.data(), m0)) {
-                    metal_stage_launch(Lnext, read_next_moe_il_, Lnext.ahead.data(), m0, other);
+                int ring_n_next = 0;
+                if (ring_plan_for(Lnext, &ring_n_next)) {
+                    const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                    if (m0 > 0 && !mstage_half_[other].matches(read_next_moe_il_, Lnext.ahead.data(), m0)) {
+                        metal_stage_launch(Lnext, read_next_moe_il_, Lnext.ahead.data(), m0, other);
+                    }
                 }
             }
             ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
@@ -17234,6 +18070,1291 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (next_j >= 0 && ring_last_call_) next_copy(il, next_j);
 }
 
+#if defined(STRATA_GPU_METAL)
+size_t Engine::agg_buffers_bytes() const noexcept {
+    if (agg_rows_ <= 0 && agg_tab_bytes_ == 0 && agg_cpu_rows_ <= 0) return 0;
+    size_t total = 0;
+    if (agg_h_xq_) total += (size_t) agg_rows_ * (size_t) n_embd_ * 2;
+    if (agg_fo_) total += (size_t) agg_rows_ * (size_t) n_embd_ * sizeof(float);
+    if (agg_tail_) total += (size_t) agg_rows_ * (size_t) agg_tail_floats_ * sizeof(float);
+    if (agg_h_rl_) total += (size_t) agg_rows_ * (size_t) n_expert_ * sizeof(float);
+    if (agg_h_tab_) total += agg_tab_bytes_;
+    if (agg_h_cpu_) total += (size_t) agg_cpu_rows_ * (size_t) n_embd_ * sizeof(float);
+    return total;
+}
+
+void Engine::free_agg_buffers() noexcept {
+    const auto free_dev = [&](void* p) {
+        if (!p) return;
+        const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
+        if (it != dev_allocs_.end()) dev_allocs_.erase(it);
+        untrack_dev_alloc(p);
+        (void) cudaFree(p);
+    };
+    const auto free_host = [&](void* p) {
+        if (!p) return;
+        const auto it = std::find(host_allocs_.begin(), host_allocs_.end(), p);
+        if (it != host_allocs_.end()) host_allocs_.erase(it);
+        (void) cudaFreeHost(p);
+    };
+    free_host(agg_h_xq_);
+    free_dev(agg_fo_);
+    free_dev(agg_tail_);
+    free_host(agg_h_rl_);
+    free_host(agg_h_tab_);
+    free_host(agg_h_cpu_);
+    agg_h_xq_ = nullptr;
+    agg_d_xq_ = nullptr;
+    agg_fo_ = nullptr;
+    agg_tail_ = nullptr;
+    agg_h_rl_ = nullptr;
+    agg_d_rl_ = nullptr;
+    agg_h_tab_ = nullptr;
+    agg_d_tab_ = nullptr;
+    agg_h_cpu_ = nullptr;
+    agg_d_cpu_ = nullptr;
+    agg_rows_ = 0;
+    agg_tab_bytes_ = 0;
+    agg_tail_floats_ = 0;
+    agg_cpu_rows_ = 0;
+}
+
+void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
+    const int want_rows = std::min(agg_max_window(), std::max(1024, ((win_rows + 1023) / 1024) * 1024));
+    const size_t rr_cap = std::max<size_t>(1, (size_t) rows_ * (size_t) std::max(1, n_used_));
+    const size_t rr_all = (size_t) want_rows * (size_t) std::max(1, n_used_);
+    const size_t max_sb = std::max<size_t>(1, 2 * ((rr_all + rr_cap - 1) / rr_cap) + (size_t) n_expert_ + 16);
+    const size_t want_tab_bytes =
+        rr_all * 5 * sizeof(int32_t) +
+        (rr_all + max_sb) * sizeof(int32_t) +
+        ((size_t) n_expert_ + max_sb * 2) * sizeof(int32_t) +
+        ((size_t) n_expert_ + max_sb) * sizeof(int64_t) +
+        (metal_detail::metal_moe_i8_active() ? ((size_t) n_expert_ + max_sb) * 2 * sizeof(uint64_t) : 0) +
+        max_sb * 2048;
+    const int want_tail = std::max(0, tail_floats);
+    if (agg_rows_ >= want_rows && agg_tab_bytes_ >= want_tab_bytes && agg_tail_floats_ >= want_tail &&
+        agg_h_xq_ && agg_d_xq_ && agg_fo_ && agg_h_rl_ && agg_d_rl_ && agg_h_tab_ && agg_d_tab_ &&
+        (want_tail == 0 || agg_tail_)) {
+        return;
+    }
+    if ((agg_rows_ > 0 || agg_cpu_rows_ > 0) && st_) ck(cudaStreamSynchronize(cs(st_)), "moe_agg realloc");
+    free_agg_buffers();
+    try {
+        agg_h_xq_ = (uint8_t*) hmalloc((size_t) want_rows * (size_t) n_embd_ * 2, "moe_agg fp16 inputs");
+        void* d_xq = nullptr;
+        ck(cudaHostGetDevicePointer(&d_xq, agg_h_xq_, 0), "moe_agg fp16 inputs");
+        if (!d_xq) throw std::runtime_error("moe_agg: null device pointer for fp16 inputs");
+        agg_d_xq_ = (uint8_t*) d_xq;
+        agg_fo_ = (float*) dmalloc((size_t) want_rows * (size_t) n_embd_ * sizeof(float), "moe_agg outputs");
+        if (want_tail > 0) {
+            agg_tail_ = (float*) dmalloc((size_t) want_rows * (size_t) want_tail * sizeof(float), "moe_agg tail state");
+        }
+        agg_h_rl_ = (float*) hmalloc((size_t) want_rows * (size_t) n_expert_ * sizeof(float), "moe_agg router logits");
+        void* d_rl = nullptr;
+        ck(cudaHostGetDevicePointer(&d_rl, agg_h_rl_, 0), "moe_agg router logits");
+        if (!d_rl) throw std::runtime_error("moe_agg: null device pointer for router logits");
+        agg_d_rl_ = (float*) d_rl;
+        agg_h_tab_ = (uint8_t*) hmalloc(want_tab_bytes, "moe_agg sub-batch tables");
+        void* d_tab = nullptr;
+        ck(cudaHostGetDevicePointer(&d_tab, agg_h_tab_, 0), "moe_agg sub-batch tables");
+        if (!d_tab) throw std::runtime_error("moe_agg: null device pointer for sub-batch tables");
+        agg_d_tab_ = (uint8_t*) d_tab;
+        agg_rows_ = want_rows;
+        agg_tab_bytes_ = want_tab_bytes;
+        agg_tail_floats_ = want_tail;
+    } catch (...) {
+        free_agg_buffers();
+        throw;
+    }
+}
+
+void Engine::ensure_agg_cpu_buffer(int win_rows) {
+    const uint64_t total_ram = metal_host_total_bytes();
+    const int gran = (opt_.metal_balanced && total_ram > 0 && total_ram <= kMetalSmallRamBytes) ? 1024 : 2048;
+    const int want_rows = std::min(agg_max_window(), std::max(gran, ((win_rows + gran - 1) / gran) * gran));
+    if (agg_cpu_rows_ >= want_rows && agg_h_cpu_ && agg_d_cpu_) return;
+    if (agg_cpu_rows_ > 0 && st_) ck(cudaStreamSynchronize(cs(st_)), "moe_agg cpu realloc");
+    const auto free_cpu_host = [&]() noexcept {
+        if (!agg_h_cpu_) return;
+        const auto it = std::find(host_allocs_.begin(), host_allocs_.end(), (void*) agg_h_cpu_);
+        if (it != host_allocs_.end()) host_allocs_.erase(it);
+        (void) cudaFreeHost(agg_h_cpu_);
+        agg_h_cpu_ = nullptr;
+        agg_d_cpu_ = nullptr;
+        agg_cpu_rows_ = 0;
+    };
+    free_cpu_host();
+    try {
+        agg_h_cpu_ = (float*) hmalloc((size_t) want_rows * (size_t) n_embd_ * sizeof(float), "moe_agg cpu out");
+        void* d_cpu = nullptr;
+        ck(cudaHostGetDevicePointer(&d_cpu, agg_h_cpu_, 0), "moe_agg cpu out");
+        if (!d_cpu) throw std::runtime_error("moe_agg: null device pointer for cpu out");
+        agg_d_cpu_ = (float*) d_cpu;
+        agg_cpu_rows_ = want_rows;
+    } catch (...) {
+        free_cpu_host();
+        throw;
+    }
+}
+
+void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
+    if (prompt_lent_ || work_lent_)
+        throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
+    const Clock::time_point t0 = Clock::now();
+    ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
+    stats_.route_wait_ms += ms_since(t0);
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    const int rr_all = n * n_used_;
+    const int rr_cap = std::max(1, rows_ * n_used_);
+    const bool pbias = prefill_bias_active(n);
+    const bool ahead = moe_rows_ahead(n);
+    int ring_n = 0;
+    const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &ring_n);
+    const bool metal_ring = ring_ok && stage_ && gpu::host_view(stage_) != nullptr;
+
+    agg_ids_.resize((size_t) rr_all);
+    agg_wts_.resize((size_t) rr_all);
+    const int parts = std::min(workers_->threads(), (n + kStageRows - 1) / kStageRows);
+    if (parts > 0) {
+        workers_->run(parts, [&](int p) {
+            float* tmp = route_tmp_.data() + (size_t) p * 2 * n_expert_;
+            std::vector<float> local_bias;
+            float* bbuf = nullptr;
+            if (pbias) {
+                if (prefill_bias_tmp_.size() >= (size_t) parts * (size_t) n_expert_)
+                    bbuf = prefill_bias_tmp_.data() + (size_t) p * n_expert_;
+                else {
+                    local_bias.resize((size_t) n_expert_);
+                    bbuf = local_bias.data();
+                }
+            }
+            const int end = (int) ((int64_t) n * (p + 1) / parts);
+            for (int t = (int) ((int64_t) n * p / parts); t < end; ++t) {
+                const float* sc = agg_h_rl_ + (size_t) t * n_expert_;
+                const int32_t tok = tok_ ? tok_[t] : -1;
+                int32_t* id = agg_ids_.data() + (size_t) t * n_used_;
+                float* wt = agg_wts_.data() + (size_t) t * n_used_;
+                if (pbias) route_prefill_cached(L, il, sc, tok, opt_.prefill_cache_bias, id, wt, tmp, bbuf);
+                else route(il, sc, tok, id, wt, tmp);
+            }
+        });
+    }
+
+    const float pf_skip = !block_pass_ ? effective_prefill_skip_weight(pbias) : 0.f;
+    if (pf_skip > 0.f && !all_cached()) {
+        const int64_t prefill_pruned = prune_prefill_tail_cold(L, il, n, agg_ids_.data(), agg_wts_.data(), pf_skip);
+        stats_.tail_experts += prefill_pruned;
+    }
+
+    count_.assign((size_t) n_expert_, 0);
+    int rg_all = 0;
+    int rc_all = 0;
+    for (int i = 0; i < rr_all; ++i) {
+        const int32_t id = agg_ids_[(size_t) i];
+        if (id < 0 || id >= n_expert_) continue;
+        ++count_[(size_t) id];
+        ++use_[(size_t) il * n_expert_ + (size_t) id];
+        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) id] += 1.f;
+        ++rg_all;
+        if (L.slot[(size_t) id]) ++rc_all;
+    }
+    if (pool_ && il == first_moe_layer()) prompt_rows_ += n;
+
+    agg_exp_off_.assign((size_t) n_expert_, 0);
+    agg_exp_cnt_.assign((size_t) n_expert_, 0);
+    {
+        int off = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            agg_exp_off_[(size_t) e] = off;
+            off += count_[(size_t) e];
+        }
+    }
+    agg_row_tok_.resize((size_t) rg_all);
+    agg_row_w_.resize((size_t) rg_all);
+    for (int t = 0; t < n; ++t) {
+        const int base = t * n_used_;
+        for (int k = 0; k < n_used_; ++k) {
+            const int32_t id = agg_ids_[(size_t) (base + k)];
+            if (id < 0 || id >= n_expert_) continue;
+            float wt = agg_wts_[(size_t) (base + k)];
+            if (!L.h_s_down.empty()) wt *= L.h_s_down[(size_t) id];
+            const int pos = agg_exp_off_[(size_t) id] + agg_exp_cnt_[(size_t) id]++;
+            agg_row_tok_[(size_t) pos] = t;
+            agg_row_w_[(size_t) pos] = wt;
+        }
+    }
+
+    if ((int) agg_tok_mark_.size() < n) {
+        agg_tok_mark_.assign((size_t) n, 0u);
+        agg_tok_pos_.assign((size_t) n, 0);
+        agg_tok_epoch_ = 0u;
+    }
+
+    const float limit = clamp_exp_[(size_t) il];
+    const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
+    const bool guard = half_sum_guard_ && Mmq::half_sums(dt);
+    const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
+    const int64_t gu_rows = L.mixed() ? ff : ff2;
+    const size_t gu2 = L.gu2(), step = L.gu_step;
+    const ExpertScales es = expert_scales(L, nullptr);
+    const bool need_ex = (es.gate != nullptr || es.up != nullptr);
+    // Clamp effective threshold to kDqRows (128) so 1..127 never splits experts out of batched poly_mm without poly_dq.
+    int moe_dq_min_rows =
+        (!L.mixed() && metal_moe_dq_min_rows_ > 0 && mm_rows_active(n_embd_) && mm_rows_active(ff))
+            ? std::max(metal_moe_dq_min_rows_, 128)
+            : 0;
+    const bool moe_i8_on =
+        !guard &&
+        metal_detail::metal_moe_i8_can_run(gt, dt, gu_rows, n_embd_, ff, L.mixed()) &&
+        mm_rows_active(n_embd_) && mm_rows_active(ff);
+
+    size_t tab_pos = 0;
+    const auto alloc_tab = [&]<typename T>(size_t cnt) -> std::pair<T*, T*> {
+        const size_t align = std::max<size_t>(16, alignof(T));
+        const size_t aligned = (tab_pos + align - 1) & ~(align - 1);
+        const size_t bytes = std::max<size_t>(1, cnt) * sizeof(T);
+        if (aligned + bytes > agg_tab_bytes_)
+            throw std::logic_error("moe_rows_agg: agg_h_tab_ overflow");
+        tab_pos = aligned + bytes;
+        return {reinterpret_cast<T*>(agg_h_tab_ + aligned),
+                reinterpret_cast<T*>(agg_d_tab_ + aligned)};
+    };
+
+    const auto run_subbatch = [&](const uint8_t* w_gu, const uint8_t* w_down, size_t w_gu_stride, size_t w_down_stride,
+                                  bool use_by_at, const int32_t* sub_ex, const int* slice_off, const int* slice_len,
+                                  const int64_t* sub_at_off, int m_sub, int sub_rows, bool use_dq = false,
+                                  const uint8_t* const* sub_w_gu = nullptr,
+                                  const uint8_t* const* sub_w_down = nullptr) {
+        if (m_sub <= 0 || sub_rows <= 0) return;
+        const bool moe_i8_try = use_dq && moe_i8_on;
+        const bool dq = use_dq && moe_dq_min_rows > 0 && !L.mixed() &&
+                        (!moe_i8_try || *std::max_element(slice_len, slice_len + m_sub) >= moe_dq_min_rows);
+        const bool need_d_at = use_by_at && (!dq || moe_i8_try);
+        const bool need_d_ptrs = moe_i8_try && sub_w_gu != nullptr;
+        const size_t need_bytes =
+            (size_t) sub_rows * (need_ex ? 5u : 4u) * sizeof(int32_t) +
+            (size_t) (sub_rows + 1) * sizeof(int32_t) +
+            (size_t) (m_sub + 1) * sizeof(int32_t) +
+            (need_d_at ? (size_t) m_sub * sizeof(int64_t) : 0u) +
+            (need_d_ptrs ? (size_t) m_sub * 2u * sizeof(uint64_t) : 0u) +
+            256u;
+        if (tab_pos + need_bytes > agg_tab_bytes_) {
+            ck(cudaStreamSynchronize(cs(st_)), "moe_agg tab flush");
+            tab_pos = 0;
+        }
+        auto [h_sub_tok, d_sub_tok] = alloc_tab.template operator()<int32_t>((size_t) sub_rows);
+        auto [h_sub_bounds, d_sub_bounds] = alloc_tab.template operator()<int32_t>((size_t) m_sub + 1);
+        int32_t* h_sub_ex = nullptr;
+        int32_t* d_sub_ex = nullptr;
+        if (need_ex) {
+            auto p = alloc_tab.template operator()<int32_t>((size_t) sub_rows);
+            h_sub_ex = p.first;
+            d_sub_ex = p.second;
+        }
+        int64_t* h_sub_at = nullptr;
+        int64_t* d_sub_at = nullptr;
+        if (need_d_at) {
+            auto p = alloc_tab.template operator()<int64_t>((size_t) m_sub);
+            h_sub_at = p.first;
+            d_sub_at = p.second;
+        }
+        uint64_t* h_sub_w_gu = nullptr;
+        uint64_t* d_sub_w_gu = nullptr;
+        uint64_t* h_sub_w_down = nullptr;
+        uint64_t* d_sub_w_down = nullptr;
+        if (need_d_ptrs) {
+            auto pg = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+            h_sub_w_gu = pg.first;
+            d_sub_w_gu = pg.second;
+            if (sub_w_down) {
+                auto pd = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+                h_sub_w_down = pd.first;
+                d_sub_w_down = pd.second;
+            }
+        }
+
+        ++agg_tok_epoch_;
+        if (agg_tok_epoch_ == 0u) {
+            std::fill(agg_tok_mark_.begin(), agg_tok_mark_.end(), 0u);
+            agg_tok_epoch_ = 1u;
+        }
+        const uint32_t epoch = agg_tok_epoch_;
+        agg_csr_tok_.clear();
+        agg_csr_cnt_.clear();
+
+        int row = 0;
+        int most_sub = 0;
+        int sub_n_tok = 0;
+        for (int j = 0; j < m_sub; ++j) {
+            h_sub_bounds[j] = row;
+            if (need_d_at) h_sub_at[j] = sub_at_off[j];
+            if (need_d_ptrs) {
+                h_sub_w_gu[j] = reinterpret_cast<uint64_t>(sub_w_gu[j]);
+                if (h_sub_w_down) h_sub_w_down[j] = reinterpret_cast<uint64_t>(sub_w_down[j]);
+            }
+            const int off = slice_off[j];
+            const int len = slice_len[j];
+            most_sub = std::max(most_sub, len);
+            for (int k = 0; k < len; ++k) {
+                const int32_t t = agg_row_tok_[(size_t) (off + k)];
+                h_sub_tok[row] = t;
+                if (need_ex) h_sub_ex[row] = sub_ex[j];
+                if (agg_tok_mark_[(size_t) t] != epoch) {
+                    agg_tok_mark_[(size_t) t] = epoch;
+                    agg_tok_pos_[(size_t) t] = sub_n_tok;
+                    agg_csr_tok_.push_back(t);
+                    agg_csr_cnt_.push_back(1);
+                    ++sub_n_tok;
+                } else {
+                    ++agg_csr_cnt_[(size_t) agg_tok_pos_[(size_t) t]];
+                }
+                ++row;
+            }
+        }
+        h_sub_bounds[m_sub] = row;
+
+        auto [h_tok_ids, d_tok_ids] = alloc_tab.template operator()<int32_t>((size_t) sub_n_tok);
+        auto [h_tok_off, d_tok_off] = alloc_tab.template operator()<int32_t>((size_t) sub_n_tok + 1);
+        auto [h_gather_row, d_gather_row] = alloc_tab.template operator()<int32_t>((size_t) sub_rows);
+        auto [h_gather_w, d_gather_w] = alloc_tab.template operator()<float>((size_t) sub_rows);
+
+        agg_csr_cur_.resize((size_t) sub_n_tok);
+        int csr_off = 0;
+        for (int i = 0; i < sub_n_tok; ++i) {
+            h_tok_ids[i] = agg_csr_tok_[(size_t) i];
+            h_tok_off[i] = csr_off;
+            agg_csr_cur_[(size_t) i] = csr_off;
+            csr_off += agg_csr_cnt_[(size_t) i];
+        }
+        h_tok_off[sub_n_tok] = csr_off;
+
+        row = 0;
+        for (int j = 0; j < m_sub; ++j) {
+            const int off = slice_off[j];
+            const int len = slice_len[j];
+            for (int k = 0; k < len; ++k, ++row) {
+                const int32_t t = agg_row_tok_[(size_t) (off + k)];
+                const int ti = agg_tok_pos_[(size_t) t];
+                const int p = agg_csr_cur_[(size_t) ti]++;
+                h_gather_row[p] = row;
+                h_gather_w[p] = agg_row_w_[(size_t) (off + k)];
+            }
+        }
+
+        std::atomic_thread_fence(std::memory_order_release);
+
+        bool gu_i8_done = false;
+        if (moe_i8_try) {
+            metal_detail::MoeI8GuParams gp{};
+            gp.w_base = w_gu;
+            gp.d_at = use_by_at ? d_sub_at : nullptr;
+            gp.d_ptrs = need_d_ptrs ? d_sub_w_gu : nullptr;
+            gp.h_ptrs = need_d_ptrs ? sub_w_gu : nullptr;
+            gp.w_stride = w_gu_stride;
+            gp.type = gt;
+            gp.nr = gu_rows;
+            gp.nc = n_embd_;
+            gp.src_x_f16 = agg_d_xq_;
+            gp.d_tok_ids = d_sub_tok;
+            gp.n_tok = n;
+            gp.d_bounds = d_sub_bounds;
+            gp.h_slice_len = slice_len;
+            gp.m_sub = m_sub;
+            gp.sub_rows = sub_rows;
+            gp.y = gu_;
+            gp.ld = ff2;
+            gp.stream = st_;
+            gu_i8_done = metal_detail::metal_moe_i8_gu(gp);
+        }
+        if (!gu_i8_done) {
+            gather_half(agg_d_xq_, d_sub_tok, mq_, n_embd_, sub_rows, n, st_);
+
+            if (dq || sub_w_gu != nullptr) {
+                for (int j = 0; j < m_sub; ++j) {
+                    const int len = slice_len[j];
+                    if (len <= 0) continue;
+                    const int row_j = h_sub_bounds[j];
+                    const uint8_t* w_j =
+                        sub_w_gu ? sub_w_gu[j]
+                                 : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride));
+                    mmq_->mul(w_j, gt, gu_rows, n_embd_, 0, 1,
+                              static_cast<const uint8_t*>(mq_) + (size_t) row_j * (size_t) n_embd_ * 2,
+                              nullptr, nullptr, len, len, gu_ + (size_t) row_j * (size_t) ff2, ff2, st_, nullptr);
+                }
+            } else if (use_by_at) {
+                mmq_->mul_at(w_gu, d_sub_at, gt, gu_rows, n_embd_, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                             gu_, ff2, st_, nullptr);
+            } else {
+                mmq_->mul(w_gu, gt, gu_rows, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                          gu_, ff2, st_, nullptr);
+                if (L.mixed()) {
+                    mmq_->mul(w_gu + L.gu_bytes, ut, ff, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows,
+                              most_sub, gu_ + ff, ff2, st_, nullptr);
+                }
+            }
+        }
+
+        const auto try_i8_down = [&](bool fused) {
+            metal_detail::MoeI8DownParams dp{};
+            dp.w_base = w_down;
+            dp.d_at = use_by_at ? d_sub_at : nullptr;
+            dp.d_ptrs = need_d_ptrs ? d_sub_w_down : nullptr;
+            dp.h_ptrs = need_d_ptrs ? sub_w_down : nullptr;
+            dp.w_stride = w_down_stride;
+            dp.type = dt;
+            dp.nr = n_embd_;
+            dp.nc = ff;
+            dp.gu_f32 = fused ? gu_ : nullptr;
+            dp.clamp_limit = fused ? limit : 0.0f;
+            dp.src_f16 = fused ? nullptr : mq2_;
+            dp.d_bounds = d_sub_bounds;
+            dp.h_slice_len = slice_len;
+            dp.m_sub = m_sub;
+            dp.sub_rows = sub_rows;
+            dp.y = dx_;
+            dp.ld = n_embd_;
+            dp.stream = st_;
+            return metal_detail::metal_moe_i8_down(dp);
+        };
+        const bool fused_swiglu_down_ok = moe_i8_try && !need_ex && !gelu_ && situ_beta_ <= 0;
+        if (!fused_swiglu_down_ok || !try_i8_down(true)) {
+            metal_detail::ScopedSuppressDenseI8 suppress_i8(
+                moe_i8_try && metal_detail::metal_moe_i8_mode() == metal_detail::MoeI8Mode::GuOnly);
+            ExpertScales er = es;
+            er.ids = need_ex ? d_sub_ex : nullptr;
+            bool act_half = false;
+            if (!guard) {
+                if (situ_beta_ > 0)
+                    act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, &er);
+                else if (gelu_)
+                    act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, st_, &er);
+                else
+                    act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+            }
+            if (!act_half) {
+                if (situ_beta_ > 0)
+                    situ_rows(gu_, hx_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, nullptr, &er);
+                else if (gelu_)
+                    geglu_rows(gu_, hx_, n_ff_exp_, sub_rows, st_, &er);
+                else
+                    swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                if (guard) guard_half_sums(hx_, ff, n_ff_exp_, sub_rows, hf_, st_);
+                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+            }
+            const bool down_i8_done = moe_i8_try && !fused_swiglu_down_ok && act_half && try_i8_down(false);
+            if (!down_i8_done) {
+                if (dq || sub_w_down != nullptr) {
+                    for (int j = 0; j < m_sub; ++j) {
+                        const int len = slice_len[j];
+                        if (len <= 0) continue;
+                        const int row_j = h_sub_bounds[j];
+                        const uint8_t* wd_j =
+                            sub_w_down ? sub_w_down[j]
+                                       : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride));
+                        mmq_->mul(wd_j, dt, n_embd_, ff, 0, 1,
+                                  static_cast<const uint8_t*>(mq2_) + (size_t) row_j * (size_t) ff * 2,
+                                  nullptr, nullptr, len, len, dx_ + (size_t) row_j * (size_t) n_embd_, n_embd_, st_, nullptr);
+                    }
+                } else if (use_by_at) {
+                    mmq_->mul_at(w_down, d_sub_at, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
+                                 dx_, n_embd_, st_, nullptr);
+                } else {
+                    mmq_->mul(w_down, dt, n_embd_, ff, w_down_stride, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
+                              dx_, n_embd_, st_, nullptr);
+                }
+            }
+        }
+        if (guard) scale_rows(dx_, n_embd_, n_embd_, sub_rows, iota_, hf_, false, st_);
+
+        moe_gather_add(dx_, d_tok_ids, d_tok_off, d_gather_row, d_gather_w, agg_fo_, n_embd_, sub_n_tok, sub_rows, n,
+                       st_);
+    };
+
+    // Cold expert round planning (pure CPU metadata; needed ahead of SME2 split and GPU cold execution).
+    if (ahead) plan_ahead(L, il);
+    const int n_ahead = ahead ? (int) L.ahead.size() : 0;
+    group_.clear();
+    group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
+    sent_.assign((size_t) n_expert_, 0);
+    for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
+    for (int e = 0; e < n_expert_; ++e)
+        if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e])
+            group_.push_back(e);
+    const int n_group = (int) group_.size();
+    const int per_round = metal_ring ? ring_n : (int) (stage_bytes_ / (step + L.d_bytes));
+    if (n_group > 0 && per_round <= 0)
+        throw std::logic_error("moe_rows_agg: staging buffer holds no experts");
+    round_.assign(1, 0);
+    if (n_ahead > 0 && metal_ring) {
+        for (int a = 0; a < n_ahead; a += ring_n)
+            round_.push_back(std::min(a + ring_n, n_ahead));
+    } else if (n_ahead > 0) {
+        round_.push_back(n_ahead);
+    }
+    while (round_.back() < n_group)
+        round_.push_back(std::min(round_.back() + per_round, n_group));
+    const int n_round = (int) round_.size() - 1;
+
+    const auto round_rows = [&](int r) {
+        int sum = 0;
+        const int g0 = round_[(size_t) r], g1 = round_[(size_t) r + 1];
+        for (int g = g0; g < g1; ++g) sum += count_[(size_t) group_[(size_t) g]];
+        return sum;
+    };
+
+#if defined(STRATA_HAS_METAL_SME)
+    bool use_agg_sme = false;
+    int sme_cpu_rows = 0;
+    bool sme_bandit_measure = false;
+    int sme_bandit_arm = 0;
+    const SmePrefillEnv sme_env = read_sme_prefill_env();
+    // Keep default --moe-agg (without STRATA_METAL_SME_LONG=1 or explicit STRATA_POLY_SME_PREFILL=1/<share>) 100% GPU-only.
+    const bool sme_opt_in = (!sme_env.auto_mode || sme_env.long_prefill);
+    const bool sme_agg_eligible =
+        sme_opt_in && rg_all > 0 && agg_h_xq_ != nullptr &&
+        (n_round == 0 || (metal_ring && n_round <= 2)) &&
+        sme_prefill_eligible_for(sme_env, n, pbias, ahead, gt, ut, dt);
+    if (sme_agg_eligible) {
+        float sme_share = sme_env.share;
+        const char* sh_env = std::getenv("STRATA_POLY_SME_SHARE");
+        const bool sme_auto_long_share = (sme_env.auto_mode && sme_env.long_prefill && !(sh_env && *sh_env));
+        const char* mr_env = std::getenv("STRATA_POLY_SME_MIN_ROWS");
+        const int min_r = (!sme_auto_long_share && sme_share >= 0.999f)
+                              ? 1
+                              : ((sme_env.auto_mode && !(mr_env && *mr_env)) ? std::max(sme_env.min_rows, 32)
+                                                                             : sme_env.min_rows);
+        on_sme_.assign((size_t) n_expert_, 0);
+        sme_cand_.clear();
+        sme_experts_.clear();
+        const auto can_read_agg = [&](int e) -> bool {
+            if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
+            if (metal_ring && n_round > 0 && n_round <= 2) return true;
+            if (pool_has(il, e) || mirror(il, e)) return true;
+            return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+        };
+        for (int e = 0; e < n_expert_; ++e) {
+            if (count_[(size_t) e] < min_r) continue;
+            if (sme_env.auto_mode && L.slot[(size_t) e]) continue;
+            if (!can_read_agg(e)) continue;
+            sme_cand_.push_back(e);
+        }
+        if (sme_auto_long_share) {
+            if (metal_detail::metal_autotune_enabled() && !sme_cand_.empty() &&
+                (int) (0.30f * (float) rg_all) > 0) {
+                const auto pick = sme_share_bandit_.pick();
+                sme_bandit_arm = pick.arm;
+                sme_bandit_measure = pick.measure;
+                sme_share = (pick.arm == 1) ? 0.30f : 0.0f;
+            } else {
+                sme_share = 0.30f;
+            }
+        }
+        const int target_rows = sme_share >= 0.999f ? rg_all : (int) (sme_share * (float) rg_all);
+        if (target_rows > 0 && !sme_cand_.empty()) {
+            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
+                const bool ac = L.slot[(size_t) a] != nullptr;
+                const bool bc = L.slot[(size_t) b] != nullptr;
+                if (ac != bc) return !ac;
+                return count_[(size_t) a] > count_[(size_t) b];
+            });
+            for (const int32_t e : sme_cand_) {
+                if (sme_cpu_rows >= target_rows) break;
+                on_sme_[(size_t) e] = 1;
+                sme_experts_.push_back(e);
+                sme_cpu_rows += count_[(size_t) e];
+            }
+            if (sme_cpu_rows > 0) {
+                use_agg_sme = true;
+                ensure_agg_cpu_buffer(n);
+            }
+        }
+    }
+#endif
+
+    const auto eff_cnt = [&](int32_t e) -> int {
+        if (e < 0 || e >= n_expert_) return 0;
+#if defined(STRATA_HAS_METAL_SME)
+        if (use_agg_sme && on_sme_[(size_t) e]) return 0;
+#endif
+        return count_[(size_t) e];
+    };
+    int gpu_cached_total = 0;
+    {
+        int gpu_cached = 0;
+        int gpu_staged = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int c = eff_cnt(e);
+            if (c <= 0) continue;
+            if (L.slot[(size_t) e]) gpu_cached += c;
+            else gpu_staged += c;
+        }
+        gpu_cached_total = gpu_cached;
+        stats_.batch_cached += gpu_cached;
+        stats_.batch_staged += gpu_staged;
+    }
+
+    // In-situ online EMA bandit for MOE_DQ vs poly_mm on >=16-core all-cached GPUs when not explicitly overridden.
+    metal_detail::OnlineBanditPick moe_dq_pick{};
+    const size_t dq_max = metal_detail::dq_store_max_bytes();
+    const bool moe_dq_fits = ff > 0 && n_embd_ > 0 &&
+        uint64_t(ff2) * uint64_t(n_embd_) * 2ULL <= dq_max &&
+        uint64_t(n_embd_) * uint64_t(ff) * 2ULL <= dq_max;
+    if (!moe_i8_on && !metal_moe_dq_explicit_ && all_cached() && !L.mixed() && rr_cap >= 512 && moe_dq_fits &&
+        mm_rows_active(n_embd_) && mm_rows_active(ff) && metal_detail::mm_gemm_ready()) {
+        for (int e = 0; e < n_expert_; ++e) {
+            if (!L.slot[(size_t) e] || eff_cnt(e) < 512) continue;
+            moe_dq_pick = metal_detail::pick_moe_dq(moe_dq_bandit_, gt, dt, n_expert_, n_embd_, n_ff_exp_);
+            moe_dq_min_rows = moe_dq_pick.arm == 1 ? 512 : 0;
+            break;
+        }
+    }
+
+    const int hot_min_rows = moe_i8_on ? metal_detail::metal_moe_i8_min_rows() : moe_dq_min_rows;
+    const auto run_chunked_single = [&](const uint8_t* w_gu, const uint8_t* w_down, size_t w_gu_stride,
+                                        size_t w_down_stride, int32_t e, bool use_dq = false) {
+        const int total_e = count_[(size_t) e];
+        const int base_off = agg_exp_off_[(size_t) e];
+        for (int done = 0; done < total_e;) {
+            const int chunk = std::min(rr_cap, total_e - done);
+            const int32_t ex1[1] = {e};
+            const int off1[1] = {base_off + done};
+            const int len1[1] = {chunk};
+            run_subbatch(w_gu, w_down, w_gu_stride, w_down_stride, false, ex1, off1, len1, nullptr, 1, chunk,
+                         use_dq && hot_min_rows > 0 && chunk >= hot_min_rows);
+            done += chunk;
+        }
+    };
+
+    const auto run_cached_pass = [&]() -> bool {
+        chan_.clear();
+        for (int e = 0; e < n_expert_; ++e)
+            if (L.slot[(size_t) e] && eff_cnt(e) > 0) chan_.push_back(e);
+        if (chan_.empty()) return false;
+
+        const uint8_t* slot0 = nullptr;
+        bool by_at = exp_ && exp_at_ > 0 && !L.mixed();
+        if (by_at) {
+            const uintptr_t exp_lo = (uintptr_t) exp_;
+            const size_t need_bytes = std::max(L.slot_bytes, gu2 + L.d_bytes);
+            for (const int32_t e : chan_) {
+                const uint8_t* p = L.slot[(size_t) e];
+                const uintptr_t pa = (uintptr_t) p;
+                if (!p || need_bytes == 0 || pa < exp_lo || (size_t) (pa - exp_lo) > exp_at_ ||
+                    exp_at_ - (size_t) (pa - exp_lo) < need_bytes) {
+                    by_at = false;
+                    break;
+                }
+                if (!slot0 || p < slot0) slot0 = p;
+            }
+            by_at = by_at && slot0 != nullptr && ((uintptr_t) slot0 % 16 == 0) && (gu2 % 16 == 0);
+            if (by_at) {
+                for (const int32_t e : chan_) {
+                    const uint8_t* p = L.slot[(size_t) e];
+                    if (p < slot0) {
+                        by_at = false;
+                        break;
+                    }
+                    const int64_t off = (int64_t) (p - slot0);
+                    if (off < 0 || (off % 16) != 0 || (size_t) (slot0 - exp_) + (size_t) off + need_bytes > exp_at_) {
+                        by_at = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (by_at) {
+            std::sort(chan_.begin(), chan_.end(), [&](int32_t a, int32_t b) {
+                const int ca = count_[(size_t) a], cb = count_[(size_t) b];
+                return ca != cb ? ca < cb : a < b;
+            });
+            const auto row_bucket = [&](int c) {
+                if (hot_min_rows > 0 && c >= hot_min_rows) return 3;
+                return c <= 16 ? 0 : (c <= 32 ? 1 : 2);
+            };
+            const int n_chan = (int) chan_.size();
+            for (int i = 0; i < n_chan;) {
+                const int32_t e0 = chan_[(size_t) i];
+                const int c0 = count_[(size_t) e0];
+                if (c0 > rr_cap) {
+                    const uint8_t* p = L.slot[(size_t) e0];
+                    run_chunked_single(p, p + gu2, L.slot_bytes, L.slot_bytes, e0,
+                                       hot_min_rows > 0 && c0 >= hot_min_rows);
+                    ++i;
+                    continue;
+                }
+                const int b0 = row_bucket(c0);
+                int j = i;
+                int sub_rows = 0;
+                while (j < n_chan) {
+                    const int cj = count_[(size_t) chan_[(size_t) j]];
+                    if (row_bucket(cj) != b0 || sub_rows + cj > rr_cap) break;
+                    sub_rows += cj;
+                    ++j;
+                }
+                const int m_sub = j - i;
+                agg_sub_ex_.resize((size_t) m_sub);
+                agg_sub_off_.resize((size_t) m_sub);
+                agg_sub_len_.resize((size_t) m_sub);
+                agg_sub_at_.resize((size_t) m_sub);
+                for (int k = 0; k < m_sub; ++k) {
+                    const int32_t ek = chan_[(size_t) (i + k)];
+                    agg_sub_ex_[(size_t) k] = ek;
+                    agg_sub_off_[(size_t) k] = agg_exp_off_[(size_t) ek];
+                    agg_sub_len_[(size_t) k] = count_[(size_t) ek];
+                    agg_sub_at_[(size_t) k] = (int64_t) (L.slot[(size_t) ek] - slot0);
+                }
+                run_subbatch(slot0, slot0 + gu2, 0, 0, true, agg_sub_ex_.data(), agg_sub_off_.data(),
+                             agg_sub_len_.data(), agg_sub_at_.data(), m_sub, sub_rows, b0 == 3);
+                i = j;
+            }
+        } else {
+            std::sort(chan_.begin(), chan_.end(),
+                      [&](int32_t a, int32_t b) { return L.slot[(size_t) a] < L.slot[(size_t) b]; });
+            const int n_chan = (int) chan_.size();
+            const auto small_cached_cnt = [&](int32_t e) {
+                const int c = count_[(size_t) e];
+                return (hot_min_rows > 0 && c >= hot_min_rows) ? 0 : c;
+            };
+            for (int j0 = 0; j0 < n_chan;) {
+                int j1 = j0 + 1;
+                while (j1 < n_chan &&
+                       L.slot[(size_t) chan_[(size_t) j1]] == L.slot[(size_t) chan_[(size_t) (j1 - 1)]] + L.slot_bytes) {
+                    ++j1;
+                }
+                for (int a = j0; a < j1;) {
+                    const int32_t ea = chan_[(size_t) a];
+                    const int ca = small_cached_cnt(ea);
+                    if (ca == 0) {
+                        ++a;
+                        continue;
+                    }
+                    if (ca > rr_cap) {
+                        const uint8_t* p = L.slot[(size_t) ea];
+                        run_chunked_single(p, p + gu2, L.slot_bytes, L.slot_bytes, ea);
+                        ++a;
+                        continue;
+                    }
+                    int b = a;
+                    int sub_rows = 0;
+                    int last_nz = a;
+                    while (b < j1) {
+                        const int cb = small_cached_cnt(chan_[(size_t) b]);
+                        if (cb > 0 && sub_rows + cb > rr_cap) break;
+                        if (cb > 0) {
+                            sub_rows += cb;
+                            last_nz = b;
+                        }
+                        ++b;
+                    }
+                    const int m_sub = last_nz - a + 1;
+                    agg_sub_ex_.resize((size_t) m_sub);
+                    agg_sub_off_.resize((size_t) m_sub);
+                    agg_sub_len_.resize((size_t) m_sub);
+                    for (int k = 0; k < m_sub; ++k) {
+                        const int32_t ek = chan_[(size_t) (a + k)];
+                        agg_sub_ex_[(size_t) k] = ek;
+                        agg_sub_off_[(size_t) k] = agg_exp_off_[(size_t) ek];
+                        agg_sub_len_[(size_t) k] = small_cached_cnt(ek);
+                    }
+                    const uint8_t* base = L.slot[(size_t) ea];
+                    run_subbatch(base, base + gu2, L.slot_bytes, L.slot_bytes, false, agg_sub_ex_.data(),
+                                 agg_sub_off_.data(), agg_sub_len_.data(), nullptr, m_sub, sub_rows);
+                    a = last_nz + 1;
+                }
+                j0 = j1;
+            }
+            if (hot_min_rows > 0) {
+                std::vector<int32_t> hot_ex;
+                for (int i = 0; i < n_chan; ++i) {
+                    const int32_t ek = chan_[(size_t) i];
+                    if (count_[(size_t) ek] >= hot_min_rows) hot_ex.push_back(ek);
+                }
+                if (moe_i8_on && hot_ex.size() > 1) {
+                    std::sort(hot_ex.begin(), hot_ex.end(), [&](int32_t a, int32_t b) {
+                        const int ca = count_[(size_t) a], cb = count_[(size_t) b];
+                        return ca != cb ? ca > cb : a < b;
+                    });
+                }
+                std::vector<const uint8_t*> dq_w_gu;
+                std::vector<const uint8_t*> dq_w_down;
+                agg_sub_ex_.clear();
+                agg_sub_off_.clear();
+                agg_sub_len_.clear();
+                int sub_rows = 0;
+                const auto flush_dq = [&]() {
+                    if (sub_rows <= 0) return;
+                    run_subbatch(nullptr, nullptr, 0, 0, false, agg_sub_ex_.data(), agg_sub_off_.data(),
+                                 agg_sub_len_.data(), nullptr, (int) agg_sub_ex_.size(), sub_rows, true,
+                                 dq_w_gu.data(), dq_w_down.data());
+                    agg_sub_ex_.clear();
+                    agg_sub_off_.clear();
+                    agg_sub_len_.clear();
+                    dq_w_gu.clear();
+                    dq_w_down.clear();
+                    sub_rows = 0;
+                };
+                for (const int32_t ek : hot_ex) {
+                    const int ck = count_[(size_t) ek];
+                    const uint8_t* p = L.slot[(size_t) ek];
+                    if (ck > rr_cap) {
+                        flush_dq();
+                        run_chunked_single(p, p + gu2, L.slot_bytes, L.slot_bytes, ek, true);
+                        continue;
+                    }
+                    if (sub_rows + ck > rr_cap) flush_dq();
+                    agg_sub_ex_.push_back(ek);
+                    agg_sub_off_.push_back(agg_exp_off_[(size_t) ek]);
+                    agg_sub_len_.push_back(ck);
+                    dq_w_gu.push_back(p);
+                    dq_w_down.push_back(p + gu2);
+                    sub_rows += ck;
+                }
+                flush_dq();
+            }
+        }
+        return true;
+    };
+
+    const auto run_cold_round = [&](const uint8_t* sb, int g0, int m) {
+        const size_t down_at = pad((size_t) m * step);
+        const auto small_cold_cnt = [&](int32_t e) {
+            const int c = eff_cnt(e);
+            return (hot_min_rows > 0 && c >= hot_min_rows) ? 0 : c;
+        };
+        // Pass 1: pack all < hot_min_rows experts contiguously without fragmentation.
+        for (int j = 0; j < m;) {
+            const int32_t e0 = group_[(size_t) (g0 + j)];
+            const int c0 = small_cold_cnt(e0);
+            if (c0 == 0) {
+                ++j;
+                continue;
+            }
+            if (c0 > rr_cap) {
+                run_chunked_single(sb + (size_t) j * step, sb + down_at + (size_t) j * L.d_bytes,
+                                   step, L.d_bytes, e0);
+                ++j;
+                continue;
+            }
+            int j1 = j;
+            int sub_rows = 0;
+            int last_nz = j;
+            while (j1 < m) {
+                const int cnt = small_cold_cnt(group_[(size_t) (g0 + j1)]);
+                if (cnt > 0 && sub_rows + cnt > rr_cap) break;
+                if (cnt > 0) {
+                    sub_rows += cnt;
+                    last_nz = j1;
+                }
+                ++j1;
+            }
+            const int m_sub = last_nz - j + 1;
+            agg_sub_ex_.resize((size_t) m_sub);
+            agg_sub_off_.resize((size_t) m_sub);
+            agg_sub_len_.resize((size_t) m_sub);
+            for (int k = 0; k < m_sub; ++k) {
+                const int32_t ek = group_[(size_t) (g0 + j + k)];
+                agg_sub_ex_[(size_t) k] = ek;
+                agg_sub_off_[(size_t) k] = agg_exp_off_[(size_t) ek];
+                agg_sub_len_[(size_t) k] = small_cold_cnt(ek);
+            }
+            run_subbatch(sb + (size_t) j * step, sb + down_at + (size_t) j * L.d_bytes,
+                         step, L.d_bytes, false, agg_sub_ex_.data(), agg_sub_off_.data(), agg_sub_len_.data(),
+                         nullptr, m_sub, sub_rows);
+            j = last_nz + 1;
+        }
+        // Pass 2: pack all >= hot_min_rows experts into rr_cap-sized use_dq sub-batches.
+        if (hot_min_rows > 0) {
+            struct HotCold {
+                int32_t e;
+                int cnt;
+                int j;
+            };
+            std::vector<HotCold> hot_cold;
+            for (int j = 0; j < m; ++j) {
+                const int32_t ek = group_[(size_t) (g0 + j)];
+                const int ck = eff_cnt(ek);
+                if (ck >= hot_min_rows) hot_cold.push_back({ek, ck, j});
+            }
+            if (moe_i8_on && hot_cold.size() > 1) {
+                std::sort(hot_cold.begin(), hot_cold.end(), [](const HotCold& a, const HotCold& b) {
+                    return a.cnt != b.cnt ? a.cnt > b.cnt : a.e < b.e;
+                });
+            }
+            std::vector<const uint8_t*> dq_w_gu;
+            std::vector<const uint8_t*> dq_w_down;
+            agg_sub_ex_.clear();
+            agg_sub_off_.clear();
+            agg_sub_len_.clear();
+            int sub_rows = 0;
+            const auto flush_dq = [&]() {
+                if (sub_rows <= 0) return;
+                run_subbatch(nullptr, nullptr, 0, 0, false, agg_sub_ex_.data(), agg_sub_off_.data(),
+                             agg_sub_len_.data(), nullptr, (int) agg_sub_ex_.size(), sub_rows, true,
+                             dq_w_gu.data(), dq_w_down.data());
+                agg_sub_ex_.clear();
+                agg_sub_off_.clear();
+                agg_sub_len_.clear();
+                dq_w_gu.clear();
+                dq_w_down.clear();
+                sub_rows = 0;
+            };
+            for (const HotCold& hc : hot_cold) {
+                const int32_t ek = hc.e;
+                const int ck = hc.cnt;
+                const uint8_t* w_gu_j = sb + (size_t) hc.j * step;
+                const uint8_t* w_down_j = sb + down_at + (size_t) hc.j * L.d_bytes;
+                if (ck > rr_cap) {
+                    flush_dq();
+                    run_chunked_single(w_gu_j, w_down_j, step, L.d_bytes, ek, true);
+                    continue;
+                }
+                if (sub_rows + ck > rr_cap) flush_dq();
+                agg_sub_ex_.push_back(ek);
+                agg_sub_off_.push_back(agg_exp_off_[(size_t) ek]);
+                agg_sub_len_.push_back(ck);
+                dq_w_gu.push_back(w_gu_j);
+                dq_w_down.push_back(w_down_j);
+                sub_rows += ck;
+            }
+            flush_dq();
+        }
+    };
+
+    struct RingStep {
+        int r;
+        unsigned slot;
+        bool needs_stage;
+    };
+    const auto build_ring_order = [&]() -> std::vector<RingStep> {
+        int hit_round[2] = {-1, -1};
+        std::vector<int> round_slot((size_t) n_round, -1);
+        for (int s = 0; s < 2; ++s) {
+            if (mstage_half_[s].il != il) continue;
+            for (int r = 0; r < n_round; ++r) {
+                if (round_slot[(size_t) r] >= 0) continue;
+                const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+                if (mstage_half_[s].matches(il, group_.data() + g0, m)) {
+                    hit_round[s] = r;
+                    round_slot[(size_t) r] = s;
+                    break;
+                }
+            }
+        }
+        std::vector<RingStep> order;
+        order.reserve((size_t) n_round);
+        int res_slots[2], n_res = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (hit_round[s] >= 0 && round_rows(hit_round[s]) > 0) res_slots[n_res++] = s;
+        }
+        if (n_res == 2 && round_rows(hit_round[res_slots[1]]) < round_rows(hit_round[res_slots[0]])) {
+            std::swap(res_slots[0], res_slots[1]);
+        }
+        for (int i = 0; i < n_res; ++i) {
+            const int s = res_slots[i];
+            order.push_back({hit_round[s], (unsigned) s, false});
+        }
+        unsigned next_slot = (n_res == 2) ? (unsigned) res_slots[0]
+                             : (n_res == 1) ? (unsigned) (1 - res_slots[0])
+                                            : 0u;
+        for (int r = 0; r < n_round; ++r) {
+            if (round_slot[(size_t) r] >= 0 || round_rows(r) <= 0) continue;
+            order.push_back({r, next_slot, true});
+            next_slot ^= 1u;
+        }
+        return order;
+    };
+
+    const auto exec_cached_pass = [&]() -> bool {
+        if (moe_dq_pick.measure) {
+            ck(cudaStreamSynchronize(cs(st_)), "moe_dq_bandit pre-sync");
+            const Clock::time_point t0 = Clock::now();
+            const bool ran = run_cached_pass();
+            ck(cudaStreamSynchronize(cs(st_)), "moe_dq_bandit post-sync");
+            if (ran) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                moe_dq_bandit_.record(moe_dq_pick.arm, ms / double(std::max(1, gpu_cached_total)));
+            }
+            return ran;
+        }
+        return run_cached_pass();
+    };
+
+#if defined(STRATA_HAS_METAL_SME)
+    struct SmeBanditTimer {
+        Engine* self = nullptr;
+        bool active = false;
+        int arm = 0;
+        int rg = 1;
+        Clock::time_point t0{};
+        void start() {
+            if (!active) return;
+            ck(cudaStreamSynchronize(cs(self->st_)), "sme_share_bandit pre-sync");
+            t0 = Clock::now();
+        }
+        ~SmeBanditTimer() {
+            if (!active || std::uncaught_exceptions() > 0) return;
+            if (cudaStreamSynchronize(cs(self->st_)) == cudaSuccess) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                self->sme_share_bandit_.record(arm, ms / double(std::max(1, rg)));
+            }
+        }
+    } sme_bandit_timer{this, sme_bandit_measure, sme_bandit_arm, rg_all};
+    sme_bandit_timer.start();
+
+    if (use_agg_sme) {
+        // Step 1: Stage sync first (<= 2 ring halves -> zero concurrent writer on stage_ during CPU SME2).
+        struct StagedHostPtr {
+            const uint8_t* wg = nullptr;
+            const uint8_t* wu = nullptr;
+            const uint8_t* wd = nullptr;
+        };
+        std::vector<StagedHostPtr> staged_ptrs;
+        std::vector<RingStep> order;
+        if (metal_ring && n_round > 0) {
+            order = build_ring_order();
+            for (const RingStep& st : order) {
+                if (st.needs_stage) {
+                    const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                    metal_stage_launch(L, il, group_.data() + g0, m, st.slot);
+                }
+            }
+            staged_ptrs.resize((size_t) n_expert_);
+            for (const RingStep& st : order) {
+                metal_stage_wait(st.slot);
+                const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                const uint8_t* const h_sb =
+                    static_cast<const uint8_t*>(gpu::host_view(stage_)) + (size_t) st.slot * ring_stride_;
+                const size_t down_at = pad((size_t) m * step);
+                for (int j = 0; j < m; ++j) {
+                    const int32_t e = group_[(size_t) (g0 + j)];
+                    if (e >= 0 && e < n_expert_) {
+                        staged_ptrs[(size_t) e] = {h_sb + (size_t) j * step,
+                                                   h_sb + (size_t) j * step + L.gu_bytes,
+                                                   h_sb + down_at + (size_t) j * L.d_bytes};
+                    }
+                }
+            }
+        }
+
+        // Step 2: Enqueue ALL GPU MoE work (skipping on_sme_) and submit immediately without pre-staging next layer.
+        bool any_gpu_work = exec_cached_pass();
+        bool slot_gpu_used[2] = {false, false};
+        for (const RingStep& st : order) {
+            const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+            int gpu_round_rows = 0;
+            for (int g = g0; g < g0 + m; ++g) gpu_round_rows += eff_cnt(group_[(size_t) g]);
+            if (gpu_round_rows <= 0) continue;
+            const uint8_t* const sb = stage_ + (size_t) st.slot * ring_stride_;
+            run_cold_round(sb, g0, m);
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[st.slot], cs(st_)), "expert staging");
+            mstage_ev_recorded_[st.slot] = true;
+            slot_gpu_used[st.slot] = true;
+            any_gpu_work = true;
+        }
+        if (any_gpu_work) {
+            ck(gpu::metal::submit(cs(st_)), "moe_agg sme gpu submit");
+        }
+
+        // Step 3: Execute ALL CPU SME2 jobs concurrently with M4 GPU using pre-quantized UMA agg_h_xq_.
+        sme_jobs_.clear();
+        sme_jobs_.reserve(sme_experts_.size());
+        const size_t gu_row_b = L.gu_bytes / (size_t) n_ff_exp_;
+        const size_t u_row_b = L.u_bytes / (size_t) n_ff_exp_;
+        const size_t d_row_b = L.d_bytes / (size_t) n_embd_;
+        const uint8_t* kept_row = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
+        const bool allow_mapped_all = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_);
+        for (const int32_t e : sme_experts_) {
+            const size_t ue = (size_t) e;
+            const uint8_t *wg = nullptr, *wu = nullptr, *wd = nullptr;
+            if (!staged_ptrs.empty() && staged_ptrs[ue].wg != nullptr) {
+                wg = staged_ptrs[ue].wg;
+                wu = staged_ptrs[ue].wu;
+                wd = staged_ptrs[ue].wd;
+            } else if (L.slot[ue]) {
+                const uint8_t* base = static_cast<const uint8_t*>(gpu::host_view(L.slot[ue]));
+                wg = base;
+                wu = base + L.gu_bytes;
+                wd = base + L.gu2();
+            } else if (const uint8_t* p = pool_has(il, e)) {
+                wg = p;
+                wu = p + L.gu_bytes;
+                wd = p + L.gu2();
+            } else if (const uint8_t* m = mirror(il, e)) {
+                wg = m;
+                wu = m + L.gu_bytes;
+                wd = m + L.gu2();
+            } else if (allow_mapped_all || (kept_row && kept_row[ue])) {
+                wg = L.exp_gate + ue * L.gu_stride;
+                wu = L.exp_up + ue * L.u_stride;
+                wd = L.exp_down + ue * L.d_bytes;
+                clear_host_dropped(il, ue);
+            }
+            SmeExpertJob job{};
+            job.expert_id = e;
+            job.w_gate = wg;
+            job.w_up = wu;
+            job.w_down = wd;
+            job.gu_type = gt;
+            job.u_type = ut;
+            job.d_type = dt;
+            job.gu_row_bytes = gu_row_b;
+            job.u_row_bytes = u_row_b;
+            job.d_row_bytes = d_row_b;
+            job.tok_rows = agg_row_tok_.data() + agg_exp_off_[ue];
+            job.tok_weights = agg_row_w_.data() + agg_exp_off_[ue];
+            job.m_rows = count_[ue];
+            job.gate_scale = L.h_s_gate.empty() ? 1.0f : L.h_s_gate[ue];
+            job.up_scale = L.h_s_up.empty() ? 1.0f : L.h_s_up[ue];
+            job.down_scale = 1.0f; // agg_row_w_ already multiplied L.h_s_down[ue]
+            sme_jobs_.push_back(job);
+        }
+
+        std::memset(agg_h_cpu_, 0, (size_t) n * (size_t) n_embd_ * sizeof(float));
+        if (!sme_runner_) sme_runner_ = std::make_unique<SmePrefillRunner>();
+        const __fp16* const xq_f16 = reinterpret_cast<const __fp16*>(agg_h_xq_);
+        const Clock::time_point sme_t0 = Clock::now();
+        const size_t expert_buf_need = L.gu2() + L.d_bytes;
+        for (SmeExpertJob& job : sme_jobs_) {
+            if (!job.w_gate) {
+                if (sme_expert_buf_.size() < expert_buf_need) sme_expert_buf_.resize(expert_buf_need);
+                const size_t ue = (size_t) job.expert_id;
+                uint8_t* const buf = sme_expert_buf_.data();
+                bool touched_mmap = false;
+                const auto load_mat = [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
+                    if (!read_file(dst, src, bytes)) {
+                        std::memcpy(dst, src, bytes);
+                        touched_mmap = true;
+                    }
+                };
+                load_mat(buf, L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+                load_mat(buf + L.gu_bytes, L.exp_up + ue * L.u_stride, L.u_bytes);
+                load_mat(buf + L.gu2(), L.exp_down + ue * L.d_bytes, L.d_bytes);
+                if (touched_mmap) clear_host_dropped(il, ue);
+                job.w_gate = buf;
+                job.w_up = buf + L.gu_bytes;
+                job.w_down = buf + L.gu2();
+            }
+            sme_runner_->run_experts_f16(&job, 1, xq_f16, n, n_embd_, n_ff_exp_,
+                                         limit, gelu_, situ_beta_, situ_lb_, agg_h_cpu_, sme_env.fp32);
+        }
+        stats_.cpu_ms += ms_since(sme_t0);
+        stats_.gpu_experts += (rg_all - sme_cpu_rows);
+        stats_.cpu_experts += sme_cpu_rows;
+        std::atomic_thread_fence(std::memory_order_release);
+
+        // Step 4: Merge CPU SME2 output onto agg_fo_ and launch deferred next-layer pre-staging.
+        axpy(agg_d_cpu_, 1.0f, agg_fo_, n * n_embd_, true, st_);
+        if (metal_ring && next_moe_il >= 0 && ahead) {
+            const unsigned target_slot =
+                !slot_gpu_used[0] ? 0u
+                                  : (!slot_gpu_used[1] ? 1u : (order.empty() ? 0u : order.front().slot));
+            Layer& Lnext = layers_[(size_t) next_moe_il];
+            plan_ahead(Lnext, next_moe_il);
+            int ring_n_next = 0;
+            if (ring_plan_for(Lnext, &ring_n_next)) {
+                const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                    metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
+                }
+            }
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+        return;
+    }
+#endif
+
+    // GPU-only path: 1. Cached experts pass, 2. Cold experts pass.
+    stats_.gpu_experts += rg_all;
+    (void) exec_cached_pass();
+
+    if (metal_ring) {
+        std::vector<RingStep> order = build_ring_order();
+        bool launched_any = false;
+        for (unsigned s = 0; s < 2; ++s) {
+            for (const RingStep& st : order) {
+                if (st.slot != s) continue;
+                if (st.needs_stage) {
+                    const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                    if (!launched_any) {
+                        ck(gpu::metal::submit(cs(st_)), "expert staging");
+                        launched_any = true;
+                    }
+                    metal_stage_launch(L, il, group_.data() + g0, m, s);
+                }
+                break;
+            }
+        }
+        if (!launched_any && !order.empty() && rc_all > 0) {
+            ck(gpu::metal::submit(cs(st_)), "expert staging");
+        }
+        bool next_layer_launched = false;
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+            const int r = order[idx].r;
+            const unsigned slot = order[idx].slot;
+            const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+            const uint8_t* const sb = stage_ + (size_t) slot * ring_stride_;
+            metal_stage_wait(slot);
+            run_cold_round(sb, g0, m);
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "expert staging");
+            mstage_ev_recorded_[slot] = true;
+            ck(gpu::metal::submit(cs(st_)), "expert staging");
+            bool slot_reused = false;
+            for (size_t nxt = idx + 1; nxt < order.size(); ++nxt) {
+                if (order[nxt].slot == slot) {
+                    const int nr = order[nxt].r;
+                    const int ng0 = round_[(size_t) nr], nm = round_[(size_t) nr + 1] - ng0;
+                    metal_stage_launch(L, il, group_.data() + ng0, nm, slot);
+                    slot_reused = true;
+                    break;
+                }
+            }
+            if (!slot_reused && idx + 1 < order.size() && !next_layer_launched && next_moe_il >= 0 && ahead) {
+                Layer& Lnext = layers_[(size_t) next_moe_il];
+                plan_ahead(Lnext, next_moe_il);
+                int ring_n_next = 0;
+                if (ring_plan_for(Lnext, &ring_n_next)) {
+                    const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                    if (m0 > 0 && !mstage_half_[slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                        metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, slot);
+                    }
+                    next_layer_launched = true;
+                }
+            }
+        }
+        if (!next_layer_launched && next_moe_il >= 0 && ahead) {
+            const unsigned target_slot = order.empty() ? 0u : (order.back().slot ^ 1u);
+            Layer& Lnext = layers_[(size_t) next_moe_il];
+            plan_ahead(Lnext, next_moe_il);
+            int ring_n_next = 0;
+            if (ring_plan_for(Lnext, &ring_n_next)) {
+                const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                    if (order.empty() && rc_all > 0) {
+                        ck(gpu::metal::submit(cs(st_)), "expert staging");
+                    }
+                    metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
+                }
+            }
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+        return;
+    }
+
+    // Non-ring fallback (e.g. --stage-ring 0)
+    for (int r = 0; r < n_round; ++r) {
+        if (round_rows(r) <= 0) continue;
+        const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+        stage(L, group_.data() + g0, m, st_);
+        run_cold_round(stage_, g0, m);
+    }
+    staged_il_ = -1;
+    ring_il_ = -1;
+    ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+}
+#endif
+
 // The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 that
 // holds their rows and the ones before them, or the context if that is less.  room_key() numbers the sizes.
 int Engine::room(int n) const { return (int) std::min<int64_t>(int64_t(1024) << room_key(n), opt_.max_context); }
@@ -17393,6 +19514,7 @@ size_t Engine::drop_recordings() {
     drop_map(step_passes_);
     drop(tail_);
     drop(tail_picks_);
+    drop(tail_picks_logits_);
     for (Seq& q : seqs_) {
         for (std::vector<void*>& h : q.heads) drop_all(h);
         drop_map(q.passes);
@@ -17401,6 +19523,7 @@ size_t Engine::drop_recordings() {
         drop_map(q.full_window_passes);
         drop(q.tail);
         drop(q.tail_picks);
+        drop(q.tail_picks_logits);
     }
     on_drop_recordings();
     graphs_.erase(std::remove_if(graphs_.begin(), graphs_.end(), [&](void* g) { return gone.count(g) > 0; }),
@@ -17851,11 +19974,11 @@ void Engine::run(const int32_t* tokens, int n) {
     bell_ = bell_on(n);
     bell_chunk_rows_ = (bell_ && n * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
+#if !defined(STRATA_GPU_METAL)
     if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
         pool_reseed();
     }
-#if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_ && bell_chunk_rows_ == 0;
 #else
     bell_defer_ = bell_ && defer_call;
@@ -18275,8 +20398,10 @@ void Engine::run(const int32_t* tokens, int n) {
         return;
     }
 #if defined(STRATA_GPU_METAL)
+    const int direct_seq = bound_;
     if (card && !prompt_scratch_ &&
-        metal_bell_direct(n, [&](Layer& L, int il) { layer_head(L, il, n); },
+        metal_bell_direct(n, &direct_seq, 1, n,
+                          [&](Layer& L, int il) { layer_head(L, il, n); },
                           [&](Layer& L, int il) { layer_tail(L, il, n); }, [] {}))
         return;
 #endif
@@ -18574,12 +20699,29 @@ bool Engine::should_draft_step(int active_seqs) {
     return auto_draft_on_;
 }
 
-int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
+#if defined(STRATA_GPU_METAL)
+bool Engine::metal_step_moe_card() const {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && !opt_.dump && d_slots_ && all_cached() && n_used_ > 0 && n_used_ <= 8 &&
+           n_used_ * 32 <= card_rows() && buf_rows_ >= 32;
+}
+#endif
+
+int Engine::step_rows_alone() const {
+#if defined(STRATA_GPU_METAL)
+    if (metal_step_moe_card()) return std::min(rows_, 32);
+#endif
+    return std::min(rows_, kStageRows - 1);
+}
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
     full_graph_synced_ = false;
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
+    const bool keep_logits = std::exchange(step_picks_keep_logits_, false) && picks;
     ++step_no_;   // (step_replay()'s clock)
     struct InStep {
         bool& on;
@@ -18704,6 +20846,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     graph_room();
 
     sync_st("step");
@@ -18791,11 +20934,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     bell_ = bell_on(R);
     bell_chunk_rows_ = (bell_ && R * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
+#if !defined(STRATA_GPU_METAL)
     if (bell_ && pool_ && prompt_rows_ >= 4096) {
         rekeep();
         pool_reseed();
     }
-#if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_ && bell_chunk_rows_ == 0;
 #else
     bell_defer_ = bell_ && defer_call && !tail_by_rows() && metal_bell_defer_ok();
@@ -18825,7 +20968,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         pool_reseed();
     }
 #endif
-    const bool card = R < kStageRows && card_moe(R);
+#if defined(STRATA_GPU_METAL)
+    const bool card_step = R == 32 && metal_step_moe_card();
+#else
+    constexpr bool card_step = false;
+#endif
+    const bool card = (R < kStageRows || card_step) && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && R < kStageRows && !guesses && picks_like_alone();
     if (!card && like_alone && (opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f)) (void) card_moe(1);
@@ -18848,7 +20996,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        if (picks && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+        if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
@@ -18860,7 +21008,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
-            } else {
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
@@ -18891,7 +21039,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     if (whole) {
         const int64_t keep = pos_;
-        std::vector<int> wkey{R, picks ? 1 : 0, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        std::vector<int> wkey{R, picks ? (keep_logits ? 2 : 1) : 0,
+                              bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) wkey.push_back(bell_chunk);
@@ -19222,7 +21371,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
 #if defined(STRATA_GPU_METAL)
     if (!whole && card && batch_heads() && !tail_by_rows()) {
         direct_bell = metal_bell_direct(
-            R,
+            R, seqs, n, any_guess ? 2 : 1,
             [&](Layer& L, int il) {
                 rows_of_ = rows.data();
                 n_rows_of_ = R;
@@ -19587,6 +21736,35 @@ int32_t Engine::picked(int i) const {
     return picks_ ? h_picks_[i].token : most_likely(logits_of(i), n_vocab_);
 }
 
+const float* Engine::logits_of_picked(int i) const {
+    if (next_) return next_->logits_of_picked(i);
+    if (!picks_) return logits_of(i);
+    if (!picks_has_logits_) throw std::logic_error("logits_of_picked requires eval_picks(true)/step_picks(true)");
+    if (i < 0 || i >= wlogits_rows_) throw std::out_of_range("logits_of_picked: row out of range");
+    if (wlogits_host_ && wlogits_host_ != h_wlogits_) return wlogits_host_ + (size_t) i * n_vocab_;
+    std::lock_guard<std::mutex> lk(fallback_logits_mu_);
+    OnCard here(device_, /*split=*/true);
+    float* dst = h_wlogits_ + (size_t) i * n_vocab_;
+    ck(cudaMemcpyAsync(dst, wlogits_ + (size_t) i * n_vocab_, (size_t) n_vocab_ * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    ck(cudaStreamSynchronize(cs(st_)), "logits");
+    return dst;
+}
+
+const float* Engine::logits_picked() const {
+    if (next_) return next_->logits_picked();
+    if (!picks_) return logits();
+    if (!picks_has_logits_) throw std::logic_error("logits_picked requires eval_picks(true)");
+    if (logits_host_ && logits_host_ != h_logits_) return logits_host_;
+    std::lock_guard<std::mutex> lk(fallback_logits_mu_);
+    OnCard here(device_, /*split=*/true);
+    ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    ck(cudaStreamSynchronize(cs(st_)), "logits");
+    return h_logits_;
+}
+
 void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
@@ -19931,13 +22109,12 @@ bool Engine::hybrid_df2_enabled() noexcept {
 
 #if defined(STRATA_GPU_METAL)
 bool Engine::metal_gpu_embed_enabled() noexcept {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_EMBED");
-        if (v && *v) return v[0] == '1';
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+        if (v && *v) return v[0] == '1' ? 1 : 0;
+        return -1;
     }();
-    return on;
+    return env >= 0 ? (env != 0) : metal_detail::hw_topo().is_apple10;
 }
 
 bool Engine::metal_zero_blit_picks() const noexcept {
@@ -19945,10 +22122,11 @@ bool Engine::metal_zero_blit_picks() const noexcept {
 }
 #endif
 
-bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
+bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits) {
 #if defined(STRATA_GPU_SYCL)
     (void) tokens;
     (void) picks;
+    (void) keep_logits;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -20016,7 +22194,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     }
 
     const bool has_extra = h_extra && d_extra && extra_words > 0;
-    std::vector<int> key{picks ? 1 : 0, use_gpu_emb ? 1 : 0, has_extra ? 1 : 0, at_hv ? 1 : 0,
+    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : 0, use_gpu_emb ? 1 : 0, has_extra ? 1 : 0, at_hv ? 1 : 0,
                          (use_gpu_emb ? (tid_hv ? 1 : 0) : (r_hv ? 1 : 0))};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
@@ -20054,7 +22232,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             const void* out_xq = output_rows_q8(0, 1, xn_, xq_);
-            if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 if (!picks_uma) {
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                        "logits");
@@ -20083,6 +22261,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
     }
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     sync_st("eval");
     if (picks_uma) {
         h_picks_[0] = *static_cast<const Likeliest*>(gpu::host_view(d_picks_));
@@ -20094,7 +22273,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
 
-    std::vector<int> key{picks ? 1 : 0};
+    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : 0};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
     auto it = full_eval_passes_.find(key);
@@ -20125,7 +22304,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
-            if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
             } else {
                 lin(output_, xn_, logits_, 1);
@@ -20148,6 +22327,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
     }
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     sync_st("eval");
 #endif
     for (int il = lo_; il < hi_; il = next_layer(il))
@@ -20162,13 +22342,14 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree) {
+                                   const PolyTreeSpec* tree, bool keep_logits) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
     (void) picks;
     (void) want_fuse;
     (void) tree;
+    (void) keep_logits;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -20241,7 +22422,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
     const bool picks_uma = picks && gpu::host_view(d_picks_) != nullptr;
-    const bool logits_uma = !picks && gpu::host_view(wlogits_) != nullptr;
+    const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
+    const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
     for (int i = 0; i < t; ++i) {
         if (at_hv) {
@@ -20318,7 +22500,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                                        cs(st_)),
                        "logits");
                 }
-            } else if (!logits_uma) {
+            } else if (!direct_wlogits && !logits_uma) {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
@@ -20334,8 +22516,15 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
     win_tree_verify_ = false;
+#if defined(STRATA_GPU_METAL)
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#else
+    // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
+    // only Metal's fused draft commits taps itself.
+    on_trunk_done(pos_, t);
+#endif
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
     if (fused_draft_ready_) on_fused_draft_synced();
@@ -20354,6 +22543,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
+    const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     OnCard here(device_, split_);
     struct WantsLogits {
         bool& flag;
@@ -20361,14 +22551,17 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         ~WantsLogits() { flag = prev; }
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
-    if (n == 1 && want_logits && try_eval_full_graph(tokens, picks)) return;
+    if (n == 1 && want_logits && try_eval_full_graph(tokens, picks, keep_logits)) return;
     if (opt_.prefill_cache_bias > 0.f && n >= moe_stage_min_rows()) sync_prefill_bias();
     full_graph_synced_ = false;
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
         run(tokens, n);
     } catch (...) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw;
     }
     if (next_) {
@@ -20382,6 +22575,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const bool raw_h = draft_ && draft_h_from_residual();
@@ -20411,7 +22605,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            if (picks && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
                 if (!uma_picks)
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
@@ -20429,7 +22623,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                "logits");
         };
         if (replay) {
-            void*& graph = picks ? tail_picks_ : tail_;
+            void*& graph = picks ? (keep_logits ? tail_picks_logits_ : tail_picks_) : tail_;
             if (!graph) graph = record(tail);
             if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "logits graph");
         } else {
@@ -20733,9 +22927,38 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
-    // co-reads go through the layers in packs whatever the experts: one by one their calls would wait as long
+#if defined(STRATA_GPU_METAL)
+    // Prefer GPU routing when every expert is resident, unless the user selected INT8 aggregation.
+    bool moe_mpp_prefill = false;
+    if (opt_.moe_agg && n_calls >= 2 && all_cached() && d_slots_ &&
+        !opt_.dump && !gelu_ && situ_beta_ <= 0.f && metal_detail::moe_mpp_enabled()) {
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
+                continue;
+            if (!(half_sum_guard_ && Mmq::half_sums((int) L.d_type)) &&
+                metal_detail::metal_moe_i8_can_run((int) L.gu_type, (int) L.d_type, 2LL * n_ff_exp_,
+                                                   n_embd_, n_ff_exp_, L.mixed())) {
+                moe_mpp_prefill = false;
+                break;
+            }
+            if (metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+                moe_mpp_prefill = true;
+                if (!metal_detail::metal_moe_i8_active()) break;
+            }
+        }
+    }
+    const bool allow_agg_all_cached =
+        all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&
+        !opt_.dump && !split_ && !block_pass_ && mmq_ && mq_ != nullptr && n_calls >= 2 && all >= kStageRows &&
+        read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+#else
+    constexpr bool allow_agg_all_cached = false;
+#endif
+    // Co-reads always go through the layers in packs.
     if (n_co == 0 &&
-        (n_calls == 1 || !mmq_ || all_cached() || all < opt_.stage_ahead || !(reads_by_layer() || groups))) {
+        (n_calls == 1 || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
+         (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -20816,6 +23039,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } reset_call_guard(*this);
     lock_settle();
     settle_swaps();
+#if defined(STRATA_GPU_METAL)
+    InReadGuard layer_major_guard(layer_major_read_);
+#endif
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
@@ -20824,8 +23050,25 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool host = n_packs > 2;
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
         alloc_h_res(all, r_bytes);
+#if defined(STRATA_GPU_METAL)
+    // A pinned residual buffer can be read and written directly by every layer on UMA.
+    float* const d_h_res = host && (metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned
+        ? static_cast<float*>(gpu::metal_host_ptr(h_res_buf_.ptr, size_t(all) * r_bytes)) : nullptr;
+#else
+    float* const d_h_res = nullptr;
+#endif
+    const bool uma_res = d_h_res != nullptr;
+#if defined(STRATA_GPU_METAL)
+    const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
+    const bool agg_read_ok =
+        opt_.moe_agg && supports_moe_agg() && mmq_ && mq_ != nullptr && !opt_.dump && !split_ && !block_pass_ &&
+        n_co == 0 && all_single_pack && n_packs >= 2 && all >= kStageRows && (!host || uma_res) &&
+        mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+#endif
     const auto home = [&](int p) { return h_res_buf_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
-    const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
+    const auto half = [&](int p) {
+        return uma_res ? d_h_res + (size_t) packs_[(size_t) p].at * r_row : r0 + (size_t) (host ? p % 2 : p) * part;
+    };
     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
     const auto fetch = [&](int p) {
         ck(cudaMemcpyAsync(half(p), home(p), (size_t) packs_[(size_t) p].m * r_bytes, cudaMemcpyHostToDevice,
@@ -20851,7 +23094,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         sync_st("embed");   // h_r_ is filled again
     }
     if (bound_ != lead) hold(lead);
-    if (host) {
+    if (uma_res) {
+        std::atomic_thread_fence(std::memory_order_release);
+    } else if (host) {
         fetch(0);
         fetch(1);
     }
@@ -20884,13 +23129,26 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     } next_off{*this};
+    struct MorePacksOff {
+        bool& flag;
+        ~MorePacksOff() { flag = false; }
+    } more_packs_off{prefill_more_packs_};
+#if defined(STRATA_GPU_METAL)
+    struct DqCacheReadGuard {
+        bool active;
+        void* stream;
+        ~DqCacheReadGuard() {
+            if (active) dq_cache_end_read(stream);
+        }
+    } dq_cache_read_guard{n_packs >= 2, st_};
+#endif
     try {
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
-                if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+                if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                 sync_st("read");
                 shared_ahead_ = false;
@@ -20899,6 +23157,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = pos0;
                 return false;
             }
+#if defined(STRATA_GPU_METAL)
+            if (n_packs >= 2) {
+                if (il < n_layer_) {
+                    dq_cache_begin_layer(st_);
+                    metal_dq_cache_used_ = true;
+                } else {
+                    dq_cache_pause(st_);
+                }
+            }
+#endif
             if (k == 0 && il < n_layer_ && cross_layer_prefetch)
                 prefetch_layer_cold_experts(il);
 #if defined(STRATA_GPU_METAL)
@@ -20912,13 +23180,188 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     }
                 }
             }
+            if (agg_read_ok && il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].mmq) {
+                Layer& L = layers_[(size_t) il];
+                if (cross_layer_prefetch && layer_next_moe >= 0) {
+                    prefetch_layer_cold_experts(layer_next_moe);
+                }
+                const int tail_floats = agg_tail_state_floats();
+                float* const fo0 = fo_;
+                float* const rl0 = rl_;
+                struct AggPtrGuard {
+                    float*& fo;
+                    float*& rl;
+                    float* saved_fo;
+                    float* saved_rl;
+                    ~AggPtrGuard() {
+                        fo = saved_fo;
+                        rl = saved_rl;
+                    }
+                } agg_ptr_guard{fo_, rl_, fo0, rl0};
+                for (int w_p0 = 0; w_p0 < n_packs;) {
+                    int w_p1 = w_p0;
+                    int win_tokens = 0;
+                    while (w_p1 < n_packs &&
+                           (w_p1 == w_p0 || win_tokens + packs_[(size_t) w_p1].m <= agg_max_window())) {
+                        win_tokens += packs_[(size_t) w_p1].m;
+                        ++w_p1;
+                    }
+                    if (w_p1 - w_p0 < 2 || win_tokens < moe_stage_min_rows()) {
+                        for (int p = w_p0; p < w_p1; ++p) {
+                            const Pack& pk = packs_[(size_t) p];
+                            const Call& call = calls_[(size_t) pk.first];
+                            if (call.seq != bound_) hold(call.seq);
+                            r_ = half(p);
+                            pos_ = call.pos;
+                            tok_ = call.tok;
+                            read_next_moe_il_ = (p == n_packs - 1) ? layer_next_moe : -1;
+                            layer(il, call.m);
+                            read_next_moe_il_ = -1;
+                            if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                                uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                                const int64_t pos = pos_ + call.m;
+                                save_layer(il, pos, to);
+                                if (k == turns - 1) {
+                                    for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+                                    save_last(to);
+                                }
+                            }
+                        }
+                        w_p0 = w_p1;
+                        continue;
+                    }
+                    if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+                        // A long prefill can fault in many GiB before it returns to the server's pressure poll.
+                        // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
+                        const size_t layer_bytes = saturating_mul_sz(
+                            (size_t) std::min(n_expert_, win_tokens * n_used_), L.gu2() + L.d_bytes);
+                        trim_soft_budget(saturating_add_sz(host_min_free_bytes_, layer_bytes));
+                    }
+                    ensure_agg_buffers(win_tokens, tail_floats);
+                    if (w_p0 > 0) dq_cache_resume(st_);
+                    const int win_at0 = packs_[(size_t) w_p0].at;
+                    // Pre-Phase-A async cold-expert staging kickoff to overlap behind Phase A.
+                    {
+                        int ring_n = 0;
+                        const bool ahead = moe_rows_ahead(win_tokens);
+                        const bool metal_ring = stage_ring_enabled() && ring_plan_for(L, &ring_n) && stage_ &&
+                                                gpu::host_view(stage_) != nullptr;
+                        if (ahead && metal_ring) {
+                            plan_ahead(L, il);
+                            const int n_ahead = (int) L.ahead.size();
+                            if (n_ahead > 0) {
+                                const int m_chunk[2] = {std::min(ring_n, n_ahead),
+                                                        std::max(0, std::min(ring_n, n_ahead - ring_n))};
+                                const int32_t* p_chunk[2] = {L.ahead.data(), L.ahead.data() + m_chunk[0]};
+                                bool chunk_present[2] = {false, false};
+                                bool slot_used[2] = {mstage_half_[0].il == il, mstage_half_[1].il == il};
+                                for (int c = 0; c < 2; ++c) {
+                                    if (m_chunk[c] <= 0) continue;
+                                    for (int s = 0; s < 2; ++s) {
+                                        if (mstage_half_[s].matches(il, p_chunk[c], m_chunk[c])) {
+                                            chunk_present[c] = true;
+                                            slot_used[s] = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                bool submitted = false;
+                                for (int c = 0; c < 2; ++c) {
+                                    if (m_chunk[c] <= 0 || chunk_present[c]) continue;
+                                    const int dst_slot = !slot_used[0] ? 0 : (!slot_used[1] ? 1 : -1);
+                                    if (dst_slot < 0) break;
+                                    if (!submitted) {
+                                        ck(gpu::metal::submit(cs(st_)), "expert staging");
+                                        submitted = true;
+                                    }
+                                    metal_stage_launch(L, il, p_chunk[c], m_chunk[c], (unsigned) dst_slot);
+                                    slot_used[dst_slot] = true;
+                                }
+                            }
+                        }
+                    }
+                    // Phase A: per-pack layer_head + state mark + tail state save + FP16 quantize + router + moe_shared
+                    for (int p = w_p0; p < w_p1; ++p) {
+                        const Pack& pk = packs_[(size_t) p];
+                        const Call& call = calls_[(size_t) pk.first];
+                        const int local_at = pk.at - win_at0;
+                        if (call.seq != bound_) hold(call.seq);
+                        r_ = half(p);
+                        pos_ = call.pos;
+                        tok_ = call.tok;
+                        uint8_t* const pack_xq = agg_d_xq_ + (size_t) local_at * (size_t) n_embd_ * 2;
+                        {
+                            InReadGuard head_guard(agg_layer_head_);
+                            layer_head(L, il, call.m);
+                        }
+                        if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                            uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                            save_layer(il, pos_ + call.m, to);
+                        }
+                        if (tail_floats > 0) {
+                            float* const tail_src = agg_tail_state_ptr();
+                            if (!tail_src) throw std::logic_error("moe_agg: null agg_tail_state_ptr");
+                            ck(cudaMemcpyAsync(agg_tail_ + (size_t) local_at * (size_t) tail_floats, tail_src,
+                                               (size_t) call.m * (size_t) tail_floats * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, cs(st_)),
+                               "moe_agg tail save");
+                        }
+                        Mmq::quantize(xn_, nullptr, pack_xq, (int) L.gu_type, n_embd_, n_embd_, call.m, st_);
+                        rl_ = agg_d_rl_ + (size_t) local_at * (size_t) n_expert_;
+                        router_scores(L, call.m);
+                        rl_ = rl0;
+                        fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+                        moe_shared(L, il, call.m);
+                        fo_ = fo0;
+                    }
+                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    ck(gpu::metal::submit(cs(st_)), "moe_agg phase A");
+                    // Phase B: whole-window token-aggregated streaming MoE (pause dense DqCache so MoE uses dq_store)
+                    dq_cache_pause(st_);
+                    tok_ = tokens ? tokens + win_at0 : nullptr;
+                    const int next_moe_il_for_window = (w_p1 == n_packs) ? layer_next_moe : -1;
+                    moe_rows_agg(L, il, win_tokens, next_moe_il_for_window);
+                    // Phase C: restore each pack's tail state and finish its residual update.
+                    for (int p = w_p0; p < w_p1; ++p) {
+                        const Pack& pk = packs_[(size_t) p];
+                        const Call& call = calls_[(size_t) pk.first];
+                        const int local_at = pk.at - win_at0;
+                        if (call.seq != bound_) hold(call.seq);
+                        r_ = half(p);
+                        pos_ = call.pos;
+                        tok_ = call.tok;
+                        fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+                        if (tail_floats > 0) {
+                            float* const tail_dst = agg_tail_state_ptr();
+                            ck(cudaMemcpyAsync(tail_dst, agg_tail_ + (size_t) local_at * (size_t) tail_floats,
+                                               (size_t) call.m * (size_t) tail_floats * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, cs(st_)),
+                               "moe_agg tail restore");
+                        }
+                        layer_tail(L, il, call.m);
+                        fo_ = fo0;
+                        if (k == turns - 1) {
+                            if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                                uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                                const int64_t pos = pos_ + call.m;
+                                for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+                                save_last(to);
+                            }
+                        }
+                    }
+                    w_p0 = w_p1;
+                }
+                continue;
+            }
 #endif
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
-                if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
+                if (host && !uma_res) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
                     ring_last_call_ = p == n_packs - 1;   // (STRATA_POLY_STAGE_NEXT: the layer's last call)
+                    prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
                     layer_pack(il, pk, half(p));
+                    prefill_more_packs_ = false;
                     ring_last_call_ = false;
                 } else {
                     for (int c = pk.first; c < pk.first + pk.n; ++c) {
@@ -20932,7 +23375,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
 #endif
+                            prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
                             layer(il, call.m);
+                            prefill_more_packs_ = false;
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = -1;
 #endif
@@ -20946,7 +23391,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             } else {
                                 output_rows(0, call.m, hn_ + n_embd_);
                             }
+                            prefill_more_packs_ =
+                                (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
+                            if (uma_res) r_ = r0;
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
+                            prefill_more_packs_ = false;
                             ++read_draft_calls_;
                         }
                     }
@@ -20971,7 +23420,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with
                 // this half at the next turn.  After the last turn the next card reads them.
                 const bool last = k == turns - 1, out = last && next_;
-                if (!host || (last && p + 2 >= n_packs && !out)) continue;
+                if (!host || uma_res || (last && p + 2 >= n_packs && !out)) continue;
                 ck(cudaEventRecord((cudaEvent_t) ev_out_[p % 2], cs(st_)), "read");
                 ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_out_[p % 2], 0), "read");
                 if (!last || out)
@@ -20981,7 +23430,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
         }
-        if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+        if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
         sync_st("read");
         for (int m = 0; m < n_marks; ++m)
@@ -20995,7 +23444,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             sync_st("the next card");
         }
     } catch (...) {
-        if (host) cudaStreamSynchronize(cs(rs_));
+        if (host && !uma_res) cudaStreamSynchronize(cs(rs_));
+#if defined(STRATA_GPU_METAL)
+        if (uma_res || agg_read_ok) cudaStreamSynchronize(cs(st_));
+#else
+        if (uma_res) cudaStreamSynchronize(cs(st_));
+#endif
         shared_ahead_ = false;
         try {
             rebind.now(false);
@@ -21257,19 +23711,26 @@ unsigned Engine::snap_tokens(int t) const {
 void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     full_graph_synced_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
+    const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
     if (t < 1 || t > opt_.window) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw std::logic_error("a window takes 1 to max_window() tokens");
     }
     if (!step_seqs_.empty()) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
     }
     OnCard here(device_, split_);
     end_read();
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree)) return;
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits)) return;
     full_graph_synced_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
     const bool timed = t > 1 && !card_routes() && !bell_on(t);
@@ -21305,7 +23766,10 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
         run(tokens, t);
     } catch (...) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         windowed_ = false;
         ro_verify_ = false;
         tree_verify_ = false;
@@ -21329,8 +23793,15 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         next_->window(tokens, t);
         return;
     }
+#if defined(STRATA_GPU_METAL)
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+#else
+    // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
+    // only Metal's fused draft commits taps itself.
+    on_trunk_done(pos_, t);
+#endif
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
@@ -21340,7 +23811,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    if (picks && try_bitplane_picks(h, t, d_picks_)) {
+    if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
 #if defined(STRATA_GPU_METAL)
         if (!(metal_zero_blit_picks() && gpu::host_view(d_picks_)))
 #endif
@@ -21358,7 +23829,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-        } else {
+        } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         }
@@ -21496,7 +23967,7 @@ int Engine::max_burst_window() const {
 }
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
-                          const std::function<bool(int off, int count)>& on_slice) {
+                          const std::function<bool(int off, int count)>& on_slice, bool keep_logits) {
     full_graph_synced_ = false;
     clear_fused_draft();
     const int cap = max_burst_window();
@@ -21549,10 +24020,11 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     output_rows(0, t, h);
 
     const bool use_picks = picks && d_picks_ != nullptr;
-    if (use_picks && t <= std::min(d_picks_rows_, 16) && try_bitplane_picks(h, t, d_picks_)) {
+    if (use_picks && !keep_logits && t <= std::min(d_picks_rows_, 16) && try_bitplane_picks(h, t, d_picks_)) {
         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
            "burst logits");
         picks_ = true;
+        picks_has_logits_ = false;
         sync_st("burst slice");
         if (on_slice) (void) on_slice(0, t);
         return;
@@ -21560,7 +24032,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
-        if (use_picks && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {
+        if (use_picks && !keep_logits && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "burst logits");
         } else {
@@ -21570,13 +24042,14 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                 likeliest_rows(wlogits_, n_vocab_, m, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
-            } else {
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
             }
         }
         picks_ = use_picks;
+        picks_has_logits_ = use_picks && keep_logits;
         sync_st("burst slice");
         if (on_slice && !on_slice(off, m)) break;
     }

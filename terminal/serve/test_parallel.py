@@ -1747,7 +1747,7 @@ class StrataPinWithBatch(FakeEngineCase):
 
 
 class MaxActiveDecodeParsing(unittest.TestCase):
-    """P0-a (WHI-1366): CLI / config / env parsing for --max-active-decode and --decode-quantum."""
+    """P0-a: CLI / config / env parsing for --max-active-decode and --decode-quantum."""
 
     def test_parse_max_active_decode(self):
         p = server.parse_max_active_decode
@@ -1790,7 +1790,7 @@ class MaxActiveDecodeParsing(unittest.TestCase):
 
 
 class MaxActiveDecode(FakeEngineCase):
-    """P0-a (WHI-1366): decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
+    """P0-a: decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
 
     def start_capped(self, slots=4, max_active=2, quantum=0, more=()):
         self.start(slots, reuse=True, more=("--log-steps", *more))
@@ -1975,25 +1975,24 @@ class MaxActiveDecode(FakeEngineCase):
         p_long = list(b"hold LONGREPLY " + b"x" * 32)
         p_wait = list(b"wait LONGREPLY " + b"y" * 32)
         res = {}
+        c1 = threading.Event()
+        t1_started = threading.Event()
+        c1._strata_queue_started = t1_started.set
         c2 = threading.Event()
-        # Hold ctl briefly so both requests enter batched mode (neither takes solo GEN shortcut).
+        # Start t1 first and wait until it owns ctl and has sent GEN, then start t2 so t1 always promotes
+        # and takes the single max_active=1 decode permit while t2 waits in decode_waiters and expires.
         t1 = threading.Thread(target=lambda: res.__setitem__(
-            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, threading.Event()) if t is not None]))
+            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, c1) if t is not None]))
         def run_c2():
             try:
                 res["2"] = ("ok", [t for t in self.engine.generate_batched(p_wait, 64, {}, c2) if t is not None])
             except Exception as e:
                 res["2"] = ("err", e)
         t2 = threading.Thread(target=run_c2)
-        with self.engine.ctl:
-            t1.start()
-            deadline = time.monotonic() + 5.0
-            while self.engine.waiting < 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            c2._strata_queue_deadline = time.monotonic() + 0.25
-            t2.start()
-            while self.engine.waiting < 2 and time.monotonic() < deadline:
-                time.sleep(0.01)
+        t1.start()
+        self.assertTrue(t1_started.wait(10.0), "t1 did not start")
+        c2._strata_queue_deadline = time.monotonic() + 0.25
+        t2.start()
         t1.join(30); t2.join(30)
         self.assertEqual(res["2"][0], "err", res)
         self.assertIsInstance(res["2"][1], server.QueueWaitExpired)

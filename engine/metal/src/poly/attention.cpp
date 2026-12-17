@@ -37,9 +37,10 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
         const uint64_t elems=uint64_t(dim)*heads*rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
     }
-    const size_t row_floats=stride?size_t(stride):size_t(heads)*size_t(dim);
-    const size_t x_b=rows>1?4ULL*((size_t(rows-1)*row_floats)+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
-    const size_t y_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const size_t n_heads=size_t(rows)*size_t(heads);
+    const size_t head_stride=stride?size_t(stride):size_t(dim);
+    const size_t x_b=n_heads>0?4ULL*((n_heads-1)*head_stride+size_t(dim)):0ULL;
+    const size_t y_b=4ULL*n_heads*size_t(dim);
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,at?16ULL*size_t(rows):0};
@@ -55,9 +56,10 @@ void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int d
         const uint64_t elems=uint64_t(dim)*heads*rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
     }
-    const size_t row_floats=stride?size_t(stride):size_t(heads)*size_t(dim);
-    const size_t x_b=rows>1?4ULL*((size_t(rows-1)*row_floats)+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
-    const size_t y_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const size_t n_heads=size_t(rows)*size_t(heads);
+    const size_t head_stride=stride?size_t(stride):size_t(dim);
+    const size_t x_b=n_heads>0?4ULL*((n_heads-1)*head_stride+size_t(dim)):0ULL;
+    const size_t y_b=4ULL*n_heads*size_t(dim);
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,turns?16ULL*size_t(rows):0};
@@ -213,7 +215,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return !(e && std::string(e)=="0");
     }();
     const int per=heads/kv;
-    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && !ml_out && flash256_mma);
+    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;a.p[10]=ml_out;
@@ -235,7 +237,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         const int qt=8/per;
         const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";
         metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
-                               128u,{a.p,9,true,nullptr,mf,sf});
+                               128u,{a.p,11,true,nullptr,mf,sf});
         return;
     }
     const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;

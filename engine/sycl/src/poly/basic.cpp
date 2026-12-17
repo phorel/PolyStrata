@@ -4,6 +4,7 @@
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
 #include "dev.hpp"
+#include "q4_split_view.hpp"
 
 #include "strata/poly/kernels.hpp"
 
@@ -123,10 +124,77 @@ bool gemv_sg(const W* w1, const W* w2, const float* x, float* y1, float* y2, int
     }
 }
 
+// gemv_sg_nw() for R tokens of a window at once, each weight read once for them: token t's sums are gemv_sg_nw()'s
+// (lane l keeps thread 32 v + l's sum in acc[t][v], then the warp_sum()s added v = 0 first), so gemv()'s bits, as
+// gemv_rows() gives them, without its work-group of up to 1,024 items, local memory and barriers a token.  Work-groups'
+// second index: the window's tokens R at a time.  STRATA_SYCL_GEMV_SG=0 runs gemv_rows().
+template <class W, int NW, int R>
+void gemv_sg_rows_nw(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    const size_t items = size_t((n_out + kSgOuts - 1) / kSgOuts) * kSgOuts * WARP;
+    const unsigned tgroups = unsigned((rows + R - 1) / R);
+    q(stream).parallel_for(sycl::nd_range<2>(sycl::range<2>(tgroups, items), sycl::range<2>(1, kSgOuts * WARP)),
+                           [=](sycl::nd_item<2> it) STRATA_SG32 {
+        const auto sg = it.get_sub_group();
+        const int o = int(it.get_group(1)) * kSgOuts + int(sg.get_group_linear_id());
+        if (o >= n_out) return;
+        const int lane = int(sg.get_local_linear_id());
+        const int tok0 = int(it.get_group(0)) * R, nr = sycl::min(R, rows - tok0);
+        const W* wr = w + size_t(o) * n_in;
+        const size_t x_tok = size_t(n_out / rows_per_x) * n_in;
+        const float* x0 = x + (size_t(tok0) * size_t(n_out / rows_per_x) + size_t(o / rows_per_x)) * n_in;
+        constexpr int T = NW * WARP;
+        float acc[R][NW];
+#pragma unroll
+        for (int t = 0; t < R; ++t)
+#pragma unroll
+            for (int v = 0; v < NW; ++v) acc[t][v] = 0.0f;
+        for (int base = 0; base < n_in; base += T)
+#pragma unroll
+            for (int v = 0; v < NW; ++v) {
+                const int i = base + v * WARP + lane;
+                if (i < n_in) {
+                    const float wv = ldw(wr, i);
+#pragma unroll
+                    for (int t = 0; t < R; ++t)
+                        if (t < nr) acc[t][v] += wv * x0[size_t(t) * x_tok + i];
+                }
+            }
+#pragma unroll
+        for (int t = 0; t < R; ++t)
+            if (t < nr) {
+                float s = 0.0f;
+#pragma unroll
+                for (int v = 0; v < NW; ++v) s += warp_sum(acc[t][v]);
+                if (lane == 0) y[size_t(tok0 + t) * n_out + o] = s;
+            }
+    });
+}
+template <class W>
+bool gemv_sg_rows(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    if (n_out <= 0 || n_in <= 0 || !gemv_sg_on()) return false;
+    switch (n_in >= 128 ? sum_threads(n_in) : 32) {
+        case 32: gemv_sg_rows_nw<W, 1, 4>(w, x, y, n_in, n_out, rows_per_x, rows, stream); return true;
+        case 128: gemv_sg_rows_nw<W, 4, 4>(w, x, y, n_in, n_out, rows_per_x, rows, stream); return true;
+        case 256: gemv_sg_rows_nw<W, 8, 4>(w, x, y, n_in, n_out, rows_per_x, rows, stream); return true;
+        case 512: gemv_sg_rows_nw<W, 16, 4>(w, x, y, n_in, n_out, rows_per_x, rows, stream); return true;
+        case 1024: gemv_sg_rows_nw<W, 32, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream); return true;
+        default: return false;
+    }
+}
+
 template <class W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
-    if (rows > 1) return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
-    if (rows == 1 && gemv_sg(w, (const W*) nullptr, x, y, (float*) nullptr, n_in, n_out, 0, rows_per_x, 1, stream))
+    // Which way, by the outputs (all give gemv()'s bits).  On an Arc B390, weights from DRAM: a sub-group an output reads
+    // a wide matrix faster (2048 x 8192 BF16: one token 459 -> 327 us, two 645 -> 433), but leaves few outputs to few
+    // sub-groups (2048 x 1: 4.0 -> 19.5 us; 2048 x 128 BF16: 11.2 -> 13.7) and, a window's tokens 4 a work-group, loses
+    // to gemv_rows() below 2048 outputs (2048 x 512 BF16, 2 tokens: 47.5 against 50.9 us).
+    static const bool pick = [] { const char* e = std::getenv("STRATA_SYCL_GEMV_PICK"); return !(e && e[0] == '0'); }();
+    if (rows > 1) {
+        if (pick && n_out >= 2048 && gemv_sg_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream)) return;
+        return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+    }
+    if (rows == 1 && (n_out >= 256 || !pick) &&
+        gemv_sg(w, (const W*) nullptr, x, y, (float*) nullptr, n_in, n_out, 0, rows_per_x, 1, stream))
         return;
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
     with_local(stream, grid(n_out, rows, 1, threads), 32, [=](sycl::nd_item<3> it, float* part) {
@@ -432,6 +500,8 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("conv4_silu: F32 snapshots only on SYCL");
     float* snap = static_cast<float*>(snap_v);
     if (rows <= 0) return;
+    size_t pitch;   // a prompt's rows may lie in q4_split_2d()'s source (q4_split_view.hpp)
+    const float* xs = q4_split_view(x, size_t(channels), &pitch);
     q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
         const int c = (int) id[0];
         const float* wc = w + 4 * size_t(c);
@@ -439,7 +509,7 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
         float s0 = st[0], s1 = st[1], s2 = st[2];
         for (int row = 0; row < rows; ++row) {
             const size_t at = size_t(row) * channels + c;
-            const float v = x[at];
+            const float v = xs[size_t(row) * pitch + c];
             const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
             s0 = s1;
             s1 = s2;

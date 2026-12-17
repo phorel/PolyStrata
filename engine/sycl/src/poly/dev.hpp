@@ -59,6 +59,45 @@ inline float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += shfl_xor(x, o);
     return x;
 }
+// warp_sum() of P values (P a power of two up to 32) at once, each the bits its own warp_sum() call gives: a reduce-scatter whose
+// additions are warp_sum()'s own (at each of the first log2(P) levels a lane keeps half of the values and adds its
+// partner's share of them, own + partner as warp_sum() does), then warp_sum()'s remaining levels.  P - 1 + 5 - log2(P)
+// exchanges instead of 5 P.  On return `col` is the value the lane holds; the lanes with (lane & (WARP / P - 1)) == 0
+// hold every value once (P = 32: lane k holds value k).
+template <int P> inline float warp_sums(const float* v0, int lane, int& col) {
+    float v[P];
+#pragma unroll
+    for (int k = 0; k < P; ++k) v[k] = v0[k];
+    col = 0;
+    int o = WARP / 2;
+#pragma unroll
+    for (int half = P / 2; half >= 1; half /= 2, o >>= 1) {
+        const bool up = (lane & o) != 0;
+#pragma unroll
+        for (int k = 0; k < half; ++k) {
+            const float keep = up ? v[half + k] : v[k], send = up ? v[k] : v[half + k];
+            v[k] = keep + shfl_xor(send, o);
+        }
+        col += up ? half : 0;
+    }
+    float x = v[0];
+#pragma unroll
+    for (; o > 0; o >>= 1) x += shfl_xor(x, o);
+    return x;
+}
+// The first `cols` (1..8) of acc[] summed over the sub-group, store(j, sum) called once a column (warp_sum()'s bits).
+template <int N, class S> inline void warp_sums_store(const float (&acc)[N], int cols, S store) {
+    static_assert(N == 8, "warp_sums_store takes the 8 columns of a mmvq accumulator");
+    const int lane = (int) sycl::ext::oneapi::this_work_item::get_sub_group().get_local_linear_id();
+    int col = 0;
+    float s;
+    int mask;
+    if (cols <= 1) { s = warp_sums<1>(acc, lane, col); mask = WARP - 1; }
+    else if (cols <= 2) { s = warp_sums<2>(acc, lane, col); mask = WARP / 2 - 1; }
+    else if (cols <= 4) { s = warp_sums<4>(acc, lane, col); mask = WARP / 4 - 1; }
+    else { s = warp_sums<8>(acc, lane, col); mask = WARP / 8 - 1; }
+    if ((lane & mask) == 0 && col < cols) store(col, s);
+}
 inline float warp_max(float x) {
 #pragma unroll
     for (int o = WARP / 2; o > 0; o >>= 1) x = sycl::fmax(x, shfl_xor(x, o));

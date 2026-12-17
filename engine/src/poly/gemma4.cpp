@@ -102,7 +102,7 @@ void Gemma4::load_geometry() {
     clamp_exp_.assign((size_t) n_layer_, INFINITY);
     clamp_shexp_ = clamp_exp_;
 
-    if (other) {
+    if (other && opt_.draft) {
         dg_ = std::move(other);
         load_draft_shape();
         block_ = dg_.get();   // the file its tensors are read from (home())
@@ -162,6 +162,7 @@ void Gemma4::load_draft_shape() {
 
 // Twice, like the model's weights: the first time adds up the arena.
 void Gemma4::load_drafter() {
+    if (!opt_.draft || !dg_) return;
     const Shards& g = *dg_;
     auto up = [&](const std::string& name, int64_t a, int64_t b, Want w) { return upload(g.find(name), name, a, b, w); };
     d_pre_ = up("nextn.pre_projection.weight", 2 * n_embd_, d_embd_, kAnyMat);
@@ -567,10 +568,26 @@ size_t Gemma4::extra_bytes() const {
     return b;
 }
 
-// A window layer's rows, behind the recurrent state (which this architecture has none of) and the window layers
-// before it.
+// A window layer's rows, behind the recurrent state (which this architecture has none of, but state_n_ counts the
+// draft model's input row when one is loaded) and the window layers before it.
 void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
     if (!blocks_[(size_t) il].swa) return;
+    save_ring(il, pos, dst + state_n_ * sizeof(float));
+}
+
+// The window layers' rows alone, as load_extra() reads them back: what burst_window() saves before a burst and puts
+// back when not all of its guesses were right.  The engine's default saves nothing, and the rings were put back as
+// zeros.  Gemma 4 has no read-only verify (ro_verify_active() is false), so every burst saves and puts back, with or
+// without a draft model.
+void Gemma4::save_extra_only(uint8_t* dst) {
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (blocks_[(size_t) il].swa) save_ring(il, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+// Window layer il's rows at its place among the window layers' rows, which start at `rings`.
+void Gemma4::save_ring(int il, int64_t pos, uint8_t* rings) {
+    uint8_t* dst = rings;
     const auto whole = [&](const Block& B) {
         const size_t codes = (size_t) B.n_kv * B.dim;
         const size_t delta = int8() ? (size_t) B.n_kv * (B.dim / kQ8_0Values) * sizeof(uint16_t) : 0;
@@ -578,7 +595,6 @@ void Gemma4::save_layer(int il, int64_t pos, uint8_t* dst) {
         if (int8k()) return codes + delta + codes * sizeof(uint16_t);
         return 2 * (codes + delta);
     };
-    dst += state_n_ * sizeof(float);
     for (int j = 0; j < il; ++j)
         if (blocks_[(size_t) j].swa) dst += (size_t) keep_ * whole(blocks_[(size_t) j]);
     const Block& B = blocks_[(size_t) il];

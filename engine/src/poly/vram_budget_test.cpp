@@ -814,6 +814,179 @@ void test_kv_growth_fallback_low_vram_742() {
     CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
 }
 
+void test_max_vram_disabled_identical_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 1024 * MiB;
+    cfg.grow_reserve_bytes = 1024 * MiB;
+    cfg.max_vram_bytes = 0;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 4096 * MiB;
+    snap.engine_used_bytes = 8192 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.can_cover_need);
+    CHECK(grow.grow_budget_bytes == 2944 * MiB);
+
+    snap.extra_need_bytes = 3500 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!shrink.can_cover_need);
+    CHECK(shrink.shrink_target_bytes == 428 * MiB);
+
+    snap.extra_need_bytes = 0;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 256 * MiB) == 2816 * MiB);
+}
+
+void test_max_vram_tighter_than_reserve_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 1024 * MiB;
+    cfg.grow_reserve_bytes = 1024 * MiB;
+    cfg.max_vram_bytes = 6144 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 6000 * MiB;
+    snap.engine_used_bytes = 5600 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.can_cover_need);
+    CHECK(grow.grow_budget_bytes == 416 * MiB);
+
+    snap.engine_used_bytes = 6400 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!shrink.can_cover_need);
+    CHECK(shrink.shrink_target_bytes == 256 * MiB);
+}
+
+void test_reserve_tighter_than_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 2048 * MiB;
+    cfg.grow_reserve_bytes = 2048 * MiB;
+    cfg.max_vram_bytes = 10240 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 2500 * MiB;
+    snap.engine_used_bytes = 4096 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.grow_budget_bytes == 324 * MiB);
+
+    snap.extra_need_bytes = 1000 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(shrink.shrink_target_bytes == 548 * MiB);
+}
+
+void test_mandatory_footprint_exceeds_max_vram_758() {
+    const MaxVramCacheCapResult over = clamp_cache_budget_to_max_vram(
+        3072 * MiB, 4096 * MiB, 3800 * MiB, 700 * MiB, 0);
+    CHECK(over.capped_cache_bytes == 0);
+    CHECK(over.mandatory_bytes == 4500 * MiB);
+    CHECK(over.clamped);
+    CHECK(over.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult exact = clamp_cache_budget_to_max_vram(
+        1024 * MiB, 4096 * MiB, 3096 * MiB, 1000 * MiB, 0);
+    CHECK(exact.capped_cache_bytes == 0);
+    CHECK(exact.clamped);
+    CHECK(!exact.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult sat = clamp_cache_budget_to_max_vram(
+        1024 * MiB, 8192 * MiB, std::numeric_limits<uint64_t>::max() - 100, 1000 * MiB, 0);
+    CHECK(sat.capped_cache_bytes == 0);
+    CHECK(sat.mandatory_bytes == std::numeric_limits<uint64_t>::max());
+    CHECK(sat.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult pooled = clamp_cache_budget_to_max_vram(
+        2048 * MiB, 8192 * MiB, 8192 * MiB, 500 * MiB, 2692 * MiB);
+    CHECK(pooled.capped_cache_bytes == 2048 * MiB);
+    CHECK(!pooled.clamped);
+    CHECK(!pooled.mandatory_exceeds_cap);
+}
+
+void test_dynamic_kv_growth_and_vpool_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 512 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    cfg.max_vram_bytes = 8192 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 4096 * MiB;
+    snap.engine_used_bytes = 8000 * MiB;
+    snap.extra_need_bytes = 320 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, snap);
+    CHECK(d1.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d1.can_cover_need);
+    CHECK(d1.shrink_target_bytes == 128 * MiB);
+    CHECK(d1.vpool_release_bytes == 0);
+
+    VramBudgetSnapshot pool_snap{};
+    pool_snap.cuda_free_bytes = 4096 * MiB;
+    pool_snap.engine_used_bytes = 8192 * MiB;
+    pool_snap.vpool_bytes = 512 * MiB;
+    pool_snap.extra_need_bytes = 256 * MiB;
+    pool_snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, pool_snap);
+    CHECK(d2.can_cover_need);
+    CHECK(d2.action == VramPressureAction::GrowCache);
+    CHECK(d2.grow_budget_bytes == 384 * MiB);
+
+    pool_snap.extra_need_bytes = 600 * MiB;
+    const VramPressureDecision d3 = evaluate_vram_budget(cfg, pool_snap);
+    CHECK(d3.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d3.can_cover_need);
+    CHECK(d3.shrink_target_bytes == 88 * MiB);
+    CHECK(d3.vpool_release_bytes == 0);
+}
+
+void test_reclaimable_cache_headroom_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 512 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    cfg.max_vram_bytes = 6144 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 6000 * MiB;
+    snap.engine_used_bytes = 5500 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 516 * MiB);
+
+    snap.engine_used_bytes = 7000 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 0);
+
+    snap.engine_used_bytes = 2000 * MiB;
+    snap.cuda_free_bytes = 900 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 260 * MiB);
+}
+
+void test_parse_max_vram_mib_strict_758() {
+    int out = -1;
+    CHECK(parse_max_vram_mib("0", out) && out == 0);
+    CHECK(parse_max_vram_mib("8192", out) && out == 8192);
+    CHECK(max_vram_mib_to_bytes(8192) == 8192 * MiB);
+    CHECK(max_vram_mib_to_bytes(0) == 0);
+    CHECK(max_vram_mib_to_bytes(-1) == 0);
+
+    CHECK(!parse_max_vram_mib(nullptr, out));
+    CHECK(!parse_max_vram_mib("", out));
+    CHECK(!parse_max_vram_mib("-1", out));
+    CHECK(!parse_max_vram_mib("-8192", out));
+    CHECK(!parse_max_vram_mib("+8192", out));
+    CHECK(!parse_max_vram_mib(" 8192", out));
+    CHECK(!parse_max_vram_mib("8192mib", out));
+    CHECK(!parse_max_vram_mib("abc", out));
+    CHECK(!parse_max_vram_mib("99999999999999999999999", out));
+}
+
 }  // namespace
 
 int main() {
@@ -835,6 +1008,13 @@ int main() {
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
     test_kv_growth_fallback_low_vram_742();
+    test_max_vram_disabled_identical_758();
+    test_max_vram_tighter_than_reserve_758();
+    test_reserve_tighter_than_max_vram_758();
+    test_mandatory_footprint_exceeds_max_vram_758();
+    test_dynamic_kv_growth_and_vpool_max_vram_758();
+    test_reclaimable_cache_headroom_max_vram_758();
+    test_parse_max_vram_mib_strict_758();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

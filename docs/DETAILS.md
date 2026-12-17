@@ -676,6 +676,18 @@ API request monitor (when enabled) show the recovery count and both scores for t
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- With `strata-poly --tokens`, use `--json-object` to generate a JSON object or `--json-schema @schema.json`
+  to constrain each token to a schema. You can also pass the schema as a string. For a model that starts in
+  thinking mode, `--grammar-trigger ID` starts the constraint after the end-of-thinking token. A token limit
+  can still cut the JSON short. The engine needs a GGUF vocabulary and a valid stop token.
+  Use `--no-grammar` or `STRATA_POLY_GRAMMAR=0` to disable XGrammar.
+- In the `strata-poly --serve` line protocol, `grammar=1` means the engine accepts `GCOMP`. Send
+  `GCOMP <id> <json_object|json_schema> <0|1> <byte_len>` followed by a newline and exactly that many payload
+  bytes (up to 512 KiB). Use length zero for `json_object`. The flag selects strict schema handling.
+  After `GCOMP_OK`, pass `grammar=<id>` to `GEN` or `BGEN`. Each request gets its own state.
+  In the Python server, `STRATA_CONSTRAINED_DECODING` (default `1`) enables engine-side XGrammar decoding when the
+  engine advertises `grammar=1` (`=0` falls back to prompt-and-validate), and `STRATA_TOOL_CALL_GRAMMAR` (default `1`)
+  enables token-triggered structural-tag grammar for Qwen XML tool calls when `grammar_tool=1` (`=0` disables it).
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained

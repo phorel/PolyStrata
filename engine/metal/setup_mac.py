@@ -206,11 +206,14 @@ def engine_current(poly: bool = False, *, engine: str | None = None) -> bool:
 
 def source_digest() -> str:
     """What the engine is built from: every source file's path, size and modification time (src/, include/, metal/,
-    third_party/ggml, third_party/strata-ggml).  A git pull, an unzipped update or a local edit changes it; nothing else does."""
+    third_party/ggml, third_party/strata-ggml, third_party/xgrammar).  A git pull, an unzipped update or a local edit
+    changes it; nothing else does."""
     h = hashlib.sha256()
-    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml"):
+    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml", "third_party/xgrammar"):
         for f in sorted((ROOT / d).rglob("*")):
-            if f.is_file() and f.suffix in (".cpp", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py"):
+            if f.is_file() and f.suffix in (
+                ".cpp", ".cc", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py",
+            ):
                 st = f.stat()
                 h.update(f"{f.relative_to(ROOT).as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
     return h.hexdigest()

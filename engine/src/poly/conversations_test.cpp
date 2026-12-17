@@ -8,14 +8,24 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
@@ -34,6 +44,20 @@ void check(bool ok, const char* what) {
 }
 
 uint64_t mix(uint64_t h, int32_t t) { return (h ^ (uint64_t) (uint32_t) t) * 0x9E3779B97F4A7C15ull + 0x7F4A7C15ull; }
+
+std::filesystem::path unique_test_temp_dir(const char* prefix) {
+    static std::atomic<uint64_t> seq{0};
+#ifdef _WIN32
+    const unsigned long long pid = static_cast<unsigned long long>(_getpid());
+#else
+    const unsigned long long pid = static_cast<unsigned long long>(getpid());
+#endif
+    const unsigned long long tick =
+        static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const unsigned long long n = ++seq;
+    return std::filesystem::temp_directory_path() /
+           (std::string(prefix) + "_" + std::to_string(pid) + "_" + std::to_string(tick) + "_" + std::to_string(n));
+}
 
 // The recurrent state is a hash of the tokens read.  A token leaves two rows, as the real engine's layers do: the
 // hash after it, and the token.
@@ -97,10 +121,12 @@ struct ChatT {
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
     int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t prefix = -1,
-                bool auto_capture = false) {
+                bool auto_capture = false, const std::vector<int64_t>& extra = {},
+                bool auto_capture_fork = false) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
         if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+        if (!extra.empty()) kept.extra_marks(extra);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -115,7 +141,7 @@ struct ChatT {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn, prefix, auto_capture);
+                return ask(ids, reply, turn, prefix, auto_capture, extra, auto_capture_fork);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -140,7 +166,20 @@ struct ChatT {
             ids.push_back(t);
         }
         check(e.holds(ids) && kept.seq() == ids, "the engine holds the prompt and the reply");
-        if (auto_capture && prefix > 0 && prefix < n) (void) kept.pin_auto_prefix(prefix);
+        int64_t pinned_deep = -1;
+        if (auto_capture && prefix > 0 && prefix < n &&
+            kept.pin_auto_prefix(prefix) == Conversations<E>::Restored::ok) {
+            pinned_deep = prefix;
+        }
+        if (auto_capture_fork) {
+            const int64_t fp = kept.active_fork_pos();
+            if (fp > 0 && fp < n && fp != prefix &&
+                kept.pin_auto_prefix(fp) == Conversations<E>::Restored::ok) {
+                pinned_deep = std::max(pinned_deep, fp);
+            }
+            const int64_t bp = kept.reused_branch_pos();
+            if (bp > 0 && bp < n && bp > pinned_deep) (void) kept.pin_auto_prefix(bp);
+        }
         kept.release();   // between requests, as the server does: what comes back is read from the file cache
         return from;
     }
@@ -743,8 +782,8 @@ namespace {
 
 std::string disk_test_dir(const char* tag) {
     namespace fs = std::filesystem;
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    fs::path p = fs::temp_directory_path() / ("poly_conv_disk_" + std::string(tag) + "_" + std::to_string(now));
+    const std::string prefix = "poly_conv_disk_" + std::string(tag);
+    const fs::path p = unique_test_temp_dir(prefix.c_str());
     std::error_code ec;
     fs::remove_all(p, ec);
     fs::create_directories(p, ec);
@@ -1640,7 +1679,7 @@ void conv_disk_spill_and_restore_cases() {
     };
     using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_conv_disk_spill_test";
+    const fs::path tmp = unique_test_temp_dir("strata_conv_disk_spill_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -1705,12 +1744,17 @@ void conv_disk_spill_and_restore_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * 4)) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, 8) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = w->write_sync({kBinds, key}, dir, fname, final_path, final_utf8, payload.body_bytes, prot,
@@ -1745,6 +1789,7 @@ void conv_disk_spill_and_restore_cases() {
             job.final_path = final_path;
             job.final_utf8 = final_utf8;
             job.pinned_bytes = pinned_b;
+            job.heap_bytes = payload.heap_bytes;
             job.protected_paths = std::move(prot);
             job.payload = std::move(payload);
             job.before_write_hook = before_hook;
@@ -1787,6 +1832,7 @@ void conv_disk_spill_and_restore_cases() {
         };
         o.wait_disk_conv = [w, kBinds](uint64_t key) { w->wait_for_key({kBinds, key}); };
         o.pending_disk_conv_bytes = [w]() { return w->pending_bytes(); };
+        o.pending_disk_conv_heap_bytes = [w]() { return w->pending_heap_bytes(); };
         o.load_disk_conv = [&eng, w, kBinds](const std::string& path_str, const std::vector<int32_t>& expected_seq,
                                              int64_t need, const strata::poly::DiskConvCommitFn& commit) {
             const fs::path p(path_str);
@@ -2046,6 +2092,193 @@ void conv_disk_spill_and_restore_cases() {
         }
         w2->flush();
         w2->stop_and_join();
+
+        // Subcase C: Mixed LRU filed slot + MRU heap slot, AND an in-flight filed-only async write
+        // (pending_bytes() > 0, pending_heap_bytes() == 0). evict_to_ram_budget() MUST prioritize the heap slot
+        // and MUST NOT be tricked by the in-flight filed-only write into skipping the remaining heap slot.
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const fs::path d3 = tmp / "case_evict_mixed_heap_filed";
+            fs::create_directories(d3, ec);
+            auto w3 = std::make_shared<Writer>(2, nullptr);
+            w3->configure(16ULL << 20, 1ULL << 20);
+            std::mutex hm3;
+            std::condition_variable hcv3;
+            bool hold_w3 = true;
+            auto pause_hook3 = [&]() {
+                std::unique_lock<std::mutex> lk(hm3);
+                hcv3.wait(lk, [&] { return !hold_w3; });
+            };
+
+            Fake eng3;
+            eng3.state = 64 << 10;
+            CacheOptions o3 = options(64, /*slots=*/2);
+            o3.every = 0;
+            wire_disk(o3, eng3, w3, d3, pause_hook3);
+            std::vector<int32_t> sync_tokens;
+            o3.spill_disk_conv = [&, spill = o3.spill_disk_conv](auto&& payload, size_t bytes, bool sync_heap,
+                                                                  bool nonblocking, const auto& paths) {
+                if (sync_heap) sync_tokens = payload.tokens;
+                return spill(std::move(payload), bytes, sync_heap, nonblocking, paths);
+            };
+            std::unique_ptr<Conversations<Fake>> kept3;
+            size_t heap_evicted_room_b = 0;
+            uint64_t base3 = 0;
+            o3.available = [&]() -> std::optional<uint64_t> {
+                if (!kept3) return std::nullopt;
+                // Only rises once the heap-resident room is actually freed (i.e. parked drops from 2 -> 1).
+                const size_t freed = kept3->parked() < 2 ? heap_evicted_room_b : 0;
+                return base3 + freed;
+            };
+            kept3 = std::make_unique<Conversations<Fake>>(eng3, o3);
+
+            auto push3 = [&](int seed, bool do_release) {
+                std::vector<int32_t> ids = text(seed, 1500);
+                check(kept3->resume(ids) == 0, "mixed-evict: fresh room");
+                eng3.eval(ids.data(), 1499);
+                kept3->read(ids.data(), 1499);
+                kept3->before(1499, true);
+                eng3.eval(ids.data() + 1499, 1);
+                kept3->read(ids.data() + 1499, 1);
+                kept3->prompt_was(1500);
+                if (do_release) kept3->release();
+                return ids;
+            };
+
+            // Park r0 and r1, then release until both are completely filed (!has_heap()).
+            // Use a FIFO sentinel Spill blob on the global Spill writer thread so this never races under CPU load.
+            (void) push3(421, true);
+            const std::vector<int32_t> r1 = push3(422, true);
+            const std::vector<int32_t> r2 = push3(423, true);   // r0, r1 parked
+            kept3->release();
+            auto sentinel = std::make_shared<strata::poly::Spill>(4096);
+            std::memset(sentinel->data(), 0x11, 4096);
+            sentinel->release();
+            const auto sentinel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (sentinel->has_heap() && std::chrono::steady_clock::now() < sentinel_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sentinel->release();
+                kept3->release();
+            }
+            kept3->release();
+            check(!sentinel->has_heap(), "mixed-evict: sentinel Spill finished filing");
+            check(kept3->parked() == 2, "mixed-evict: r0 and r1 parked and filed");
+
+            // Push r3 WITHOUT release(): parks r2 (fresh rows blob stays in heap -> has_heap() == true!)
+            // and evicts LRU filed r0 into paused async writer -> pending_bytes() > 0, pending_heap_bytes() == 0!
+            (void) push3(424, false);
+            check(kept3->parked() == 2, "mixed-evict: r1 (LRU filed) and r2 (MRU heap) parked");
+            check(w3->pending_bytes() > 0 && w3->pending_heap_bytes() == 0,
+                  "mixed-evict: in-flight filed-only async spill has pending_bytes() > 0 and pending_heap_bytes() == 0");
+
+            // Floor shortfall (50 KiB) < w3->pending_bytes() (~88 KiB):
+            // 1) In-flight filed write MUST NOT mask real heap pressure (pending_heap_bytes() == 0).
+            // 2) Must prioritize and evict MRU heap-resident r2 (NOT LRU filed r1).
+            heap_evicted_room_b = 88ULL << 10;
+            base3 = (1024ULL << 10) - (50ULL << 10);
+            const size_t ev3 = kept3->evict_to_ram_budget(1024ULL << 10);
+            check(ev3 == 1 && kept3->parked() == 1,
+                  "mixed-evict: evicted exact 1 heap slot despite in-flight filed pending_bytes()");
+            check(kept3->max_reach(r1 + text(429, 5)) == 1499,
+                  "mixed-evict: LRU filed slot r1 survived intact in RAM while MRU heap slot r2 was evicted");
+            check(sync_tokens == std::vector<int32_t>(r2.begin(), r2.end() - 1),
+                  "mixed-evict: heap-backed r2 selected for synchronous spill");
+
+            {
+                std::lock_guard<std::mutex> lk(hm3);
+                hold_w3 = false;
+                hcv3.notify_all();
+            }
+            w3->flush();
+            w3->stop_and_join();
+        }
+
+        // Subcase D: Exception-safe RAII cleanup of fd/HANDLE and .part temp file in ConvDiskWriterT
+        // and SharedPrefixDiskWriterT.
+        {
+            auto count_parts = [](const fs::path& dir) {
+                std::error_code lec;
+                size_t parts = 0;
+                for (fs::directory_iterator it(dir, lec), end; !lec && it != end; it.increment(lec)) {
+                    const std::string fn = it->path().filename().string();
+                    if (fn.size() >= 5 && fn.compare(fn.size() - 5, 5, ".part") == 0) ++parts;
+                }
+                return parts;
+            };
+
+            // 1) ConvDiskWriterT::write_sync when stream_body writes bytes then throws std::runtime_error.
+            const fs::path d_ex = tmp / "case_part_guard_conv";
+            fs::create_directories(d_ex, ec);
+            auto w_ex = std::make_shared<Writer>(1, nullptr);
+            w_ex->configure(16ULL << 20, 1ULL << 20);
+            const std::string fn = strata::poly::conv_filename(0x123456789abcdef0ULL);
+            const fs::path fp = d_ex / fn;
+            auto sr = w_ex->write_sync(
+                {kBinds, 0x123456789abcdef0ULL}, d_ex, fn, fp, fp.string(), 4096, {}, /*try_lock_io=*/false,
+                [&](const auto& put) -> bool {
+                    const uint8_t chunk[64] = {0x5A};
+                    (void) put(chunk, sizeof(chunk));
+                    throw std::runtime_error("injected Spill::map failure");
+                });
+            check(!sr.ok, "PartFileGuard conv: throwing stream_body returns ok=false");
+            check(w_ex->stats().errors == 1, "PartFileGuard conv: increments error count");
+            check(count_parts(d_ex) == 0 && !fs::exists(fp, ec),
+                  "PartFileGuard conv: zero .part or .bin files remain after stream_body throw");
+            w_ex->stop_and_join();
+
+            // 2) SharedPrefixDiskWriterT: obstructed rename and a mid-write exception leave zero .part files
+            //    and release payload Spill buffers cleanly.
+            const fs::path d_sp = tmp / "case_part_guard_sp";
+            fs::create_directories(d_sp, ec);
+            struct ThrowingHasher : TestHasher {
+                void update(const void* data, size_t n) {
+                    if (n == 128 && *static_cast<const uint8_t*>(data) == 0x44)
+                        throw std::runtime_error("injected prefix row write failure");
+                    TestHasher::update(data, n);
+                }
+            };
+            using SpWriter = strata::poly::SharedPrefixDiskWriterT<ThrowingHasher>;
+            SpWriter spw(2, nullptr);
+
+            // 2a) Obstruct final_path with a non-empty directory so .part is created/written/closed then rename fails.
+            const fs::path obstructed = d_sp / "prefix-00000000000000aa.bin";
+            fs::create_directories(obstructed / "keep", ec);
+            auto make_sp_job = [&](uint64_t h, const fs::path& dest, std::shared_ptr<strata::poly::Spill>& out_blob) {
+                SpWriter::Job j;
+                j.key = {kBinds, h};
+                j.at = 8;
+                j.max_context = 64;
+                j.free_floor_mib = 1;
+                j.dir = d_sp;
+                j.fname = dest.filename().string();
+                j.final_path = dest;
+                j.final_utf8 = dest.string();
+                j.payload.head = {16, 8, 8, 8, 1, 8};
+                j.payload.tokens = {1, 2, 3, 4, 5, 6, 7, 8};
+                out_blob = std::make_shared<strata::poly::Spill>(128);
+                std::memset(out_blob->data(), 0x33, 128);
+                j.payload.marks.push_back({8, out_blob});
+                j.payload.row_slices.push_back({out_blob, 0, 128});
+                j.payload.body_bytes = sizeof(strata::poly::SharedPrefixSavedHeader) + 8 * 4 + (8 + 8) + 128;
+                return j;
+            };
+            std::shared_ptr<strata::poly::Spill> b1;
+            check(spw.enqueue(make_sp_job(0xaa, obstructed, b1)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue obstructed rename job");
+            // 2b) Throw while the .part file is open and the row has an active ReadPin.
+            std::shared_ptr<strata::poly::Spill> b2;
+            auto j2 = make_sp_job(0xbb, d_sp / "prefix-00000000000000bb.bin", b2);
+            std::memset(b2->data(), 0x44, 128);
+            check(spw.enqueue(std::move(j2)) == SpWriter::EnqueueResult::queued,
+                  "PartFileGuard sp: enqueue throwing job");
+            spw.flush();
+            spw.stop_and_join();
+            check(spw.stats().errors == 2, "PartFileGuard sp: both failed jobs counted in errors");
+            check(b1.use_count() == 1 && b2.use_count() == 1,
+                  "PartFileGuard sp: Spill buffers released cleanly on failure/unwind");
+            check(count_parts(d_sp) == 0 && !fs::exists(d_sp / "prefix-00000000000000bb.bin", ec),
+                  "PartFileGuard sp: failed jobs leave no partial or published files");
+        }
     }
 
     // 4. Direct sync fallback (admit=false), bounded LRU disk quota, foreign-binds untouched, disk-full, Pass-1 corrupt, Pass-2 failure!
@@ -2847,7 +3080,7 @@ void async_shared_prefix_disk_writer() {
     };
     using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_async_prefix_writer_test";
+    const fs::path tmp = unique_test_temp_dir("strata_async_prefix_writer_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -2930,7 +3163,7 @@ void async_shared_prefix_disk_writer() {
             Conversations<Fake>::PrefixDiskSnapshot snap;
             check(kept.capture_prefix_snapshot(at, 65536, snap) && snap.valid(), "capture_prefix_snapshot");
             check(!snap.row_slices.empty() && snap.copied_rows.empty(),
-                  "standard KV snapshot uses zero-copy Spill::ReadPin slices");
+                  "standard KV snapshot uses zero-copy Spill references");
             Writer::Job j;
             j.key = {binds, key_hash};
             j.at = at;
@@ -2946,8 +3179,8 @@ void async_shared_prefix_disk_writer() {
                               snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
             j.payload.body_bytes = snap.body_bytes;
             j.payload.tokens = std::move(snap.tokens);
-            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.pin)});
-            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.blob)});
+            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.blob), rs.byte_offset, rs.byte_len});
             j.payload.copied_rows = std::move(snap.copied_rows);
             return j;
         };
@@ -3702,7 +3935,7 @@ void flush_to_disk_and_bound_batch_slot_cases() {
     };
     using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
 
-    const fs::path tmp = fs::temp_directory_path() / "strata_conv_flush_test";
+    const fs::path tmp = unique_test_temp_dir("strata_conv_flush_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -3732,12 +3965,17 @@ void flush_to_disk_and_bound_batch_slot_cases() {
                     if (!put(&payload.head, sizeof(payload.head))) return false;
                     if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
                     const size_t sb = (size_t) payload.head.state_bytes;
-                    for (const auto& m : payload.marks)
-                        if (!m.pin || !put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < sb || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                    }
                     for (const auto& rs : payload.row_segs)
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
-                    for (const auto& rs : payload.row_segs)
-                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    for (const auto& rs : payload.row_segs) {
+                        if (!rs.byte_len) continue;
+                        strata::poly::Spill::ReadPin pin(rs.blob);
+                        if (!pin || pin.bytes() < rs.byte_len || !put(pin.data(), rs.byte_len)) return false;
+                    }
                     return true;
                 };
                 auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, payload.body_bytes, {},
@@ -3892,7 +4130,7 @@ void flush_to_disk_and_bound_batch_slot_cases() {
 #if STRATA_POLY_HAVE_DISK_STORE
 static void flush_to_disk_store_and_bound_batch_slot_cases() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "poly_flush_disk_store_test";
+    const fs::path tmp = unique_test_temp_dir("poly_flush_disk_store_test");
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
@@ -4047,7 +4285,7 @@ static void flush_to_disk_store_review_regressions() {
         }
     };
 
-    const fs::path base = fs::temp_directory_path() / "poly_flush_review_regressions";
+    const fs::path base = unique_test_temp_dir("poly_flush_review_regressions");
     std::error_code ec;
     fs::remove_all(base, ec);
 
@@ -4127,7 +4365,7 @@ static void flush_to_disk_store_review_regressions() {
             ask_pos(e, kept, conv_vram, 8);   // parks conv_ram while allow_admit=true
             check(kept.parked() == 1, "P2 low-RAM: conv_ram parked before tight-RAM flush");
 
-            allow_admit = false;   // simulate WIN-234 tight host RAM at flush time
+            allow_admit = false;   // simulate tight host RAM at flush time
             const auto fr = kept.flush_to_disk(5000);
             check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
                   "P2 low-RAM: streamed direct write persists both VRAM cur_ and RAM parked slot");
@@ -4221,7 +4459,7 @@ void same_session_eviction_and_supersede_cases() {
         }
     };
 
-    // 1. WIN-234 regression (batch adopt() + leave() without intermediate mark):
+    // 1. tight-RAM regression (batch adopt() + leave() without intermediate mark):
     //    Agent B parks FIRST (oldest stamp); Agent A Turn 1 parks SECOND (newer stamp);
     //    Agent A Turn 2 (deeper exact continuation via adopt(), no checkpoint at Turn 1 tip) parks THIRD.
     //    Budget fits (Agent B + 1x Agent A), NOT (Agent B + 2x Agent A).
@@ -4246,21 +4484,21 @@ void same_session_eviction_and_supersede_cases() {
         // Simulate batch handoff (from_slot -> leave -> adopt): parks Agent A1 (newer stamp than B!),
         // then adopts Agent A1's full sequence as a fresh Slot with empty rows/marks and extends to Turn 2.
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-1: both Agent B and Agent A1 parked before Turn 2");
+        check(chat.kept.parked() == 2, "conv-cache-1: both Agent B and Agent A1 parked before Turn 2");
         chat.e.reset();
         chat.e.eval(agent_a1_base.data(), (int64_t) agent_a1_base.size());
         chat.kept.adopt(agent_a1_base);
         std::vector<int32_t> a2 = agent_a1_base + text(703, 200);
-        check(chat.ask(a2, 0) == 4000, "WHI-1644-1: Turn 2 continues from adopted 4000");
+        check(chat.ask(a2, 0) == 4000, "conv-cache-1: Turn 2 continues from adopted 4000");
         // Now park Turn 2 via leave(): must evict Agent A1 (same session, newer stamp) rather than Agent B (oldest stamp)!
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-1: Agent B + Agent A2 remain parked");
+        check(chat.kept.parked() == 2, "conv-cache-1: Agent B + Agent A2 remain parked");
         check(chat.kept.max_reach(agent_b_base + text(704, 10)) == 1499,
-              "WHI-1644-1: Agent B survived in RAM despite older stamp than Agent A1");
+              "conv-cache-1: Agent B survived in RAM despite older stamp than Agent A1");
         check(chat.kept.max_reach(a2 + text(705, 10)) == 4199,
-              "WHI-1644-1: Agent A Turn 2 is parked in RAM");
+              "conv-cache-1: Agent A Turn 2 is parked in RAM");
         std::vector<int32_t> b_next = agent_b_base + text(704, 10);
-        check(chat.ask(b_next, 0) == 1499, "WHI-1644-1: Agent B actually restores bit-for-bit from RAM");
+        check(chat.ask(b_next, 0) == 1499, "conv-cache-1: Agent B actually restores bit-for-bit from RAM");
     }
 
     // 2. Thinking-stripped last_turn continuation under budget pressure:
@@ -4295,9 +4533,9 @@ void same_session_eviction_and_supersede_cases() {
         chat.ask(req_a2, 0, /*turn=*/4248);
         chat.kept.leave();   // Parks A2 -> over 1 MiB budget -> MUST evict A1 (same session via last_turn), NOT B!
         check(chat.kept.max_reach(agent_b + text(716, 10)) == 1499,
-              "WHI-1644-2: Agent B survived thinking-stripped Turn 2 parking");
+              "conv-cache-2: Agent B survived thinking-stripped Turn 2 parking");
         check(chat.kept.max_reach(a_t2 + text(717, 10)) == 4252,
-              "WHI-1644-2: Agent A Turn 2 parked in RAM");
+              "conv-cache-2: Agent A Turn 2 parked in RAM");
     }
 
     // 3. Strict superseding proactive replacement (aligned with DiskConversationStore::superseded_locked()):
@@ -4316,7 +4554,7 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> r1 = t1;
         c.ask(r1, 0);       // cur_ = t1 (mark at 1999)
         c.kept.leave();     // parks t1 (1999)
-        check(c.kept.parked() == 1, "WHI-1644-3: t1 parked");
+        check(c.kept.parked() == 1, "conv-cache-3: t1 parked");
         const size_t bytes_t1 = c.kept.parked_bytes();
 
         // Exact duplicate of t1 in a separate slot -> must supersede old slot in place (parked == 1, no double RAM)
@@ -4330,7 +4568,7 @@ void same_session_eviction_and_supersede_cases() {
         c.kept.prompt_was(2000);
         c.kept.leave();
         check(c.kept.parked() == 1 && c.kept.parked_bytes() == bytes_t1,
-              "WHI-1644-3: exact duplicate superseded old slot immediately");
+              "conv-cache-3: exact duplicate superseded old slot immediately");
 
         // Deeper continuation t2 that carries mark at 1999 and tip at 2499 ->
         // must proactively supersede t1 even though 64 MiB budget has tons of free room!
@@ -4347,22 +4585,23 @@ void same_session_eviction_and_supersede_cases() {
         c.kept.read(t2.data() + 2499, 1);
         c.kept.prompt_was(2500);
         c.kept.leave();
-        check(c.kept.parked() == 1, "WHI-1644-3: strictly deeper snapshot superseded old snapshot proactively");
-        check(c.kept.max_reach(t1 + text(723, 5)) == 1999, "WHI-1644-3: earlier tip 1999 still reachable via t2");
-        check(c.kept.max_reach(t2 + text(724, 5)) == 2499, "WHI-1644-3: deeper tip 2499 reachable via t2");
+        check(c.kept.parked() == 1, "conv-cache-3: strictly deeper snapshot superseded old snapshot proactively");
+        check(c.kept.max_reach(t1 + text(723, 5)) == 1999, "conv-cache-3: earlier tip 1999 still reachable via t2");
+        check(c.kept.max_reach(t2 + text(724, 5)) == 2499, "conv-cache-3: deeper tip 2499 reachable via t2");
     }
 
-    // 4. Tier 2 pairwise superseding + evict_to_ram_budget + global LRU fallback:
-    //    Agent C parks FIRST (stamp=1), Agent A1 parks SECOND (stamp=2), Agent A2 (adopt, no mark at A1 tip)
-    //    parks THIRD (stamp=3) — all 3 initially fit in budget. Then unrelated Agent B parks FOURTH -> over budget!
-    //    Must evict Agent A1 (already superseded by Agent A2), NOT Agent C (older stamp)!
+    // 4. Tier 3 pairwise superseding + evict_to_ram_budget + global LRU fallback:
+    //    Agent C parks FIRST (stamp=1), deeper Agent A2 parks SECOND (stamp=2), shallower Agent A1 (exact prefix
+    //    of A2, e.g. from an earlier turn/branch) parks THIRD (stamp=3, NEWEST) — all 3 initially fit in budget
+    //    because A1 does not supersede deeper A2. Then unrelated Agent B parks FOURTH -> over budget!
+    //    Must evict stale A1 (already superseded by A2 at Tier 3 despite newest stamp), NOT oldest Agent C!
     //    Also verifies evict_to_ram_budget prefers superseded A1 over older unrelated C, and falls back to LRU.
     {
         const std::vector<int32_t> c_tok = text(731, 1500);   // ~256 KiB
         const std::vector<int32_t> a1_tok = text(732, 2000);  // ~320 KiB
         const std::vector<int32_t> a2_tok = a1_tok + text(733, 200); // ~345 KiB (prefix = a1_tok)
         const std::vector<int32_t> b_tok = text(734, 2500);   // ~384 KiB
-        // C + A1 + A2 ≈ 921 KiB <= 1 MiB; + B ≈ 1305 KiB > 1 MiB; C + A2 + B ≈ 985 KiB <= 1 MiB!
+        // C + A2 + A1 ≈ 921 KiB <= 1 MiB; + B ≈ 1305 KiB > 1 MiB; C + A2 + B ≈ 985 KiB <= 1 MiB!
         {
             CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
             o.checkpoints = 4;
@@ -4373,27 +4612,29 @@ void same_session_eviction_and_supersede_cases() {
 
             std::vector<int32_t> rc = c_tok;
             chat.ask(rc, 0);
-            chat.kept.leave();   // Parks C (oldest stamp)
-            std::vector<int32_t> ra1 = a1_tok;
-            chat.ask(ra1, 0);
-            chat.kept.leave();   // Parks A1 (stamp 2)
-            chat.e.reset();
-            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
-            chat.kept.adopt(a1_tok);
+            chat.kept.leave();   // Parks C (stamp 1, oldest)
             std::vector<int32_t> ra2 = a2_tok;
             chat.ask(ra2, 0);
-            chat.kept.leave();   // Parks A2 (stamp 3; C+A1+A2 fit under 1 MiB)
-            check(chat.kept.parked() == 3, "WHI-1644-4: C, A1, A2 all parked before B");
+            chat.kept.leave();   // Parks deeper A2 (stamp 2)
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size() - 1);
+            chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.end() - 1));
+            chat.kept.before((int64_t) a1_tok.size() - 1, true);
+            chat.e.eval(&a1_tok.back(), 1);
+            chat.kept.read(&a1_tok.back(), 1);
+            chat.kept.prompt_was((int64_t) a1_tok.size());
+            chat.kept.leave();   // Parks shallower A1 (stamp 3; A2 is deeper so C, A2, A1 all coexist under 1 MiB)
+            check(chat.kept.parked() == 3, "conv-cache-4: C, A2, A1 all parked before B");
 
-            // Now unrelated B parks -> exceeds 1 MiB -> Tier 2 must evict A1, keeping C and A2!
+            // Now unrelated B parks -> exceeds 1 MiB -> Tier 3 must evict A1 (newest stamp!), keeping C and A2!
             std::vector<int32_t> rb = b_tok;
             chat.ask(rb, 0);
             chat.kept.leave();
-            check(chat.kept.parked() == 3, "WHI-1644-4: 3 distinct conversations remain (C, A2, B)");
+            check(chat.kept.parked() == 3, "conv-cache-4: 3 distinct conversations remain (C, A2, B)");
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
-                  "WHI-1644-4: oldest unrelated C survived because stale A1 was evicted first");
-            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199, "WHI-1644-4: A2 survived");
-            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499, "WHI-1644-4: B parked");
+                  "conv-cache-4: oldest unrelated C survived because stale A1 was evicted first");
+            check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199, "conv-cache-4: A2 survived");
+            check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499, "conv-cache-4: B parked");
 
             // Now a 4th unrelated conversation D parks -> no superseded slots left -> must fall back to LRU (evicts C)!
             const std::vector<int32_t> d_tok = text(738, 2500);
@@ -4401,10 +4642,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(rd, 0);
             chat.kept.leave();
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 0,
-                  "WHI-1644-4: global LRU fallback evicted oldest unrelated C when no superseded slots remained");
+                  "conv-cache-4: global LRU fallback evicted oldest unrelated C when no superseded slots remained");
             check(chat.kept.max_reach(b_tok + text(737, 5)) == 2499 &&
                       chat.kept.max_reach(d_tok + text(739, 5)) == 2499,
-                  "WHI-1644-4: newer unrelated B and D survived LRU fallback");
+                  "conv-cache-4: newer unrelated B and D survived LRU fallback");
         }
 
         // evict_to_ram_budget also prioritizes stale A1 over older unrelated C!
@@ -4431,24 +4672,26 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> rc = c_tok;
             chat.ask(rc, 0);
             chat.kept.leave();
-            std::vector<int32_t> ra1 = a1_tok;
-            chat.ask(ra1, 0);
-            chat.kept.leave();
-            chat.e.reset();
-            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
-            chat.kept.adopt(a1_tok);
             std::vector<int32_t> ra2 = a2_tok;
             chat.ask(ra2, 0);
             chat.kept.leave();
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size() - 1);
+            chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.end() - 1));
+            chat.kept.before((int64_t) a1_tok.size() - 1, true);
+            chat.e.eval(&a1_tok.back(), 1);
+            chat.kept.read(&a1_tok.back(), 1);
+            chat.kept.prompt_was((int64_t) a1_tok.size());
+            chat.kept.leave();
             prev_parked = chat.kept.parked();
-            check(prev_parked == 3, "WHI-1644-4b: 3 parked before RAM pressure");
+            check(prev_parked == 3, "conv-cache-4b: 3 parked before RAM pressure");
 
             const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
-            check(ev == 1 && chat.kept.parked() == 2, "WHI-1644-4b: evicted exactly 1 slot");
+            check(ev == 1 && chat.kept.parked() == 2, "conv-cache-4b: evicted exactly 1 slot");
             check(chat.kept.max_reach(c_tok + text(735, 5)) == 1499,
-                  "WHI-1644-4b: evict_to_ram_budget spared older unrelated C");
+                  "conv-cache-4b: evict_to_ram_budget spared older unrelated C");
             check(chat.kept.max_reach(a2_tok + text(736, 5)) == 2199,
-                  "WHI-1644-4b: evict_to_ram_budget kept deeper A2 and dropped stale A1");
+                  "conv-cache-4b: evict_to_ram_budget kept deeper A2 and dropped stale A1");
         }
     }
 
@@ -4480,11 +4723,11 @@ void same_session_eviction_and_supersede_cases() {
         chat.ask(ra2, 0, /*turn=*/2700);
         chat.kept.leave();   // Parks sibling A2 -> must NOT treat A1 as same-session; LRU evicts C!
         check(chat.kept.max_reach(other_c + text(747, 5)) == 0,
-              "WHI-1644-5: older unrelated C evicted via LRU, not shared-system sibling A1");
+              "conv-cache-5: older unrelated C evicted via LRU, not shared-system sibling A1");
         check(chat.kept.max_reach(s_a1 + text(748, 5)) == 2504,
-              "WHI-1644-5: shared-system sibling A1 survived");
+              "conv-cache-5: shared-system sibling A1 survived");
         check(chat.kept.max_reach(s_a2 + text(749, 5)) == 2704,
-              "WHI-1644-5: shared-system sibling A2 parked");
+              "conv-cache-5: shared-system sibling A2 parked");
     }
 
     // 6. M5: Rich `old` slot carrying `last_turn` checkpoint vs checkpoint-poor adopted duplicate:
@@ -4504,7 +4747,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> r1 = t1;
             c.ask(r1, 0, /*turn=*/1995);
             c.kept.leave();   // Parks rich slot with marks [1995, 1999]
-            check(c.kept.parked() == 1, "WHI-1644-6: rich slot parked");
+            check(c.kept.parked() == 1, "conv-cache-6: rich slot parked");
 
             // Adopted duplicate with ONLY tip mark [1999] (no 1995 checkpoint):
             c.e.reset();
@@ -4517,9 +4760,9 @@ void same_session_eviction_and_supersede_cases() {
             c.kept.prompt_was(2000);
             c.kept.leave();
             check(c.kept.parked() == 2,
-                  "WHI-1644-6: checkpoint-poor duplicate did NOT proactively delete richer slot under abundant RAM");
+                  "conv-cache-6: checkpoint-poor duplicate did NOT proactively delete richer slot under abundant RAM");
             check(c.kept.max_reach(t1_div + text(752, 5)) == 1995,
-                  "WHI-1644-6: preserved last_turn checkpoint 1995 remains reachable");
+                  "conv-cache-6: preserved last_turn checkpoint 1995 remains reachable");
         }
         {
             CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
@@ -4547,9 +4790,9 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.prompt_was(2000);
             chat.kept.leave();   // Over 1 MiB -> Tier 1 evicts older same-session rich slot, sparing older unrelated C!
             check(chat.kept.max_reach(other_c + text(754, 5)) == 2499,
-                  "WHI-1644-6b: under pressure, Tier 1 evicted older same-session slot and spared older C");
+                  "conv-cache-6b: under pressure, Tier 1 evicted older same-session slot and spared older C");
             check(chat.kept.max_reach(t1 + text(755, 5)) == 1999,
-                  "WHI-1644-6b: newer duplicate parked");
+                  "conv-cache-6b: newer duplicate parked");
         }
     }
 
@@ -4581,10 +4824,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7a: equal-turn siblings at shared-prefix boundary evicted older C via LRU");
+                  "conv-cache-7a: equal-turn siblings at shared-prefix boundary evicted older C via LRU");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7a: both siblings at shared-prefix boundary survived");
+                  "conv-cache-7a: both siblings at shared-prefix boundary survived");
         }
 
         // 7b: auto_prefix_mib == 0, sibling A1 has turn_at == 1000, sibling A2 has turn_at == 2500 + prefix_at(1000).
@@ -4607,10 +4850,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500, /*prefix=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7b: newer.known_prefix blocked false match against A1.last_turn == 1000");
+                  "conv-cache-7b: newer.known_prefix blocked false match against A1.last_turn == 1000");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7b: both siblings survived when prefix_at(1000) supplied with auto_prefix_mib == 0");
+                  "conv-cache-7b: both siblings survived when prefix_at(1000) supplied with auto_prefix_mib == 0");
         }
 
         // 7c: Explicit pinned_ prefix (1000 tokens) + auto_prefix_mib == 0 + NO prefix_at passed:
@@ -4628,7 +4871,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> psys = sys;
             chat.ask(psys, 0);
             check(chat.kept.pin_current("sys", /*resident=*/false) == Conversations<BigRowFake>::Restored::ok,
-                  "WHI-1644-7c: pinned sys");
+                  "conv-cache-7c: pinned sys");
             chat.kept.drop();
             chat.e.reset();
 
@@ -4644,10 +4887,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500);
             chat.kept.leave();
             check(chat.kept.max_reach(big_c + text(769, 5)) == 0,
-                  "WHI-1644-7c: explicit pinned prefix blocked false sibling match without prefix_at");
+                  "conv-cache-7c: explicit pinned prefix blocked false sibling match without prefix_at");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7c: both pinned-prefix siblings survived");
+                  "conv-cache-7c: both pinned-prefix siblings survived");
         }
 
         // 7d: Shorter thinking-stripped Turn 2 (`new_end < old_end`, `newer.last_turn > old.last_turn`)
@@ -4663,8 +4906,9 @@ void same_session_eviction_and_supersede_cases() {
 
             const std::vector<int32_t> agent_b = text(771, 1500);                       // ~256 KiB (oldest)
             const std::vector<int32_t> a_hist = text(772, 3500);
-            const std::vector<int32_t> a_t1 = a_hist + text(773, 1200);                 // 4700 tokens (~730 KiB), turn=3500
-            const std::vector<int32_t> a_t2 = a_hist + text(774, 500) + text(775, 5);   // 4005 tokens (~640 KiB), turn=4000
+            const std::vector<int32_t> head = {248045, 74455, 198};                      // `<|im_start|> assistant \n`
+            const std::vector<int32_t> a_t1 = a_hist + head + text(773, 1197);          // 4700 tokens (~730 KiB), turn=3500
+            const std::vector<int32_t> a_t2 = a_hist + head + text(774, 497) + head + text(775, 2);   // 4005 tokens (~640 KiB), turn=4000
             // B(256) + A1(730) = 986 <= 1024; + A2(640) = 1626 > 1024; B(256) + A2(640) = 896 <= 1024.
             std::vector<int32_t> rb = agent_b;
             chat.ask(rb, 0);
@@ -4679,9 +4923,9 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/4000, /*prefix=*/1000);
             chat.kept.leave();
             check(chat.kept.max_reach(agent_b + text(776, 5)) == 1499,
-                  "WHI-1644-7d: Agent B survived shorter thinking-stripped Turn 2 parking");
+                  "conv-cache-7d: Agent B survived shorter thinking-stripped Turn 2 parking");
             check(chat.kept.max_reach(a_t2 + text(777, 5)) == 4004,
-                  "WHI-1644-7d: shorter thinking-stripped Turn 2 replaced Turn 1");
+                  "conv-cache-7d: shorter thinking-stripped Turn 2 replaced Turn 1");
         }
 
         // 7e: Real `--shared-prefix-mib 0` server protocol (auto_prefix_mib == 0, NO prefix_at sent,
@@ -4707,10 +4951,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.ask(ra2, 0, /*turn=*/2500);   // NO prefix_at, strictly larger turn_at than A1
             chat.kept.leave();
             check(chat.kept.max_reach(other_c + text(765, 5)) == 0,
-                  "WHI-1644-7e: server-protocol --shared-prefix-mib 0 siblings evicted older C via LRU");
+                  "conv-cache-7e: server-protocol --shared-prefix-mib 0 siblings evicted older C via LRU");
             check(chat.kept.max_reach(sib_a1 + text(766, 5)) == 2499 &&
                       chat.kept.max_reach(sib_a2 + text(767, 5)) == 2699,
-                  "WHI-1644-7e: both siblings with different turn_at survived without prefix_at");
+                  "conv-cache-7e: both siblings with different turn_at survived without prefix_at");
         }
     }
 
@@ -4737,7 +4981,7 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> ra1 = a1_tok;
         chat.ask(ra1, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8: C and A1 parked");
+        check(chat.kept.parked() == 2, "conv-cache-8: C and A1 parked");
 
         // 8a: admit() refuses A2 -> A1 and C must BOTH survive untouched!
         allow_admit = false;
@@ -4747,10 +4991,10 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> ra2 = a2_tok;
         chat.ask(ra2, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8a: refused admit() did not evict A1 or C");
+        check(chat.kept.parked() == 2, "conv-cache-8a: refused admit() did not evict A1 or C");
         check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
                   chat.kept.max_reach(other_c + text(786, 5)) == 1499,
-              "WHI-1644-8a: both A1 fallback and unrelated C preserved on admit refusal");
+              "conv-cache-8a: both A1 fallback and unrelated C preserved on admit refusal");
 
         // 8b: A_huge alone exceeds 1 MiB budget -> irreducible preflight preserves A1 and C!
         allow_admit = true;
@@ -4760,10 +5004,10 @@ void same_session_eviction_and_supersede_cases() {
         std::vector<int32_t> rh = a_huge;
         chat.ask(rh, 0);
         chat.kept.leave();
-        check(chat.kept.parked() == 2, "WHI-1644-8b: impossible single-slot budget did not evict A1 or C");
+        check(chat.kept.parked() == 2, "conv-cache-8b: impossible single-slot budget did not evict A1 or C");
         check(chat.kept.max_reach(a1_tok + text(785, 5)) == 1999 &&
                   chat.kept.max_reach(other_c + text(786, 5)) == 1499,
-              "WHI-1644-8b: both A1 fallback and unrelated C preserved on impossible budget");
+              "conv-cache-8b: both A1 fallback and unrelated C preserved on impossible budget");
 
         // 8c: Size-dependent admission with `o.available` set (production shape: two ~300 KiB parked slots,
         //     64 KiB current mark, incoming ~500 KiB allocation, only 50 KiB available above floor) AND
@@ -4804,7 +5048,7 @@ void same_session_eviction_and_supersede_cases() {
             schat.ask(rsa1, 0);
             schat.kept.leave();
             prev_bytes = schat.kept.parked_bytes();
-            check(schat.kept.parked() == 2, "WHI-1644-8cd: C and A1 parked before tight headroom");
+            check(schat.kept.parked() == 2, "conv-cache-8cd: C and A1 parked before tight headroom");
 
             // Drop headroom above floor to 50 KiB (< 512 KiB needed for A2 rows):
             avail = floor + (50ull << 10);
@@ -4815,12 +5059,12 @@ void same_session_eviction_and_supersede_cases() {
             schat.ask(rsa2, 0);
             schat.kept.leave();
             check(schat.kept.parked() == 2,
-                  immediate_reclaim ? "WHI-1644-8c: size-dependent admission refusal preserved A1 and C"
-                                    : "WHI-1644-8d: delayed reclamation admission refusal preserved A1 and C");
+                  immediate_reclaim ? "conv-cache-8c: size-dependent admission refusal preserved A1 and C"
+                                    : "conv-cache-8d: delayed reclamation admission refusal preserved A1 and C");
             check(schat.kept.max_reach(sa1_tok + text(790, 5)) == 1899 &&
                       schat.kept.max_reach(sc_tok + text(790, 5)) == 1899,
-                  immediate_reclaim ? "WHI-1644-8c: A1 fallback and C intact after size-dependent refusal"
-                                    : "WHI-1644-8d: A1 fallback and C intact under delayed reclamation");
+                  immediate_reclaim ? "conv-cache-8c: A1 fallback and C intact after size-dependent refusal"
+                                    : "conv-cache-8d: A1 fallback and C intact under delayed reclamation");
         }
     }
 
@@ -4857,18 +5101,18 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.read(a_tok.data() + 1999, 1);
             chat.kept.prompt_was(2000);
             chat.kept.leave();   // stamp 3, mark [1999] only -> coexists with stamp 2 under M5 (960 <= 1024)
-            check(chat.kept.parked() == 3, "WHI-1644-9a: C, A_old, A_new all parked");
+            check(chat.kept.parked() == 3, "conv-cache-9a: C, A_old, A_new all parked");
 
             std::vector<int32_t> rb = b_tok;
             chat.ask(rb, 0);
             chat.kept.leave();   // Tier 3 equal-depth stamp tie-break evicts A_old (stamp 2), spares C & A_new!
-            check(chat.kept.parked() == 3, "WHI-1644-9a: 3 slots remain after evicting older equal-depth duplicate");
-            check(chat.kept.max_reach(c_tok + text(794, 5)) == 1499, "WHI-1644-9a: oldest unrelated C survived");
-            check(chat.kept.max_reach(a_tok + text(795, 5)) == 1999, "WHI-1644-9a: newer equal-depth A_new survived");
+            check(chat.kept.parked() == 3, "conv-cache-9a: 3 slots remain after evicting older equal-depth duplicate");
+            check(chat.kept.max_reach(c_tok + text(794, 5)) == 1499, "conv-cache-9a: oldest unrelated C survived");
+            check(chat.kept.max_reach(a_tok + text(795, 5)) == 1999, "conv-cache-9a: newer equal-depth A_new survived");
             std::vector<int32_t> a_turn_probe(a_tok.begin(), a_tok.begin() + 1800);
             a_turn_probe.push_back(88888);
             check(chat.kept.max_reach(a_turn_probe) == 0,
-                  "WHI-1644-9a: older equal-depth A_old (carrying 1800) was the evicted duplicate");
+                  "conv-cache-9a: older equal-depth A_old (carrying 1800) was the evicted duplicate");
         }
 
         // 9b: `keep` protection during `enter()` when `cur_` (A2) would otherwise supersede `keep` (A1)
@@ -4905,9 +5149,9 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> back(a1_tok.begin(), a1_tok.begin() + 1500);
             back = back + text(804, 100);
             check(chat.ask(back, 0) == 1500,
-                  "WHI-1644-9b: enter() protected keep=A1 from eviction/superseding by cur_=A2");
-            check(chat.kept.max_reach(a2_tok + text(805, 5)) == 3499, "WHI-1644-9b: A2 parked cleanly");
-            check(chat.kept.max_reach(c_tok + text(806, 5)) == 0, "WHI-1644-9b: C evicted instead of keep=A1");
+                  "conv-cache-9b: enter() protected keep=A1 from eviction/superseding by cur_=A2");
+            check(chat.kept.max_reach(a2_tok + text(805, 5)) == 3499, "conv-cache-9b: A2 parked cleanly");
+            check(chat.kept.max_reach(c_tok + text(806, 5)) == 0, "conv-cache-9b: C evicted instead of keep=A1");
         }
 
         // 9c: `evict_to_ram_budget()` when active `cur_` was adopted WITHOUT any checkpoints
@@ -4946,12 +5190,12 @@ void same_session_eviction_and_supersede_cases() {
             chat.e.eval(a2_cur.data(), (int64_t) a2_cur.size());
             chat.kept.adopt(a2_cur);
             prev_parked = chat.kept.parked();
-            check(prev_parked == 2, "WHI-1644-9c: C and A1 parked before RAM pressure");
+            check(prev_parked == 2, "conv-cache-9c: C and A1 parked before RAM pressure");
 
             const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
-            check(ev == 1 && chat.kept.parked() == 1, "WHI-1644-9c: evicted 1 slot under RAM pressure");
+            check(ev == 1 && chat.kept.parked() == 1, "conv-cache-9c: evicted 1 slot under RAM pressure");
             check(chat.kept.max_reach(c_tok + text(814, 5)) == 1499,
-                  "WHI-1644-9c: checkpoint-less adopted cur_ still evicted same-session A1 and spared older C");
+                  "conv-cache-9c: checkpoint-less adopted cur_ still evicted same-session A1 and spared older C");
         }
 
 #if STRATA_POLY_HAVE_DISK_STORE
@@ -4973,7 +5217,7 @@ void same_session_eviction_and_supersede_cases() {
 
             ChatT<BigRowFake> chat(o);
             chat.e.state = 64 << 10;
-            check(chat.kept.disk_enabled(), "WHI-1644-9d: disk tier enabled");
+            check(chat.kept.disk_enabled(), "conv-cache-9d: disk tier enabled");
 
             const std::vector<int32_t> t1 = text(821, 2000);
             const std::vector<int32_t> t2 = t1 + text(822, 500);
@@ -4982,7 +5226,7 @@ void same_session_eviction_and_supersede_cases() {
             std::vector<int32_t> r1 = t1;
             chat.ask(r1, 0);
             chat.kept.leave();
-            check(chat.kept.parked() == 1, "WHI-1644-9d: t1 parked via park_with_disk");
+            check(chat.kept.parked() == 1, "conv-cache-9d: t1 parked via park_with_disk");
 
             // Deeper t2 carrying mark at 1999 supersedes t1 proactively in park_with_disk()!
             chat.e.reset();
@@ -4998,10 +5242,10 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.read(t2.data() + 2499, 1);
             chat.kept.prompt_was(2500);
             chat.kept.leave();
-            check(chat.kept.parked() == 1, "WHI-1644-9d: park_with_disk strictly superseded t1 in place");
+            check(chat.kept.parked() == 1, "conv-cache-9d: park_with_disk strictly superseded t1 in place");
             check(chat.kept.max_reach(t1 + text(824, 5)) == 1999 &&
                       chat.kept.max_reach(t2 + text(825, 5)) == 2499,
-                  "WHI-1644-9d: both 1999 and 2499 reachable via t2");
+                  "conv-cache-9d: both 1999 and 2499 reachable via t2");
 
             // Now admit() refuses AND disk spill fails (disk_space_floor_bytes == UINT64_MAX):
             // t2 MUST survive intact in RAM!
@@ -5016,10 +5260,3585 @@ void same_session_eviction_and_supersede_cases() {
             chat.kept.prompt_was(8000);
             chat.kept.leave();
             check(chat.kept.parked() == 1 && chat.kept.max_reach(t2 + text(825, 5)) == 2499,
-                  "WHI-1644-9d: failed RAM admission + failed disk spill preserved t2 fallback in RAM");
+                  "conv-cache-9d: failed RAM admission + failed disk spill preserved t2 fallback in RAM");
 
             std::error_code ec;
             std::filesystem::remove_all(std::filesystem::path(dir), ec);
+        }
+#endif
+    }
+}
+
+void whi1670_eager_eviction_and_spill_skip_cases() {
+    struct BigRowFake : Fake {
+        size_t row_bytes() const { return 128; }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            ++save_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                uint8_t* p = dst + (size_t) i * 128;
+                std::memset(p, 0, 128);
+                std::memcpy(p, &a[(size_t) (first + i)], 8);
+                std::memcpy(p + 8, &b[(size_t) (first + i)], 8);
+            }
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            (void) count;
+            ++load_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint8_t* p = src + (size_t) (first - from + i) * 128;
+                std::memcpy(&a[(size_t) (first + i)], p, 8);
+                std::memcpy(&b[(size_t) (first + i)], p + 8, 8);
+            }
+        }
+    };
+
+    auto make_spill_stub = [](size_t& spill_calls, uint64_t& next_key,
+                              std::vector<std::vector<int32_t>>* spilled_tokens = nullptr) {
+        return [&spill_calls, &next_key, spilled_tokens](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                                         const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+            ++spill_calls;
+            if (spilled_tokens) spilled_tokens->push_back(payload.tokens);
+            const uint64_t k = ++next_key;
+            return {strata::poly::DiskConvSpillStatus::ready, k, "stub_conv_" + std::to_string(k) + ".bin", {}};
+        };
+    };
+
+    // 1. tight-RAM multi-turn regression (Qwen4 thinking stripping + --batch 2 adopt() across 6 turns):
+    //    Even under abundant RAM (64 MiB, 4 slots), parking each new turn immediately drops the prior
+    //    same-session RAM snapshot so RAM never hoards 4 snapshots and zero obsolete SSD spills occur.
+    //    Verified on BOTH non-disk-store `park()` (with legacy spill callback) AND `.bcs` `park_with_disk()`.
+    {
+        const std::vector<int32_t> sys = text(901, 1000);
+        const std::vector<int32_t> hdr = text(902, 3);
+        const std::vector<int32_t> think = text(903, 2);
+
+        auto run_multiturn = [&](bool with_disk_store) {
+            size_t legacy_spill_calls = 0;
+            uint64_t next_key = 0;
+            std::string disk_dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            o.read_disk_env = false;
+            if (!with_disk_store) {
+                o.spill_disk_conv = make_spill_stub(legacy_spill_calls, next_key);
+            } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                disk_dir = disk_test_dir("whi1670_multiturn");
+                o.disk_dir = disk_dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+#endif
+            }
+            {
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-1: .bcs disk tier enabled");
+#endif
+
+            std::vector<int32_t> hist = sys + text(904, 1500);
+            int64_t cur_turn = (int64_t) hist.size();
+            std::vector<int32_t> p = hist + hdr + think;   // Turn 1: 2505 tokens
+            std::vector<int32_t> req = p;
+            chat.ask(req, 0, cur_turn, /*prefix=*/1000, /*auto_capture=*/true);
+            chat.kept.leave();   // Parks Turn 1
+            check(chat.kept.parked() == 1, "eager-evict-1: Turn 1 parked");
+
+            // Turns 2..6 alternate between:
+            //  - even turns: `--batch 2` adopt() exact-prefix continuation (no checkpoint at prior tip!)
+            //  - odd turns: Qwen4 thinking-stripped continuation past prior `turn_at` (including Turn 5
+            //    where a long stripped thinking tail makes Turn 5 SHORTER than Turn 4!)
+            for (int turn_idx = 2; turn_idx <= 6; ++turn_idx) {
+                if (turn_idx % 2 == 0) {
+                    // Simulate `--batch 2` from_slot(): adopt prior prompt + non-stripped reply, extend to next turn.
+                    const std::vector<int32_t> adopted = p + text(910 + turn_idx, 120);
+                    chat.e.reset();
+                    chat.e.eval(adopted.data(), (int64_t) adopted.size());
+                    chat.kept.adopt(adopted);
+                    // On Turn 4, append a long thinking tail so Turn 5 can strip it and end shorter than Turn 4.
+                    hist = adopted + text(920 + turn_idx, 150);
+                    cur_turn = (int64_t) hist.size();
+                    p = (turn_idx == 4) ? (hist + hdr + text(929, 800)) : (hist + hdr + think);
+                    req = p;
+                    check(chat.ask(req, 0, cur_turn, /*prefix=*/1000) == (int64_t) adopted.size(),
+                          "eager-evict-1: batch adopt() turn resumed cleanly from adopted sequence");
+                    chat.kept.leave();
+                } else {
+                    // Qwen4 thinking-stripped turn: diverges right after prior `cur_turn`.
+                    hist = hist + hdr + text(930 + turn_idx, 180);
+                    cur_turn = (int64_t) hist.size();
+                    p = hist + hdr + think;
+                    req = p;
+                    const int64_t resumed = chat.ask(req, 0, cur_turn, /*prefix=*/1000);
+                    check(resumed > 1000, "eager-evict-1: thinking-stripped turn resumed from prior last_turn");
+                    chat.kept.leave();
+                }
+                const size_t max_single_snap = p.size() * 128 + (size_t) o.checkpoints * (64u << 10);
+                check(chat.kept.parked() == 1,
+                      "eager-evict-1: single session always holds at most 1 parked RAM snapshot across turns");
+                check(chat.kept.parked_bytes() <= max_single_snap,
+                      "eager-evict-1: parked RAM stays bounded to 1 snapshot instead of hoarding old turns");
+                check(chat.kept.max_reach(p + text(940 + turn_idx, 5)) == (int64_t) p.size() - 1,
+                      "eager-evict-1: latest turn tip is reachable in RAM");
+                check(legacy_spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "eager-evict-1: zero legacy SSD spills on same-session turn replacement");
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) {
+                    chat.kept.flush_disk();
+                    check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                          "eager-evict-1: zero .bcs SSD spills on same-session turn replacement");
+                }
+#endif
+            }
+            // Bit-for-bit restore verification on final Turn 6
+            std::vector<int32_t> probe = p + text(950, 10);
+                check(chat.ask(probe, 0, (int64_t) p.size(), /*prefix=*/1000) == (int64_t) p.size() - 1,
+                      "eager-evict-1: final Turn 6 restores bit-for-bit from RAM");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!disk_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+            }
+#endif
+        };
+
+        run_multiturn(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_multiturn(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 2. `park_checkpoints = 2` compaction across 5 consecutive turns (both exact-prefix & thinking-stripped),
+    //    verified on BOTH legacy `park()` AND `.bcs` `park_with_disk()` (incl. tight 1 MiB budget parity!).
+    {
+        auto run_compaction = [&](bool with_disk_store) {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            std::string disk_dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 512;
+            o.park_min = 500;
+            o.park_checkpoints = 2;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            o.read_disk_env = false;
+            if (!with_disk_store) {
+                o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+            } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                disk_dir = disk_test_dir("whi1670_compact");
+                o.disk_dir = disk_dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+#endif
+            }
+
+            {
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-2: .bcs disk tier enabled");
+#endif
+
+            const std::vector<int32_t> sys = text(951, 1000);
+            const std::vector<int32_t> hdr = text(952, 3);
+            const std::vector<int32_t> think = text(953, 2);
+            std::vector<int32_t> hist = sys + text(954, 1500);
+            int64_t tpos = (int64_t) hist.size();
+            std::vector<int32_t> p = hist + hdr + think;
+            std::vector<int32_t> req = p;
+            chat.ask(req, 0, tpos, /*prefix=*/1000, /*auto_capture=*/true);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-2: Turn 1 parked with park_checkpoints=2");
+
+            for (int turn_idx = 2; turn_idx <= 5; ++turn_idx) {
+                if (turn_idx % 2 == 0) {
+                    hist = p + text(960 + turn_idx, 900);
+                    tpos = (int64_t) hist.size();
+                    p = hist + hdr + think;
+                } else {
+                    hist = hist + hdr + text(970 + turn_idx, 700);
+                    tpos = (int64_t) hist.size();
+                    p = hist + hdr + think;
+                }
+                req = p;
+                chat.ask(req, 0, tpos, /*prefix=*/1000);
+                chat.kept.leave();
+                check(chat.kept.parked() == 1,
+                      "eager-evict-2: park_checkpoints=2 eagerly drops prior same-session turn");
+                check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "eager-evict-2: zero legacy SSD spills under park_checkpoints=2");
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) {
+                    chat.kept.flush_disk();
+                    check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                          "eager-evict-2: zero .bcs SSD spills under park_checkpoints=2");
+                }
+#endif
+                std::vector<int32_t> div_turn(p.begin(), p.begin() + (std::ptrdiff_t) tpos);
+                div_turn = div_turn + text(980 + turn_idx, 20);
+                check(chat.kept.max_reach(div_turn) == tpos,
+                      "eager-evict-2: preserved last_turn checkpoint remains reachable after compaction");
+                check(chat.kept.max_reach(p + text(985 + turn_idx, 5)) == (int64_t) p.size() - 1,
+                      "eager-evict-2: latest tip remains reachable after compaction");
+            }
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!disk_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+            }
+#endif
+        };
+
+        run_compaction(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_compaction(/*with_disk_store=*/true);
+
+        // Tight 1 MiB budget compaction parity on `.bcs` `park_with_disk()` (M4):
+        // 6000 rows * 128 B = 750 KiB; 6 marks * 64 KiB = 384 KiB -> 1134 KiB > 1 MiB without compaction,
+        // but 2 marks * 64 KiB = 128 KiB -> 878 KiB <= 1 MiB AFTER `park_checkpoints = 2` compaction!
+        {
+            const std::string dir = disk_test_dir("whi1670_bcs_compact_fit");
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 1024;
+            o.park_min = 500;
+            o.park_checkpoints = 2;
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 16;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            {
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+                check(chat.kept.disk_enabled(), "eager-evict-2b: .bcs disk tier enabled");
+                std::vector<int32_t> p = text(989, 6000);
+                chat.ask(p, 0, /*turn=*/5995);
+                chat.kept.leave();
+                chat.kept.flush_disk();
+                check(chat.kept.parked() == 1,
+                      "eager-evict-2b: park_with_disk() compacted marks so 6000-token snapshot fits 1 MiB RAM");
+                check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                      "eager-evict-2b: park_with_disk() did not overflow to disk after park_checkpoints=2 compaction");
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::path(dir), ec);
+        }
+#endif
+    }
+
+    // 3. Checkpoint-poor `adopt()` past `turn_at` (`known_turn` metadata vs real recovery checkpoints — H3/L2):
+    //    (3a) Turn 1 adopted past `turn_at=1995` (no mark at 1995, only `known_turn=1995`), followed by Turn 2
+    //         WITH a real checkpoint at `2295` -> Turn 2 safely supersedes and eagerly drops Turn 1 (`parked == 1`).
+    //    (3b) H3 recovery protection: Turn 1 has marks `[1995, 1999]`; Turn 2 is adopted past `2295` so Turn 2
+    //         has `known_turn=2295` but ONLY mark `[2299]` (NO checkpoint at 2295!). Turn 2 MUST NOT eagerly
+    //         delete Turn 1 (`parked == 2`), so Turn 3 stripping thinking at 2295 resumes from Turn 1 at 1999
+    //         (NOT 0!), and once Turn 3 captures real `[2595, 2599]` and parks, it drops BOTH Turn 1 and Turn 2!
+    //    (3c) H3 `last_prefix` protection: Turn 1 carries a `last_prefix=1200` mark (auto-prefix capture
+    //         unavailable), Turn 2 is adopted past 1200 without a mark at 1200 -> Turn 2 does NOT drop Turn 1.
+    {
+        // 3a: Turn 1 adopted past `turn_at=1995`, Turn 2 carries real mark at `2295`
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(991, 1000);
+            const std::vector<int32_t> hdr = {248045, 74455};
+            const std::vector<int32_t> u1 = sys + text(992, 995);   // 1995 tokens
+            const std::vector<int32_t> t1 = u1 + hdr + text(993, 3);      // 2000 tokens, turn_at=1995
+            const std::vector<int32_t> t2 = u1 + hdr + text(994, 298) + hdr + text(995, 3);   // 2300 tokens, turn_at=2295
+
+            chat.e.eval(t1.data(), 1999);
+            chat.kept.adopt(std::vector<int32_t>(t1.begin(), t1.begin() + 1999));
+            chat.kept.turn_at(1995);
+            chat.kept.prefix_at(1000);
+            chat.kept.before(1999, true);
+            chat.e.eval(t1.data() + 1999, 1);
+            chat.kept.read(t1.data() + 1999, 1);
+            chat.kept.prompt_was(2000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-3a: checkpoint-poor adopted Turn 1 parked without mark at 1995");
+
+            std::vector<int32_t> r2 = t2;
+            chat.ask(r2, 0, /*turn=*/2295, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1,
+                  "eager-evict-3a: Turn 2 with real turn_at checkpoint eagerly evicted Turn 1 via known_turn");
+            check(chat.kept.max_reach(t2 + text(996, 5)) == 2299,
+                  "eager-evict-3a: Turn 2 is the sole surviving snapshot");
+        }
+
+        // 3b: H3 — Deeper adopted Turn 2 lacking checkpoint at its own `known_turn=2295` must NOT delete Turn 1!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(997, 1000);
+            const std::vector<int32_t> hdr = {248045, 74455};
+            const std::vector<int32_t> a1 = sys + text(998, 995) + hdr + text(999, 3);           // 2000, marks [1995, 1999]
+            const std::vector<int32_t> a2_hist = a1 + text(1000, 295);                           // 2295
+            const std::vector<int32_t> a2 = a2_hist + hdr + text(1001, 3);                       // 2300, adopted past 2295
+            const std::vector<int32_t> a3 = a2_hist + hdr + text(1002, 298) + hdr + text(1003, 3);  // 2600, strips thinking at 2295
+
+            std::vector<int32_t> r1 = a1;
+            chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-3b: Turn 1 parked with marks [1995, 1999]");
+
+            chat.e.reset();
+            chat.e.eval(a2.data(), 2299);
+            chat.kept.adopt(std::vector<int32_t>(a2.begin(), a2.begin() + 2299));
+            chat.kept.turn_at(2295);
+            chat.kept.prefix_at(1000);
+            chat.kept.before(2299, true);
+            chat.e.eval(a2.data() + 2299, 1);
+            chat.kept.read(a2.data() + 2299, 1);
+            chat.kept.prompt_was(2300);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-3b: checkpoint-poor adopted Turn 2 (missing 2295 mark) preserved Turn 1 fallback");
+
+            // Turn 3 strips thinking at 2295: MUST resume from Turn 1 at 1999 (NOT 0!)
+            std::vector<int32_t> r3 = a3;
+            check(chat.ask(r3, 0, /*turn=*/2595, /*prefix=*/1000) == 1999,
+                  "eager-evict-3b: Turn 3 recovered at Turn 1's 1999 checkpoint instead of 0");
+            chat.kept.leave();
+            // Turn 3 carries real checkpoint at 2595 -> eagerly drops BOTH Turn 1 and Turn 2!
+            check(chat.kept.parked() == 1,
+                  "eager-evict-3b: Turn 3 with real 2595 checkpoint eagerly dropped both Turn 1 and Turn 2");
+            check(chat.kept.max_reach(a3 + text(1004, 5)) == 2599, "eager-evict-3b: Turn 3 is sole surviving snapshot");
+        }
+
+        // 3c: H3 — `old` carrying unbacked `last_prefix=1200` mark is NOT dropped by deeper adopted `cur_` lacking 1200
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1005, 1200);
+            const std::vector<int32_t> a1 = sys + text(1006, 800);
+            const std::vector<int32_t> a2 = a1 + text(1007, 400);
+            // Ask with prefix=1200 but auto_capture=false (simulates auto-prefix capture unavailable/skipped)
+            std::vector<int32_t> r1 = a1;
+            chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1200, /*auto_capture=*/false);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-3c: Turn 1 parked with last_prefix=1200 mark");
+
+            chat.e.reset();
+            chat.e.eval(a1.data(), (int64_t) a1.size());
+            chat.kept.adopt(a1);
+            std::vector<int32_t> r2 = a2;
+            chat.ask(r2, 0, /*turn=*/2395, /*prefix=*/1200, /*auto_capture=*/false);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-3c: Turn 2 lacking 1200 mark preserved Turn 1's unbacked last_prefix=1200 checkpoint");
+            check(chat.kept.max_reach(sys + text(1008, 200)) == 1200,
+                  "eager-evict-3c: sibling session still recovers at 1200");
+        }
+
+        // 3d: Repeated consecutive checkpoint-poor adoptions (6 turns: A1 rich, A2..A6 adopted past known_turn):
+        //     Must stay bounded to <= 2 RAM snapshots (latest + single deepest fallback), NEVER accumulating 4+!
+        //     Then a turn with its own real `last_turn` checkpoint collapses RAM back to 1 snapshot.
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/8);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1170, 1000);
+            const std::vector<int32_t> hdr = {248045, 74455};
+            std::vector<int32_t> cur_seq = sys + text(1171, 995) + hdr + text(1172, 3);   // 2000, turn=1995
+            std::vector<int32_t> r1 = cur_seq;
+            chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-3d: A1 parked");
+
+            int64_t prev_tip = 1999;
+            int64_t last_turn_pos = 1995;
+            for (int t = 2; t <= 6; ++t) {
+                cur_seq = cur_seq + text(1173 + t, 295);
+                last_turn_pos = (int64_t) cur_seq.size();
+                cur_seq = cur_seq + hdr + text(1180 + t, 3);
+                const int64_t n = (int64_t) cur_seq.size();
+                chat.e.reset();
+                chat.e.eval(cur_seq.data(), n - 1);
+                chat.kept.adopt(std::vector<int32_t>(cur_seq.begin(), cur_seq.end() - 1));
+                chat.kept.turn_at(last_turn_pos);   // adopted past its own turn_at -> no checkpoint at last_turn_pos
+                chat.kept.prefix_at(1000);
+                chat.kept.before(n - 1, true);
+                chat.e.eval(&cur_seq.back(), 1);
+                chat.kept.read(&cur_seq.back(), 1);
+                chat.kept.prompt_was(n);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2,
+                      "eager-evict-3d: consecutive checkpoint-poor adoption stays bounded at 2 snapshots (latest + deepest fallback)");
+                check(chat.kept.evictions() == 0 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "eager-evict-3d: dominated predecessors dropped eagerly with zero evictions and zero spills");
+                // Thinking-stripped probe diverging at last_turn_pos MUST hit prev_tip!
+                std::vector<int32_t> strip_probe(cur_seq.begin(), cur_seq.begin() + (std::ptrdiff_t) last_turn_pos);
+                strip_probe = strip_probe + hdr + text(1190 + t, 18);
+                check(chat.kept.max_reach(strip_probe) == prev_tip,
+                      "eager-evict-3d: deepest fallback predecessor remains reachable for thinking-stripped turn");
+                prev_tip = n - 1;
+            }
+            // Turn 7 with a real last_turn checkpoint collapses RAM back to 1 snapshot!
+            std::vector<int32_t> t7(cur_seq.begin(), cur_seq.begin() + (std::ptrdiff_t) last_turn_pos);
+            t7 = t7 + hdr + text(1198, 293);
+            const int64_t t7_turn = (int64_t) t7.size();
+            t7 = t7 + hdr + text(1199, 3);
+            std::vector<int32_t> r7 = t7;
+            check(chat.ask(r7, 0, t7_turn, /*prefix=*/1000) == 3199,
+                  "eager-evict-3d: Turn 7 stripping thinking at A6's turn_at recovered A5's 3199 checkpoint");
+            chat.kept.leave();
+            check(chat.kept.parked() == 1 && spill_calls == 0,
+                  "eager-evict-3d: Turn 7 with real last_turn checkpoint collapsed RAM back to 1 snapshot");
+        }
+
+        // 3e: Eager drop mask rescues `last_prefix` carrier against the FINAL survivor set even when a
+        //     later-stamped droppable candidate carries the same position as an ordinary periodic checkpoint!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 1200;
+            o.park_min = 500;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1481, 1200);
+            const std::vector<int32_t> y_tok = sys + text(1482, 800);    // 2000, ordinary periodic 1200 mark (last_prefix=-1!)
+            const std::vector<int32_t> x_tok = y_tok + text(1483, 200);  // 2200, last_prefix=1200 (auto_capture=false)
+            const std::vector<int32_t> z_tok = x_tok + text(1484, 300);  // 2500, adopted past 1200 -> lacks 1200 mark!
+
+            // Park deeper X FIRST (stamp=1, last_prefix=1200, no auto-prefix capture)
+            std::vector<int32_t> rx = x_tok;
+            chat.ask(rx, 0, /*turn=*/2195, /*prefix=*/1200, /*auto_capture=*/false);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-3e: deeper X parked with last_prefix=1200");
+
+            // Park shallower Y SECOND (stamp=2 > X, ordinary periodic mark at 1200, last_prefix=-1) WITHOUT resume():
+            chat.e.reset();
+            chat.e.eval(y_tok.data(), 1199);
+            chat.kept.adopt(std::vector<int32_t>(y_tok.begin(), y_tok.begin() + 1199));
+            chat.e.eval(y_tok.data() + 1199, 1);
+            chat.kept.read(y_tok.data() + 1199, 1);
+            chat.kept.before(1200, false);   // ordinary periodic checkpoint at 1200 (NOT prefix_at!)
+            chat.e.eval(y_tok.data() + 1200, 799);
+            chat.kept.read(y_tok.data() + 1200, 799);
+            chat.kept.before(1999, true);
+            chat.e.eval(y_tok.data() + 1999, 1);
+            chat.kept.read(y_tok.data() + 1999, 1);
+            chat.kept.prompt_was(2000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-3e: both X (stamp=1, last_prefix=1200) and Y (stamp=2, ordinary 1200) coexist before Z");
+
+            // Park Z (adopted past 1200, missing 1200 mark): Pass A marks both X and Y to drop,
+            // Pass B2 MUST rescue X against the final survivor set so 1200 is not lost!
+            chat.e.reset();
+            chat.e.eval(x_tok.data(), (int64_t) x_tok.size());
+            chat.kept.adopt(x_tok);
+            chat.kept.turn_at(2495);
+            chat.kept.prefix_at(1200);
+            chat.e.eval(z_tok.data() + 2200, 295);
+            chat.kept.read(z_tok.data() + 2200, 295);
+            chat.kept.before(2495, false);
+            chat.e.eval(z_tok.data() + 2495, 4);
+            chat.kept.read(z_tok.data() + 2495, 4);
+            chat.kept.before(2499, true);
+            chat.e.eval(z_tok.data() + 2499, 1);
+            chat.kept.read(z_tok.data() + 2499, 1);
+            chat.kept.prompt_was(2500);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-3e: X carrying last_prefix=1200 rescued after Y (ordinary periodic 1200) was dropped");
+            check(chat.kept.max_reach(sys + text(1485, 50)) == 1200,
+                  "eager-evict-3e: static prefix 1200 remains reachable via rescued X");
+        }
+
+        // 3f: Round-4 H1 — Eager eviction of A2 ([2195, 2199]) MUST NOT destroy A1 ([1995, 1999]) when
+        //     surviving competing sibling A3 ([2299], missing its known_turn=2295) relies on A1 as its sole fallback!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1501, 1000);
+            const std::vector<int32_t> a1 = sys + text(1502, 995) + text(1503, 5);      // 2000, marks [1995, 1999]
+            const std::vector<int32_t> a2 = a1 + text(1504, 195) + text(1505, 5);       // 2200, marks [2195, 2199]
+            const std::vector<int32_t> a3_hist = a1 + text(1506, 295);                  // 2295 (diverges from A2 at 2000)
+            const std::vector<int32_t> a3 = a3_hist + text(1507, 5);                    // 2300, [2299] only (missing 2295!)
+            const std::vector<int32_t> a4 = a3_hist + text(1508, 300) + text(1509, 5);  // strips thinking at 2295
+
+            // 1) Park A1 ([1995, 1999])
+            std::vector<int32_t> r1 = a1;
+            chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1000);
+            chat.kept.leave();
+            // 2) Adopt A3 ([2299], missing known_turn=2295) -> A1 survives as A3's fallback (parked == 2)
+            chat.e.reset();
+            chat.e.eval(a3.data(), 2299);
+            chat.kept.adopt(std::vector<int32_t>(a3.begin(), a3.begin() + 2299));
+            chat.kept.turn_at(2295);
+            chat.kept.prefix_at(1000);
+            chat.kept.before(2299, true);
+            chat.e.eval(a3.data() + 2299, 1);
+            chat.kept.read(a3.data() + 2299, 1);
+            chat.kept.prompt_was(2300);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-3f: A1 and checkpoint-poor A3 both parked");
+
+            // 3) Adopt divergent A2 ([2195, 2199]): A2 has its own turn mark, but MUST NOT eagerly drop A1
+            //    because surviving competing sibling A3 still needs A1 as its sole fallback <= 2295!
+            chat.e.reset();
+            chat.e.eval(a2.data(), 2195);
+            chat.kept.adopt(std::vector<int32_t>(a2.begin(), a2.begin() + 2195));
+            chat.kept.turn_at(2195);
+            chat.kept.prefix_at(1000);
+            chat.kept.before(2195, false);
+            chat.e.eval(a2.data() + 2195, 4);
+            chat.kept.read(a2.data() + 2195, 4);
+            chat.kept.before(2199, true);
+            chat.e.eval(a2.data() + 2199, 1);
+            chat.kept.read(a2.data() + 2199, 1);
+            chat.kept.prompt_was(2200);
+            chat.kept.leave();
+            check(chat.kept.parked() == 3,
+                  "eager-evict-3f: parking A2 preserved A1 because surviving sibling A3 needs A1's 1999 fallback");
+            std::vector<int32_t> r4 = a4;
+            check(chat.ask(r4, 0, /*turn=*/2595, /*prefix=*/1000) == 1999,
+                  "eager-evict-3f: A3's thinking-stripped continuation recovered 1999 from preserved A1 (not 0)");
+        }
+    }
+
+    // 4. Shared-prefix concurrent sibling isolation under eager eviction:
+    //    (4a) Two concurrent siblings A and B sharing `sys(1000)` (`auto_prefix_mib > 0`, `prefix_at = 1000`)
+    //         interleave turns: each session eagerly replaces ONLY its own old snapshot and NEVER touches
+    //         its concurrent sibling (`parked == 2`, zero disk spills).
+    //    (4b) `--shared-prefix-mib 0` (no `prefix_at`, no `pinned_`): siblings with `old_end - last_turn > 64`
+    //         never eagerly evict each other.
+    //    (4c) Bare static prefix slot `sys(1000)` parked without `pinned_`/`auto_prefixes_` is NOT eagerly
+    //         dropped when a deeper session adopted past 1000 (without mark at 1000) parks with `prefix_at=1000`.
+    {
+        // 4a: Interleaved concurrent siblings A and B sharing `sys(1000)`
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 6;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1001, 1000);
+            const std::vector<int32_t> hdr = text(1002, 3);
+            const std::vector<int32_t> think = text(1003, 2);
+            const std::vector<int32_t> a_h1 = sys + text(1004, 1500);
+            const std::vector<int32_t> a1 = a_h1 + hdr + think;                           // 2505, turn=2500
+            const std::vector<int32_t> b_h1 = sys + text(1005, 1600);
+            const std::vector<int32_t> b1 = b_h1 + hdr + think;                           // 2605, turn=2600
+            const std::vector<int32_t> a_h2 = a_h1 + hdr + text(1006, 200);
+            const std::vector<int32_t> a2 = a_h2 + hdr + think;                           // 2708, turn=2703 (thinking stripped)
+            const std::vector<int32_t> b2 = b1 + text(1007, 250) + hdr + think;           // 2860, turn=2855 (adopted exact prefix)
+
+            std::vector<int32_t> ra1 = a1;
+            chat.ask(ra1, 0, 2500, /*prefix=*/1000, /*auto_capture=*/true);
+            chat.kept.leave();
+            std::vector<int32_t> rb1 = b1;
+            chat.ask(rb1, 0, 2600, /*prefix=*/1000, /*auto_capture=*/true);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-4a: concurrent siblings A1 and B1 both parked");
+
+            // A advances to Turn 2 (thinking stripped) and parks -> drops A1, preserves B1!
+            std::vector<int32_t> ra2 = a2;
+            check(chat.ask(ra2, 0, 2703, /*prefix=*/1000) == 2500, "eager-evict-4a: A2 resumed from A1 last_turn");
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-4a: A2 eagerly replaced A1 while sparing sibling B1");
+            check(chat.kept.max_reach(a2 + text(1008, 5)) == (int64_t) a2.size() - 1, "eager-evict-4a: A2 parked");
+            check(chat.kept.max_reach(b1 + text(1009, 5)) == (int64_t) b1.size() - 1, "eager-evict-4a: sibling B1 intact");
+
+            // B advances to Turn 2 via batch adopt() and parks -> drops B1, preserves A2!
+            chat.e.reset();
+            chat.e.eval(b1.data(), (int64_t) b1.size());
+            chat.kept.adopt(b1);
+            std::vector<int32_t> rb2 = b2;
+            check(chat.ask(rb2, 0, 2855, /*prefix=*/1000) == (int64_t) b1.size(),
+                  "eager-evict-4a: B2 resumed from adopted B1");
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-4a: B2 eagerly replaced B1 while sparing sibling A2");
+            check(chat.kept.max_reach(a2 + text(1008, 5)) == (int64_t) a2.size() - 1, "eager-evict-4a: sibling A2 intact");
+            check(chat.kept.max_reach(b2 + text(1010, 5)) == (int64_t) b2.size() - 1, "eager-evict-4a: B2 parked");
+            check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "eager-evict-4a: zero SSD spills across interleaved sibling turns");
+        }
+
+        // 4b: `--shared-prefix-mib 0` (no prefix_at, no pinned_): siblings with mid-prompt turn_at survive
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1011, 1000);
+            const std::vector<int32_t> s1 = sys + text(1012, 1500);   // 2500, turn=1000 (end - turn = 1499 > 64)
+            const std::vector<int32_t> s2 = sys + text(1013, 1700);   // 2700, turn=2500
+            std::vector<int32_t> r1 = s1;
+            chat.ask(r1, 0, /*turn=*/1000);
+            chat.kept.leave();
+            std::vector<int32_t> r2 = s2;
+            chat.ask(r2, 0, /*turn=*/2500);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-4b: shared-prefix siblings survived under abundant RAM");
+            check(chat.kept.max_reach(s1 + text(1014, 5)) == 2499 &&
+                      chat.kept.max_reach(s2 + text(1015, 5)) == 2699,
+                  "eager-evict-4b: both sibling snapshots remain reachable");
+        }
+
+        // 4c: Bare static-prefix slot (not backed by pinned_/auto_prefixes_) protected from eager drop
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1016, 1000);
+            const std::vector<int32_t> a1 = sys + text(1017, 1500);
+            std::vector<int32_t> rsys = sys;
+            chat.ask(rsys, 0);
+            chat.kept.leave();   // Bare static prefix parked at 999 (<= known_prefix 1000)
+
+            chat.e.reset();
+            chat.e.eval(sys.data(), (int64_t) sys.size());
+            chat.kept.adopt(sys);
+            std::vector<int32_t> ra1 = a1;
+            chat.ask(ra1, 0, /*turn=*/2495, /*prefix=*/1000);
+            chat.kept.leave();   // Deeper session lacks checkpoint at 999 -> must NOT drop bare static prefix!
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4c: bare static-prefix slot protected when not covered by newer or prefix cache");
+            check(chat.kept.max_reach(sys + text(1018, 5)) == 999,
+                  "eager-evict-4c: sibling session can still hit bare static-prefix slot");
+        }
+
+        // 4d: H2 variant 1 — Two siblings sharing 2000 tokens with NO prefix_at and NO pin, diverging
+        //     immediately at 2000 (A: turn=2000, end=2004; B: turn=2305, end=2309) MUST both survive!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> shared = text(1101, 2000);
+            std::vector<int32_t> sib_a = shared + text(1102, 5);
+            std::vector<int32_t> sib_b = shared + text(1103, 305) + text(1104, 5);
+            if (sib_a[2000] == sib_b[2000]) sib_b[2000] = (sib_b[2000] + 1) % 50000;
+            std::vector<int32_t> ra = sib_a;
+            chat.ask(ra, 0, /*turn=*/2000);
+            chat.kept.leave();
+            std::vector<int32_t> rb = sib_b;
+            chat.ask(rb, 0, /*turn=*/2305);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4d: divergent siblings with no prefix_at both survived under abundant RAM");
+            check(chat.kept.max_reach(sib_a + text(1105, 5)) == 2004 &&
+                      chat.kept.max_reach(sib_b + text(1106, 5)) == 2309,
+                  "eager-evict-4d: sibling A kept full 2004 reach (not degraded to 2000)");
+        }
+
+        // 4e: H2 variant 2 — A shorter matching pin (1000 tokens) MUST NOT relax the near-tip check
+        //     for two siblings sharing 2000 tokens without explicit `prefix_at`!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            o.pin_mib = 8;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> short_pin = text(1111, 1000);
+            const std::vector<int32_t> shared2000 = short_pin + text(1112, 1000);
+            std::vector<int32_t> p = short_pin;
+            chat.ask(p, 0);
+            check(chat.kept.pin_current("short", /*resident=*/false) == Conversations<BigRowFake>::Restored::ok,
+                  "eager-evict-4e: pinned shorter 1000-token prefix");
+            chat.kept.drop();
+            chat.e.reset();
+
+            const std::vector<int32_t> sib_a = shared2000 + text(1113, 1500);   // 3500, turn=2000 (end - turn = 1499 > 64)
+            const std::vector<int32_t> sib_b = shared2000 + text(1114, 1700) + text(1115, 5);   // 3705, turn=3700
+            std::vector<int32_t> ra = sib_a;
+            chat.ask(ra, 0, /*turn=*/2000);
+            chat.kept.leave();
+            std::vector<int32_t> rb = sib_b;
+            chat.ask(rb, 0, /*turn=*/3700);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4e: shorter matching pin did not relax near-tip sibling guard");
+            check(chat.kept.max_reach(sib_a + text(1116, 5)) == 3499 &&
+                      chat.kept.max_reach(sib_b + text(1117, 5)) == 3704,
+                  "eager-evict-4e: both siblings preserved despite shorter matching pin");
+        }
+
+        // 4f: M3 — An unverified lazy disk pin (even with a loader installed) MUST NOT justify dropping
+        //     the sole RAM copy of a bare static-prefix slot!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            o.load_disk_pin = [](const std::string&, const strata::poly::PrefixStreamLoader&) {
+                return strata::poly::DiskPrefixLoad::corrupt;
+            };
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1121, 1000);
+            const std::vector<int32_t> a1 = sys + text(1122, 1500);
+            std::vector<int32_t> rsys = sys;
+            chat.ask(rsys, 0);
+            chat.kept.leave();   // Sole RAM copy at 999
+            check(chat.kept.register_disk_pin("lazy_sys", std::vector<int32_t>(sys.begin(), sys.begin() + 999),
+                                              "/nonexistent/lazy.bin", 1234, 1, /*disk_verified=*/false),
+                  "eager-evict-4f: registered unverified lazy disk pin");
+
+            chat.e.reset();
+            chat.e.eval(sys.data(), (int64_t) sys.size());
+            chat.kept.adopt(sys);
+            std::vector<int32_t> ra1 = a1;
+            chat.ask(ra1, 0, /*turn=*/2495, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4f: unverified lazy disk pin did not justify dropping bare static-prefix RAM slot");
+            // Actual resume() on a sibling recovers from the RAM copy even though the lazy disk loader fails!
+            std::vector<int32_t> sib = sys + text(1123, 50);
+            check(chat.ask(sib, 0) == 999,
+                  "eager-evict-4f: sibling resume() succeeded from surviving RAM copy despite corrupt disk pin");
+        }
+
+        // 4g: M2 — Cancelled/partial branch reaching `every=2048` checkpoint without reaching a new `turn_at`
+        //     MUST NOT eagerly delete the completed predecessor!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 2048;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1131, 1000);
+            const std::vector<int32_t> hdr = text(1132, 3);
+            const std::vector<int32_t> hist = sys + text(1133, 995);                  // 1995
+            const std::vector<int32_t> t1 = hist + hdr + text(1134, 2);               // 2000, turn=1995
+            const std::vector<int32_t> t2 = hist + hdr + text(1135, 995) + hdr + text(1136, 2);   // 2998, turn=2993
+
+            std::vector<int32_t> r1 = t1;
+            chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-4g: completed Turn 1 parked");
+
+            // Resume Turn 2 at 1995, read past every=2048, then cancel BEFORE reaching turn_at=2993!
+            check(chat.kept.resume(t2) == 1995, "eager-evict-4g: branched at 1995");
+            chat.kept.turn_at(2993);
+            chat.kept.prefix_at(1000);
+            chat.e.eval(t2.data() + 1995, 53);
+            chat.kept.read(t2.data() + 1995, 53);
+            chat.kept.before(2048, false);
+            chat.e.eval(t2.data() + 2048, 50);
+            chat.kept.read(t2.data() + 2048, 50);
+            chat.kept.prompt_was(2098);
+            chat.kept.leave();   // Parks cancelled partial branch at 2048 (no new turn reached!)
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4g: cancelled partial branch without new turn_at did not delete completed Turn 1");
+            check(chat.kept.max_reach(t1 + text(1137, 5)) == 1999,
+                  "eager-evict-4g: completed Turn 1 tip 1999 remains intact");
+        }
+
+        // 4h: L1 — Direct `adopt()` + `read()` after a prior turn with `turn_at` must NOT inherit stale `turn_`!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> shared = text(1141, 1500);
+            const std::vector<int32_t> s1 = shared + text(1142, 500);   // 2000
+            const std::vector<int32_t> s2 = shared + text(1143, 800);   // 2300
+            std::vector<int32_t> r1 = s1;
+            chat.ask(r1, 0, /*turn=*/1500, /*prefix=*/1000);   // sets request turn_ = 1500
+            chat.kept.leave();
+            chat.kept.turn_at(2200);
+            chat.e.reset();
+            chat.e.eval(s2.data(), 2299);
+            chat.kept.adopt(std::vector<int32_t>(s2.begin(), s2.begin() + 2299));
+            chat.kept.before(2299, true);
+            chat.e.eval(s2.data() + 2299, 1);
+            chat.kept.read(s2.data() + 2299, 1);
+            chat.kept.prompt_was(2300);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4h: adopt() cleared stale request turn_ so direct read() caused no false supersession");
+        }
+
+        // 4i: Same-opener (`<|im_start|>`) AND role-specific opener (`<|assistant|>` vs `<|user|>`) concurrent
+        //     siblings across:
+        //      (0) no prefix_at / no pin, (1) shorter matching pin, (2) newer-only prefix_at,
+        //      (3) older-only prefix_at (reverse direction via branch),
+        //      (4) BOTH reporting short prefix_at=500 (ChatML role-neutral opener),
+        //      (5) BOTH reporting short prefix_at=500 (GLM/DSML role-specific opener),
+        //      (6) Round-6 H1: Qwen4 siblings with prefix_at=500 where B has trailing reasoning effort
+        //          `[<|im_start|>, system]` at `new_turn=2305` (server.py:2541),
+        //      (7) Round-6 H1: Qwen4 siblings with prefix_at=500 where B has truncated 1-token header `[<|im_start|>]`,
+        //      (8) Round-6 H1: GLM/DSML siblings with differing 2nd header token (`<|assistant|><think>` vs `<|assistant|>\n`),
+        //      (9) Round-6 H1: GLM/DSML siblings where A has truncated 1-token header `[<|assistant|>]` (`old_end==old_turn+1`),
+        //     (10) Round-6 H1: Qwen4 siblings where A has `effort_position="end"` (`[<|im_start|>, system, ..., <|im_start|>, assistant]`)
+        //          and B branches with `[<|im_start|>, user]` at 2000.
+        //     ALL eleven sibling modes MUST preserve BOTH siblings in RAM!
+        //     Plus positive check: Qwen4 SAME SESSION where Turn 1 has `effort_position="end"` and Turn 2 strips
+        //     both effort turn and thinking MUST eagerly evict Turn 1 (`parked == 1`, zero disk spills).
+        {
+            constexpr int32_t kImStart = 248045;
+            constexpr int32_t kAssistant = 74455;
+            constexpr int32_t kUser = 846;
+            constexpr int32_t kSystem = 8948;
+            constexpr int32_t kGlmAssistant = 151337;
+            constexpr int32_t kGlmUser = 151336;
+            constexpr int32_t kNl = 198;
+            constexpr int32_t kThink = 248068;
+
+            for (int mode = 0; mode < 11; ++mode) {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 0;
+                o.pin_mib = (mode == 1) ? 8 : 0;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> short_pfx = text(1201 + mode * 10, 500);
+                const std::vector<int32_t> common2000 = short_pfx + text(1202 + mode * 10, 1500);
+                if (mode == 1) {
+                    std::vector<int32_t> rp = short_pfx;
+                    chat.ask(rp, 0);
+                    check(chat.kept.pin_current("short_pin", /*resident=*/false) ==
+                              Conversations<BigRowFake>::Restored::ok,
+                          "eager-evict-4i: pinned shorter 500-token prefix");
+                    chat.kept.drop();
+                    chat.e.reset();
+                }
+
+                std::vector<int32_t> sib_a = common2000;
+                std::vector<int32_t> sib_b = common2000;
+                const bool both_pfx = (mode >= 4);
+                int64_t expected_a_reach = 2004;
+                int64_t expected_b_reach = 2309;
+                if (mode == 5 || mode == 8 || mode == 9) {
+                    // Role-specific opener template (GLM/DSML): A starts with <|assistant|>, B starts with <|user|>
+                    if (mode == 5) {
+                        sib_a.insert(sib_a.end(), {kGlmAssistant, kNl, kThink, 41, 42});
+                    } else if (mode == 8) {
+                        // Differing 2nd header token: A has `<|assistant|> <think>`, B ends with `<|assistant|> \n`
+                        sib_a.insert(sib_a.end(), {kGlmAssistant, kThink, 40, 41, 42});
+                    } else {
+                        // mode 9: truncated 1-token header on A (`old_end == 2001 == old_turn + 1`)
+                        sib_a.insert(sib_a.end(), {kGlmAssistant, 42});
+                        expected_a_reach = 2001;
+                    }
+                    sib_b.insert(sib_b.end(), {kGlmUser, kNl});
+                    const std::vector<int32_t> body = text(1203 + mode * 10, 303);
+                    sib_b.insert(sib_b.end(), body.begin(), body.end());
+                    if (mode == 9) {
+                        sib_b.insert(sib_b.end(), {kGlmAssistant, 43});
+                        expected_b_reach = 2306;
+                    } else {
+                        sib_b.insert(sib_b.end(), {kGlmAssistant, kNl, kThink, 41, 43});
+                    }
+                } else {
+                    // Role-neutral opener template (ChatML/Qwen4)
+                    if (mode == 10) {
+                        // A has trailing `effort_position="end"` system turn + assistant header
+                        sib_a.insert(sib_a.end(), {kImStart, kSystem, kNl});
+                        const std::vector<int32_t> eff = text(1206 + mode * 10, 20);
+                        sib_a.insert(sib_a.end(), eff.begin(), eff.end());
+                        sib_a.insert(sib_a.end(), {kImStart, kAssistant, kNl, kThink, 42});
+                        expected_a_reach = (int64_t) sib_a.size() - 1;
+                    } else {
+                        sib_a.insert(sib_a.end(), {kImStart, kAssistant, kNl, kThink, 42});
+                    }
+                    sib_b.insert(sib_b.end(), {kImStart, kUser, kNl});
+                    const std::vector<int32_t> body = text(1203 + mode * 10, 302);
+                    sib_b.insert(sib_b.end(), body.begin(), body.end());
+                    if (mode == 6) {
+                        // Round-6 H1: B ends with trailing `effort_position="end"` `[<|im_start|>, system]` at 2305!
+                        sib_b.insert(sib_b.end(), {kImStart, kSystem, kNl, 50, 51});
+                        const std::vector<int32_t> eff = text(1207 + mode * 10, 15);
+                        sib_b.insert(sib_b.end(), eff.begin(), eff.end());
+                        sib_b.insert(sib_b.end(), {kImStart, kAssistant, kNl, kThink, 43});
+                        expected_b_reach = (int64_t) sib_b.size() - 1;
+                    } else if (mode == 7) {
+                        // Round-6 H1: B has truncated 1-token header `[<|im_start|>]` at 2305 (`new_end == 2306`)!
+                        sib_b.insert(sib_b.end(), {kImStart, 43});
+                        expected_b_reach = 2306;
+                    } else {
+                        sib_b.insert(sib_b.end(), {kImStart, kAssistant, kNl, kThink, 43});
+                    }
+                }
+
+                std::vector<int32_t> ra = sib_a;
+                chat.ask(ra, 0, /*turn=*/2000, /*prefix=*/(mode == 3 || both_pfx) ? 500 : -1);
+                if (mode != 3) chat.kept.leave();   // mode 3 leaves A live so B takes branch(2000)!
+                std::vector<int32_t> rb = sib_b;
+                chat.ask(rb, 0, /*turn=*/2305, /*prefix=*/(mode == 2 || both_pfx) ? 500 : -1);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2,
+                      "eager-evict-4i: different-role siblings survived across all opener, effort, truncated, and prefix_at modes");
+                check(chat.kept.max_reach(sib_a + text(1204 + mode * 10, 5)) == expected_a_reach &&
+                          chat.kept.max_reach(sib_b + text(1205 + mode * 10, 5)) == expected_b_reach,
+                      "eager-evict-4i: sibling A kept full reach (not degraded to 2000)");
+            }
+
+            // Positive Qwen4 `effort_position="end"` same-session eager eviction:
+            // Turn 1 opens at 2000 with `[<|im_start|>, system, (effort...), <|im_start|>, assistant, \n, <think>...]`;
+            // Turn 2 omits the past effort turn and thinking (`[<|im_start|>, assistant, \n, answer...]` at 2000) and
+            // ends with its own `[<|im_start|>, system, ..., <|im_start|>, assistant]` at `new_turn=2305`.
+            // Turn 1 MUST be eagerly evicted (`parked == 1`, zero disk spills).
+            {
+                size_t spill_calls = 0;
+                uint64_t next_key = 0;
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 0;
+                o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> common2000 = text(1291, 500) + text(1292, 1500);
+                std::vector<int32_t> t1 = common2000;
+                t1.insert(t1.end(), {kImStart, kSystem, kNl});
+                const std::vector<int32_t> eff1 = text(1293, 25);
+                t1.insert(t1.end(), eff1.begin(), eff1.end());
+                t1.insert(t1.end(), {kImStart, kAssistant, kNl, kThink, 42});
+
+                std::vector<int32_t> t2 = common2000;
+                t2.insert(t2.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> ans_and_u2 = text(1294, 302);
+                t2.insert(t2.end(), ans_and_u2.begin(), ans_and_u2.end());
+                const int64_t t2_turn = (int64_t) t2.size();
+                t2.insert(t2.end(), {kImStart, kSystem, kNl});
+                const std::vector<int32_t> eff2 = text(1295, 25);
+                t2.insert(t2.end(), eff2.begin(), eff2.end());
+                t2.insert(t2.end(), {kImStart, kAssistant, kNl, kThink, 43});
+
+                std::vector<int32_t> r1 = t1;
+                chat.ask(r1, 50, /*turn=*/2000, /*prefix=*/500);   // 50 decode tokens past prompt end
+                chat.kept.leave();
+                check(chat.kept.parked() == 1, "eager-evict-4i(effort-same-session): Turn 1 with effort tail parked");
+
+                std::vector<int32_t> r2 = t2;
+                check(chat.ask(r2, 10, t2_turn, /*prefix=*/500) == 2000,
+                      "eager-evict-4i(effort-same-session): Turn 2 resumed at Turn 1's pre-effort turn_at=2000");
+                chat.kept.leave();
+                check(chat.kept.parked() == 1 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "eager-evict-4i(effort-same-session): Turn 2 eagerly evicted Turn 1 with zero SSD spills");
+            }
+
+            // Round-7 H1: Truncated shared-opener ChatML header (`old_end == old_turn + 1` retaining ONLY
+            // `<|im_start|>` without role token) with `park_checkpoints=2`, `every=0`, `prefix_at=500`, tested
+            // across BOTH branch (`best == cur_`) and adoption, plus pressure-eviction spill check (`slots=1`)!
+            {
+                for (int kind = 0; kind < 3; ++kind) {
+                    size_t spill_calls = 0;
+                    uint64_t next_key = 0;
+                    CacheOptions o = options(/*park_mib=*/64, /*slots=*/(kind == 2 ? 1 : 4));
+                    o.checkpoints = 4;
+                    o.park_checkpoints = 2;
+                    o.every = 0;
+                    o.park_min = 500;
+                    o.auto_prefix_mib = 0;
+                    o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+
+                    const std::vector<int32_t> common2000 = text(1296 + kind * 3, 500) + text(1297 + kind * 3, 1500);
+                    std::vector<int32_t> sib_a = common2000;
+                    sib_a.insert(sib_a.end(), {kImStart, kAssistant});   // prompt len=2002 -> checkpoint at 2001 (only <|im_start|>!)
+                    std::vector<int32_t> sib_b = common2000;
+                    sib_b.insert(sib_b.end(), {kImStart, kUser, kNl});
+                    const std::vector<int32_t> body = text(1298 + kind * 3, 302);
+                    sib_b.insert(sib_b.end(), body.begin(), body.end());
+                    sib_b.insert(sib_b.end(), {kImStart, kAssistant, kNl, kThink, 43});   // turn=2305, tip=2309
+
+                    std::vector<int32_t> ra = sib_a;
+                    chat.ask(ra, 0, /*turn=*/2000, /*prefix=*/500);
+                    if (kind != 0) chat.kept.leave();   // kind 0 leaves A live so B takes branch(2001)!
+
+                    if (kind == 1 || kind == 2) {
+                        // kind 1 & 2: adoption path (keeps truncated A parked so B triggers eager/pressure eviction)
+                        chat.e.reset();
+                        chat.e.eval(sib_b.data(), 2305);
+                        chat.kept.adopt(std::vector<int32_t>(sib_b.begin(), sib_b.begin() + 2305));
+                        chat.kept.turn_at(2305);
+                        chat.kept.prefix_at(500);
+                        chat.kept.before(2305, false);
+                        chat.e.eval(sib_b.data() + 2305, 4);
+                        chat.kept.read(sib_b.data() + 2305, 4);
+                        chat.kept.before(2309, true);
+                        chat.e.eval(sib_b.data() + 2309, 1);
+                        chat.kept.read(sib_b.data() + 2309, 1);
+                        chat.kept.prompt_was((int64_t) sib_b.size());
+                        chat.kept.leave();
+                    } else {
+                        std::vector<int32_t> rb = sib_b;
+                        chat.ask(rb, 0, /*turn=*/2305, /*prefix=*/500);
+                        chat.kept.leave();
+                    }
+
+                    if (kind == 2) {
+                        // Tight slots=1 pressure eviction: A is NOT redundant and MUST spill to disk!
+                        check(chat.kept.parked() == 1 && spill_calls == 1 && chat.kept.disk_spills() == 1,
+                              "eager-evict-4i(r7-H1): truncated shared-opener sibling A spilled to disk under slots=1 pressure");
+                    } else {
+                        check(chat.kept.parked() == 2 && spill_calls == 0,
+                              "eager-evict-4i(r7-H1): truncated shared-opener ChatML sibling A survived branch/adoption");
+                        check(chat.kept.max_reach(sib_a + text(1310 + kind, 5)) == 2001 &&
+                                  chat.kept.max_reach(sib_b + text(1315 + kind, 5)) == 2309,
+                              "eager-evict-4i(r7-H1): truncated ChatML sibling A kept full 2001 reach (not degraded to 0)");
+                    }
+                }
+            }
+        }
+
+        // 4j: Cancelled exact-prefix adoption reaching `every=2048` BEFORE announced `turn_at=2993`:
+        //     Must NOT eagerly delete completed predecessor A1 (verified on BOTH legacy and .bcs,
+        //     and with both full prompt_was(3000) and truncated prompt_was(2098)).
+        {
+            auto run_cancelled_exact = [&](bool with_disk_store, int64_t reported_prompt) {
+                (void) with_disk_store;
+                std::string disk_dir;
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 2048;
+                o.park_min = 500;
+                o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) {
+                    disk_dir = disk_test_dir("whi1670_cancel_exact");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+                }
+#endif
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-4j: .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> a1 = text(1240, 2000);   // marks [1995, 1999]
+                    const std::vector<int32_t> t2 = a1 + text(1241, 1000);   // 3000 tokens, turn_at=2993
+
+                    std::vector<int32_t> r1 = a1;
+                    chat.ask(r1, 0, /*turn=*/1995);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 1, "eager-evict-4j: completed A1 parked with marks [1995, 1999]");
+
+                    // Batch-adopt A1[0..2000), announce turn_at(2993), read through 2048, cancel at 2098!
+                    chat.e.reset();
+                    chat.e.eval(a1.data(), 2000);
+                    chat.kept.adopt(a1);
+                    chat.kept.turn_at(2993);
+                    chat.e.eval(t2.data() + 2000, 48);
+                    chat.kept.read(t2.data() + 2000, 48);
+                    chat.kept.before(2048, false);
+                    chat.e.eval(t2.data() + 2048, 50);
+                    chat.kept.read(t2.data() + 2048, 50);
+                    chat.kept.prompt_was(reported_prompt);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 2,
+                          "eager-evict-4j: cancelled exact-prefix adoption did not delete completed A1");
+                    check(chat.kept.max_reach(a1) == 1999,
+                          "eager-evict-4j: retrying original 2000-token request still reaches 1999");
+                    std::vector<int32_t> a1_div(a1.begin(), a1.begin() + 1995);
+                    check(chat.kept.max_reach(a1_div + text(1242, 10)) == 1995,
+                          "eager-evict-4j: original A1 turn_at=1995 checkpoint remains intact");
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_cancelled_exact(/*with_disk_store=*/false, 3000);
+            run_cancelled_exact(/*with_disk_store=*/false, 2098);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_cancelled_exact(/*with_disk_store=*/true, 3000);
+            run_cancelled_exact(/*with_disk_store=*/true, 2098);
+#endif
+
+            // Rewind-cancellation followed by prompt_was(2048) with NO turn_at must keep incomplete=true!
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 2048;
+                o.park_min = 500;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+                const std::vector<int32_t> a1 = text(1245, 2000);
+                const std::vector<int32_t> t2 = a1 + text(1246, 500);
+                std::vector<int32_t> r1 = a1;
+                chat.ask(r1, 0, /*turn=*/1995);
+                chat.kept.leave();
+                chat.e.reset();
+                chat.e.eval(a1.data(), 2000);
+                chat.kept.adopt(a1);
+                chat.e.eval(t2.data() + 2000, 48);
+                chat.kept.read(t2.data() + 2000, 48);
+                chat.kept.before(2048, false);
+                chat.e.eval(t2.data() + 2048, 50);
+                chat.kept.read(t2.data() + 2048, 50);
+                check(chat.kept.rewind() == 2048, "eager-evict-4j: rewind() cut cancelled read back to 2048");
+                chat.kept.prompt_was(2048);   // must NOT clear incomplete set by rewind()!
+                chat.kept.leave();
+                check(chat.kept.parked() == 2 && chat.kept.max_reach(a1) == 1999,
+                      "eager-evict-4j: prompt_was(2048) after rewind() preserved incomplete flag and spared A1");
+            }
+        }
+
+        // 4k: Dead CoW auto-prefix entry (invalidated AFTER resume() so prune_dead_cow_locked() hasn't removed it!)
+        //     MUST NOT justify dropping sole RAM copy of bare static-prefix slot!
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            ChatT<CowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> sys = text(1250, 1000);
+            const std::vector<int32_t> a1 = sys + text(1251, 1500);
+            std::vector<int32_t> rsys = sys;
+            chat.ask(rsys, 0, /*turn=*/-1, /*prefix=*/999, /*auto_capture=*/true);
+            check(chat.kept.auto_prefix_count() == 1 && chat.e.snaps.size() == 1,
+                  "eager-evict-4k: captured CoW auto-prefix entry at 999");
+            chat.kept.leave();   // Parks bare static-prefix RAM slot at 999
+
+            chat.e.reset();
+            chat.e.eval(sys.data(), (int64_t) sys.size());
+            chat.kept.adopt(sys);
+            std::vector<int32_t> ra1 = a1;
+            chat.ask(ra1, 0, /*turn=*/2495, /*prefix=*/999, /*auto_capture=*/false);
+            // Invalidate CoW snapshot RIGHT BEFORE leave() so auto_prefixes_ still holds the dead cow_id entry!
+            check(chat.kept.auto_prefix_count() == 1, "eager-evict-4k: auto_prefixes_ still holds entry before leave()");
+            chat.e.snaps.clear();
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-4k: dead CoW auto-prefix did not justify dropping bare static-prefix RAM slot");
+            std::vector<int32_t> sib = sys + text(1252, 50);
+            check(chat.ask(sib, 0) == 999,
+                  "eager-evict-4k: sibling recovered from surviving RAM slot despite dead CoW entry");
+        }
+    }
+
+    // 5. Safety boundaries:
+    //    (5a) Truncated/cancelled `cur_` (`new_end < old_end`, exact prefix of `old`) NEVER drops deeper `old`.
+    //    (5b) Failed `prepare_save_rows()` NEVER drops prior same-session fallback.
+    {
+        // 5a: Truncated prefix never drops deeper snapshot (even if deeper snapshot has an earlier `last_turn`)
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> full = text(1021, 3000);
+            const std::vector<int32_t> trunc(full.begin(), full.begin() + 2000);
+            std::vector<int32_t> rf = full;
+            chat.ask(rf, 0, /*turn=*/1500, /*prefix=*/1000);
+            chat.kept.leave();   // Parks deeper 2999 with last_turn=1500
+
+            chat.e.reset();
+            chat.e.eval(trunc.data(), 1999);
+            chat.kept.adopt(std::vector<int32_t>(trunc.begin(), trunc.begin() + 1999));
+            chat.kept.turn_at(1990);   // newer.known_turn=1990 > old.last_turn=1500, but trunc is exact prefix of full!
+            chat.kept.prefix_at(1000);
+            chat.kept.before(1999, true);
+            chat.e.eval(trunc.data() + 1999, 1);
+            chat.kept.read(trunc.data() + 1999, 1);
+            chat.kept.prompt_was(2000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "eager-evict-5a: shorter exact prefix never drops deeper snapshot even with larger turn_at");
+            check(chat.kept.max_reach(full + text(1022, 5)) == 2999,
+                  "eager-evict-5a: deeper snapshot remains intact");
+        }
+
+        // 5b: Failed prepare_save_rows() preserves old same-session fallback in RAM
+        {
+            struct PrepFake : BigRowFake {
+                bool allow_prepare = true;
+                bool prepare_save_rows(int64_t) { return allow_prepare; }
+            };
+            size_t direct_spill_calls = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.spill_disk_conv_direct = [&](const strata::poly::ConvSavedHeader&, uint64_t,
+                                           const std::vector<int32_t>&,
+                                           const std::function<bool(const std::function<bool(const void*, size_t)>&)>&,
+                                           const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                ++direct_spill_calls;
+                return {strata::poly::DiskConvSpillStatus::ready, 99, "/fake/direct.conv", {}};
+            };
+            ChatT<PrepFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> t1 = text(1023, 2000);
+            const std::vector<int32_t> t2 = t1 + text(1024, 500);
+            std::vector<int32_t> r1 = t1;
+            chat.ask(r1, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1, "eager-evict-5b: Turn 1 parked");
+
+            const int64_t saves_before = chat.e.save_rows_calls;
+            chat.e.allow_prepare = false;
+            chat.e.reset();
+            chat.e.eval(t1.data(), (int64_t) t1.size());
+            chat.kept.adopt(t1);
+            std::vector<int32_t> r2 = t2;
+            chat.ask(r2, 0);
+            chat.kept.leave();   // prepare_save_rows() fails -> must NOT call save_rows() OR direct spill!
+            check(chat.kept.parked() == 1 && chat.kept.max_reach(t1 + text(1025, 5)) == 1999,
+                  "eager-evict-5b: failed prepare_save_rows preserved prior same-session fallback");
+            check(direct_spill_calls == 0 && chat.e.save_rows_calls == saves_before,
+                  "eager-evict-5b: failed prepare_save_rows did not fall through to direct SSD spill or save_rows");
+        }
+
+        // 5c: H1 — Exception thrown during `e_.save_rows()` (e.g. `KvFull`) AFTER `fit()` has staged
+        //     Tier 1 victims MUST roll back every staged victim intact with 0 evictions & 0 spills!
+        //     Verified on BOTH legacy `park()` AND `.bcs` `park_with_disk()`.
+        {
+            struct ThrowSaveFake : BigRowFake {
+                bool throw_on_save = false;
+                int save_fail_after = 0;   // fail on the Nth save_rows call once armed
+                mutable int armed_calls = 0;
+                void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                    if (throw_on_save && ++armed_calls > save_fail_after)
+                        throw std::runtime_error("simulated KvFull during save_rows");
+                    BigRowFake::save_rows(first, n, dst);
+                }
+            };
+
+            auto run_rollback = [&](bool with_disk_store) {
+                size_t spill_calls = 0;
+                uint64_t next_key = 0;
+                std::string disk_dir;
+                CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.read_disk_env = false;
+                if (!with_disk_store) {
+                    o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+                } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                    disk_dir = disk_test_dir("whi1670_rollback");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+#endif
+                }
+                {
+                    ChatT<ThrowSaveFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-5c: .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> c_tok = text(1151, 1500);          // 256 KiB
+                    const std::vector<int32_t> a1_tok = text(1152, 4000);         // 576 KiB
+                    const std::vector<int32_t> a2_tok = a1_tok + text(1153, 200); // 601.6 KiB (exceeds 1 MiB -> stages A1!)
+
+                    std::vector<int32_t> rc = c_tok;
+                    chat.ask(rc, 0);
+                    chat.kept.leave();
+                    std::vector<int32_t> ra1 = a1_tok;
+                    chat.ask(ra1, 0);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 2 && chat.kept.evictions() == 0,
+                          "eager-evict-5c: C and A1 parked before throwing save_rows");
+
+                    chat.e.reset();
+                    chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+                    chat.kept.adopt(a1_tok);
+                    std::vector<int32_t> ra2 = a2_tok;
+                    chat.ask(ra2, 0);
+
+                    // Arm failure on the 2nd chunk in `.bcs` (4096 + 103 rows) or 1st call in legacy park()!
+                    chat.e.throw_on_save = true;
+                    chat.e.save_fail_after = with_disk_store ? 1 : 0;
+                    chat.e.armed_calls = 0;
+                    bool threw = false;
+                    try {
+                        chat.kept.leave();
+                    } catch (const std::runtime_error&) {
+                        threw = true;
+                    }
+                    chat.e.throw_on_save = false;
+                    check(threw, "eager-evict-5c: save_rows exception propagated");
+                    // Staged victim A1 (and C) MUST be rolled back intact with zero evictions & zero spills!
+                    check(chat.kept.parked() == 2 && chat.kept.evictions() == 0,
+                          "eager-evict-5c: staged Tier 1 victim rolled back intact on save_rows failure");
+                    check(chat.kept.max_reach(a1_tok + text(1154, 5)) == 3999 &&
+                              chat.kept.max_reach(c_tok + text(1155, 5)) == 1499,
+                          "eager-evict-5c: both A1 fallback and C remain fully reachable after rollback");
+                    check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                          "eager-evict-5c: zero legacy spills on rolled-back eviction");
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) {
+                        chat.kept.flush_disk();
+                        check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                              "eager-evict-5c: zero .bcs spills on rolled-back eviction");
+                    }
+#endif
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_rollback(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_rollback(/*with_disk_store=*/true);
+#endif
+        }
+
+        // 5d: M4/M5 — Long pure thinking-stripped `branch()` chains & large thinking tails:
+        //     (1) 20 consecutive turns with 4-row tail (verifies compaction triggers at >= 64 dead rows and keeps
+        //         final `parked_bytes()` strictly bounded after final `leave()`),
+        //     (2) 6 consecutive turns with 120-row discarded thinking tails (720 total discarded rows) on BOTH
+        //         legacy `park()` and `.bcs` `park_with_disk()`, verifying zero dead-row bloat and exact restore.
+        {
+            auto run_branch_chain = [&](bool with_disk_store, int turns, size_t think_len, int seed) {
+                size_t spill_calls = 0;
+                uint64_t next_key = 0;
+                std::string disk_dir;
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 0;
+                o.read_disk_env = false;
+                if (!with_disk_store) {
+                    o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+                } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                    disk_dir = disk_test_dir("whi1670_branch_compact");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+#endif
+                }
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-5d: .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> sys = text(seed, 1000);
+                    const std::vector<int32_t> hdr = text(seed + 1, 3);
+                    const std::vector<int32_t> think = text(seed + 2, think_len);
+                    std::vector<int32_t> hist = sys + text(seed + 3, 1000);
+                    int64_t tpos = (int64_t) hist.size();
+                    std::vector<int32_t> p = hist + hdr + think;
+                    std::vector<int32_t> req = p;
+                    const int64_t pfx = (think_len > 60) ? 1000 : -1;
+                    chat.ask(req, 0, tpos, pfx);   // Turn 1 active in cur_
+
+                    for (int turn_idx = 2; turn_idx <= turns; ++turn_idx) {
+                        hist = hist + hdr + text(seed + 10 + turn_idx, 150);
+                        tpos = (int64_t) hist.size();
+                        p = hist + hdr + think;
+                        req = p;
+                        const int64_t resumed = chat.ask(req, 0, tpos, pfx);
+                        check(resumed >= 2000, "eager-evict-5d: pure thinking-stripped branch() resumed from last_turn");
+                        check(chat.kept.parked() == 1,
+                              "eager-evict-5d: consecutive thinking-stripped turns keep parked == 1");
+                    }
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 1 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                          "eager-evict-5d: final leave() holds 1 snapshot with zero spills");
+                    const size_t tight_bound = (p.size() + 64) * 128 + (size_t) o.checkpoints * (64u << 10);
+                    check(chat.kept.parked_bytes() <= tight_bound,
+                          "eager-evict-5d: final parked_bytes strictly bounded after dead-row compaction");
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) {
+                        chat.kept.flush_disk();
+                        check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                              "eager-evict-5d: zero .bcs spills across branch chain");
+                    }
+#endif
+                    // Bit-for-bit restoration after compaction
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> verify = p + text(seed + 99, 10);
+                    check(chat.ask(verify, 0, tpos, pfx) == (int64_t) p.size() - 1,
+                          "eager-evict-5d: compacted snapshot restores bit-for-bit from RAM");
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_branch_chain(/*with_disk_store=*/false, /*turns=*/20, /*think_len=*/2, /*seed=*/1161);
+            run_branch_chain(/*with_disk_store=*/false, /*turns=*/6, /*think_len=*/120, /*seed=*/1261);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_branch_chain(/*with_disk_store=*/true, /*turns=*/20, /*think_len=*/2, /*seed=*/1311);
+            run_branch_chain(/*with_disk_store=*/true, /*turns=*/6, /*think_len=*/120, /*seed=*/1361);
+#endif
+        }
+
+        // 5e: H4 + M1 — Multi-victim Tier 4 staging with shared blobs:
+        //     mode 0: both queued -> sum(pinned_b) == exact unique bytes (zero double-count);
+        //     mode 1: victim 1 throws -> isolated so victim 2 still spills & cur_ stays parked in RAM;
+        //     mode 2: victim 1 returns `ready` (dedup_saved, no pending pins) -> victim 2 (`queued`)
+        //             still receives full exclusive bytes including the shared blob;
+        //     mode 3: victim 1 returns `queued` with `enqueued_pins=false` (`dedup_inflight`) -> victim 2
+        //             still receives full exclusive bytes including the shared blob!
+        {
+            for (int mode = 0; mode < 4; ++mode) {
+                std::vector<size_t> reported_pinned;
+                size_t spill_attempts = 0;
+                uint64_t next_key = 0;
+                CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&&, size_t pinned_b, bool, bool,
+                                        const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                    ++spill_attempts;
+                    if (mode == 1 && spill_attempts == 1)
+                        throw std::runtime_error("simulated ReadPin mmap failure on victim 1");
+                    reported_pinned.push_back(pinned_b);
+                    const auto status = (mode == 2 && spill_attempts == 1)
+                                            ? strata::poly::DiskConvSpillStatus::ready
+                                            : strata::poly::DiskConvSpillStatus::queued;
+                    const bool enq_pins = !(mode == 3 && spill_attempts == 1);
+                    return {status, ++next_key, "/fake/multi.conv", {}, enq_pins};
+                };
+
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                // Create two branched conversations V1 and V2 sharing their first 2000-row blob + mark at 2000!
+                const std::vector<int32_t> root = text(1401, 2000);
+                const std::vector<int32_t> v1 = root + text(1402, 500);   // 2500 tokens, turn=2000
+                const std::vector<int32_t> v2 = root + text(1403, 600);   // 2600 tokens, branches from V1 at 2000!
+                const std::vector<int32_t> big_d = text(1404, 6500);      // 6500*128 + 64 KiB ≈ 896 KiB -> forces evicting BOTH V1 and V2!
+
+                std::vector<int32_t> r1 = v1;
+                chat.ask(r1, 0, /*turn=*/2000);
+                // V1 is in cur_; now ask V2 -> resume branches at 2000, parking V1 and sharing V1's 2499-row blob + mark 2000!
+                std::vector<int32_t> r2 = v2;
+                check(chat.ask(r2, 0) == 2000, "eager-evict-5e: V2 branched from V1 at 2000 sharing first blob & mark");
+                chat.kept.leave();
+                check(chat.kept.parked() == 2, "eager-evict-5e: both V1 and V2 parked in RAM");
+                const size_t exact_unique_bytes = chat.kept.parked_bytes();
+
+                std::vector<int32_t> rd = big_d;
+                chat.ask(rd, 0);
+                bool threw = false;
+                try {
+                    chat.kept.leave();   // Stages BOTH V1 and V2 (Tier 4)!
+                } catch (...) {
+                    threw = true;
+                }
+                check(!threw, "eager-evict-5e: spill exception must not escape leave() after RAM commit");
+                check(chat.kept.parked() == 1 && chat.kept.max_reach(big_d + text(1405, 5)) == 6499,
+                      "eager-evict-5e: incoming big_d stayed cleanly parked in RAM");
+                check(chat.kept.evictions() == 2 && spill_attempts == 2,
+                      "eager-evict-5e: both staged Tier 4 victims processed");
+                if (mode == 0) {
+                    check(reported_pinned.size() == 2, "eager-evict-5e: both victims spilled");
+                    check(reported_pinned[0] + reported_pinned[1] == exact_unique_bytes,
+                          "eager-evict-5e: sum of reported pinned_b equals exact unique victim bytes (zero double-count)");
+                } else if (mode == 1) {
+                    check(reported_pinned.size() == 1,
+                          "eager-evict-5e: victim 2 still spilled after victim 1 threw");
+                    check(reported_pinned[0] > 0 && reported_pinned[0] <= exact_unique_bytes,
+                          "eager-evict-5e: victim 2 received accurate exclusive bytes after victim 1 threw");
+                } else {
+                    // Victim 1 was dedup_saved (`ready`, 0 pending pins) so victim 2 (`queued`) must include shared blob!
+                    check(reported_pinned.size() == 2 && reported_pinned[1] > (600u * 128u + (64u << 10)),
+                          "eager-evict-5e: dedup_saved (`ready`) victim 1 did not suppress shared-blob charge on queued victim 2");
+                }
+            }
+        }
+
+        // 5f: H6 — `save_rows()` throwing inside `park()` during `restore_disk_conv()`:
+        //     Must propagate cleanly (NOT swallow as `corrupt`), leave `cur_` untruncated (engine-consistent),
+        //     and keep the innocent disk entry intact for subsequent restoration!
+        {
+            struct ThrowParkFake : BigRowFake {
+                bool throw_save = false;
+                void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                    if (throw_save) throw std::runtime_error("simulated engine save_rows error");
+                    BigRowFake::save_rows(first, n, dst);
+                }
+            };
+
+            struct FakeDiskEntry {
+                strata::poly::ConvSavedHeader head{};
+                std::vector<int32_t> tokens;
+                std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+                std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+            };
+            std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+            size_t forgot_saved_calls = 0;
+            uint64_t next_key = 0;
+
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/1);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                    const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                const uint64_t key = ++next_key;
+                const std::string path = "/fake/h6_" + std::to_string(key) + ".conv";
+                FakeDiskEntry ent;
+                ent.head = payload.head;
+                ent.tokens = payload.tokens;
+                for (const auto& m : payload.marks) {
+                    strata::poly::Spill::ReadPin pin(m.blob);
+                    const auto* p = pin.data();
+                    ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
+                }
+                for (const auto& s : payload.row_segs) {
+                    strata::poly::Spill::ReadPin pin(s.blob);
+                    const auto* p = pin.data();
+                    ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                        std::vector<uint8_t>(p, p + s.byte_len)});
+                }
+                fake_disk.emplace(path, std::move(ent));
+                return {strata::poly::DiskConvSpillStatus::ready, key, path, {}};
+            };
+            o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t,
+                                   const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+                auto it = fake_disk.find(path);
+                if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+                // Copy locally so a concurrent spill inside commit()'s park() cannot invalidate references.
+                const FakeDiskEntry ent = it->second;
+                std::vector<strata::poly::ConvMarkView> mvs;
+                for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+                std::vector<strata::poly::ConvRowSegView> svs;
+                for (const auto& s : ent.segs)
+                    svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                                   std::get<3>(s).size()});
+                // Mirror production main.cpp:916: forget_saved() runs on corrupt/cut return, NOT thrown exception!
+                const strata::poly::DiskConvLoad r = commit(ent.head, mvs, svs);
+                if (r == strata::poly::DiskConvLoad::corrupt || r == strata::poly::DiskConvLoad::cut) {
+                    ++forgot_saved_calls;
+                    fake_disk.erase(path);
+                }
+                return r;
+            };
+
+            ChatT<ThrowParkFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(1421, 1500);
+            const std::vector<int32_t> d_tok = text(1422, 1500);
+            const std::vector<int32_t> cur_tok = text(1423, 2000);   // engine at 2000, mark at 1999
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> rd = d_tok;
+            chat.ask(rd, 0);
+            chat.kept.leave();   // Evicts C (Tier 4) -> spills C to fake disk!
+            check(chat.kept.disk_spills() == 1 && !fake_disk.empty(),
+                  "eager-evict-5f: C spilled to disk for restore_disk_conv test");
+
+            std::vector<int32_t> rcur = cur_tok;
+            chat.ask(rcur, 0);   // Engine holds 2000 tokens of cur_tok, mark at 1999
+            check(chat.e.at == 2000, "eager-evict-5f: engine at 2000 before failing restore");
+
+            // Now resume C from disk while save_rows() throws during park() of cur_tok!
+            chat.e.throw_save = true;
+            bool threw = false;
+            try {
+                (void) chat.kept.resume(c_tok + text(1424, 5));
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            chat.e.throw_save = false;
+            check(threw && forgot_saved_calls == 0,
+                  "eager-evict-5f: save_rows exception propagated without triggering production forget_saved()");
+            // cur_tok MUST remain untruncated (length 2000 matching engine at 2000), and C's disk entry stays valid!
+            check(chat.e.at == 2000 && chat.kept.max_reach(cur_tok, /*allow_exact=*/true) == 2000,
+                  "eager-evict-5f: cur_ sequence was not truncated ahead of failed save_rows");
+            std::vector<int32_t> c_retry = c_tok + text(1425, 5);
+            check(chat.ask(c_retry, 0) == 1499,
+                  "eager-evict-5f: innocent disk entry C was not falsely erased as corrupt and still restores");
+        }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+        // 5g: H5 + M3 on `.bcs` `park_with_disk()`:
+        //     (H5) `branch()` passes `allow_disk_fallback=false` — when RAM parking refuses (e.g. unpinned A > budget),
+        //          `park_with_disk()` MUST NOT fall through to `park_current_to_disk()` and read unrelated B's engine rows!
+        //     (M3) Replacing a partial block (< 4096 rows) with a full 4096-cell block must NOT double-charge the
+        //          outgoing partial block in `fit()` and falsely evict/spill an unrelated conversation C!
+        {
+            // H5: branch() with unpinned A exceeding park_mib
+            {
+                struct GuardedSaveFake : BigRowFake {
+                    int64_t max_valid_row = INT64_MAX;
+                    bool invalid_save_seen = false;
+                    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                        if (first + n > max_valid_row) const_cast<GuardedSaveFake*>(this)->invalid_save_seen = true;
+                        BigRowFake::save_rows(first, n, dst);
+                    }
+                };
+                const std::string dir = disk_test_dir("whi1670_h5_branch");
+                CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.pin_mib = 8;
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+                o.read_disk_env = false;
+                {
+                    ChatT<GuardedSaveFake> chat(o);
+                    chat.e.state = 64 << 10;
+                    check(chat.kept.disk_enabled(), "eager-evict-5g(H5): .bcs disk tier enabled");
+
+                    const std::vector<int32_t> a_tok = text(1441, 8000);   // 8000*128 + 2*64 KiB = 1.125 MiB > 1 MiB
+                    const std::vector<int32_t> b_tok = text(1442, 8000);
+                    std::vector<int32_t> ra = a_tok;
+                    chat.ask(ra, 0, /*turn=*/6500);
+                    check(chat.kept.pin_current("pin_a", /*resident=*/false) ==
+                              Conversations<GuardedSaveFake>::Restored::ok,
+                          "eager-evict-5g(H5): pinned A (excluded from park_mib)");
+                    chat.kept.leave();   // Parks A in RAM while its blobs are shared with pin_a (charged 0)
+                    check(chat.kept.unpin_named("pin_a"), "eager-evict-5g(H5): unpinned A (now > 1 MiB budget)");
+
+                    // Leave unrelated B's KV rows sitting in engine [0..8000) while cur_ is empty
+                    chat.e.reset();
+                    chat.e.eval(b_tok.data(), (int64_t) b_tok.size());
+                    // Branch A at 6500: enter() loads ONLY [0..6500) of A into engine; [6500..8000) still has B!
+                    chat.e.max_valid_row = 6500;
+                    std::vector<int32_t> a_branch(a_tok.begin(), a_tok.begin() + 6500);
+                    a_branch = a_branch + text(1443, 20);
+                    check(chat.kept.resume(a_branch) == 6500, "eager-evict-5g(H5): branched A at 6500");
+                    chat.kept.flush_disk();
+                    check(!chat.e.invalid_save_seen,
+                          "eager-evict-5g(H5): branch() never called save_rows past restored 6500 extent");
+                    check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                          "eager-evict-5g(H5): branch() honored allow_disk_fallback=false and wrote 0 .bcs files");
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+
+            // Round-7 M1: Disk-only mode (`park_mib == 0`, `.bcs` enabled) branching from a FULLY LIVE `cur_`
+            // (`best == cur_`) STILL parks the complete outgoing conversation to `.bcs`!
+            {
+                const std::string dir = disk_test_dir("whi1670_r7_disk_branch");
+                CacheOptions o = options(/*park_mib=*/0, /*slots=*/0);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+                o.read_disk_env = false;
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+                    check(chat.kept.disk_enabled(), "eager-evict-5g(r7-M1): .bcs disk tier enabled with park_mib=0");
+                    const std::vector<int32_t> a_tok = text(1446, 2500);
+                    std::vector<int32_t> ra = a_tok;
+                    chat.ask(ra, 0, /*turn=*/1500);   // A is fully live in cur_ (marks [1500, 2499])
+                    std::vector<int32_t> a_branch(a_tok.begin(), a_tok.begin() + 1500);
+                    a_branch = a_branch + text(1447, 100);
+                    check(chat.kept.resume(a_branch) == 1500,
+                          "eager-evict-5g(r7-M1): branched fully live cur_ at 1500");
+                    chat.kept.flush_disk();
+                    check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                          "eager-evict-5g(r7-M1): disk-only branch() from fully live cur_ parked full A to .bcs");
+                    // Verify full A (2499) restores bit-for-bit from .bcs!
+                    chat.kept.drop();
+                    chat.e.reset();
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> ra_again = a_tok + text(1448, 5);
+                    check(chat.ask(ra_again, 0) == 2499,
+                          "eager-evict-5g(r7-M1): full A (2499) parked by disk-only branch() restored from .bcs");
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+
+            // M3: partial-block replacement across 4096 boundary must NOT double-charge outgoing partial block
+            {
+                const std::string dir = disk_test_dir("whi1670_m3_align");
+                CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+                o.read_disk_env = false;
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+                    check(chat.kept.disk_enabled(), "eager-evict-5g(M3): .bcs disk tier enabled");
+
+                    const std::vector<int32_t> c_tok = text(1451, 1500);          // 1499*128 + 64 KiB = 257,408 B
+                    const std::vector<int32_t> a1_tok = text(1452, 2800);         // partial block [0..2799)
+                    const std::vector<int32_t> a2_tok = a1_tok + text(1453, 1400); // 4200 -> 4199*128 + 2*64 KiB = 668,544 B
+                    // Total C + A2 = 925,952 B <= 1 MiB (1,048,576 B)!
+                    std::vector<int32_t> rc = c_tok;
+                    chat.ask(rc, 0);
+                    chat.kept.leave();
+                    std::vector<int32_t> ra1 = a1_tok;
+                    chat.ask(ra1, 0);
+                    chat.kept.leave();
+                    std::vector<int32_t> ra2 = a2_tok;
+                    check(chat.ask(ra2, 0) == 2799, "eager-evict-5g(M3): A2 resumed from partial block 2799");
+                    chat.kept.leave();
+                    chat.kept.flush_disk();
+                    check(chat.kept.parked() == 2 && chat.kept.evictions() == 0,
+                          "eager-evict-5g(M3): partial-block alignment did not double-charge or evict C");
+                    check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                          "eager-evict-5g(M3): C was not unnecessarily spilled to .bcs");
+                    check(chat.kept.max_reach(c_tok + text(1454, 5)) == 1499 &&
+                              chat.kept.max_reach(a2_tok + text(1455, 5)) == 4199,
+                          "eager-evict-5g(M3): both C and aligned A2 survive in RAM");
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+        }
+#endif
+    }
+
+    // 6. SSD spill-skip assertions for superseded victims (Tier 0/1/2/3 -> 0 spills) vs
+    //    true cross-session LRU (Tier 4 -> spills to SSD) and host-RAM reclamation (`evict_to_ram_budget` -> spills):
+    //    Verified on BOTH legacy `o.spill_disk_conv` AND async `.bcs` `DiskConversationStore` (`o.disk_dir`).
+    {
+        // 6a: Legacy `o.spill_disk_conv`: Tier 0 & Tier 1 skip spill + Tier 4 normal spill (with exact payload check)
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            std::vector<std::vector<int32_t>> spilled_payloads;
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key, &spilled_payloads);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(1031, 1500);          // 256 KiB
+            const std::vector<int32_t> a0_tok = text(1032, 3800);         // 550.4 KiB
+            const std::vector<int32_t> a1_tok = a0_tok + text(1030, 200); // 4000 tokens (strictly supersedes a0!)
+            const std::vector<int32_t> a2_tok = a1_tok + text(1033, 200); // 4200 tokens (Tier 1 supersedes a1!)
+            const std::vector<int32_t> d_tok = text(1034, 2000);          // 320 KiB
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra0 = a0_tok;
+            chat.ask(ra0, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2 && spill_calls == 0, "eager-evict-6a: C and A0 parked without spill");
+
+            // Tier 0 eviction inside fit(): A1 carries A0's mark 3799 -> strictly supersedes A0 (Tier 0) -> 0 spills!
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), 3799);
+            chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.begin() + 3799));
+            chat.kept.turn_at(3799);
+            chat.kept.before(3799, false);
+            chat.e.eval(a1_tok.data() + 3799, 200);
+            chat.kept.read(a1_tok.data() + 3799, 200);
+            chat.kept.before(3999, true);
+            chat.e.eval(a1_tok.data() + 3999, 1);
+            chat.kept.read(a1_tok.data() + 3999, 1);
+            chat.kept.prompt_was(4000);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "eager-evict-6a: Tier 0 strictly-superseded eviction skipped SSD spill");
+
+            // Tier 1 eviction inside fit(): A2 exceeds 1 MiB (896 + 601.6 > 1024) -> evicts A1 at Tier 1 -> 0 spills!
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+            chat.kept.adopt(a1_tok);
+            std::vector<int32_t> ra2 = a2_tok;
+            chat.ask(ra2, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-6a: C and A2 remain in RAM");
+            check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "eager-evict-6a: Tier 1 superseded eviction skipped SSD spill completely");
+
+            // Unrelated D exceeds 1 MiB (857.6 + 320 > 1024) -> fit() evicts C at Tier 4 -> MUST spill C!
+            std::vector<int32_t> rd = d_tok;
+            chat.ask(rd, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2, "eager-evict-6a: A2 and D remain in RAM");
+            check(spill_calls == 1 && chat.kept.disk_spills() == 1 && spilled_payloads.size() == 1 &&
+                      spilled_payloads[0] == std::vector<int32_t>(c_tok.begin(), c_tok.begin() + 1499),
+                  "eager-evict-6a: Tier 4 cross-session LRU eviction spilled exact C payload to SSD");
+        }
+
+        // 6b: Legacy `o.spill_disk_conv`: Tier 2 & Tier 3 pairwise skip spill + Tier 4 normal spill +
+        //     `evict_to_ram_budget` selecting a Tier 1 victim and STILL spilling it to SSD!
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            std::vector<std::vector<int32_t>> spilled_payloads;
+            uint64_t avail = 200ull << 20;
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key, &spilled_payloads);
+            ChatT<BigRowFake>* chat_ptr = nullptr;
+            size_t prev_parked = 0;
+            o.available = [&]() -> std::optional<uint64_t> {
+                const size_t now_p = chat_ptr ? chat_ptr->kept.parked() : prev_parked;
+                if (now_p < prev_parked) {
+                    avail += (prev_parked - now_p) * (50ull << 20);
+                    prev_parked = now_p;
+                }
+                return avail;
+            };
+
+            ChatT<BigRowFake> chat(o);
+            chat_ptr = &chat;
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> c_tok = text(1041, 1500);          // 256 KiB
+            const std::vector<int32_t> a1_tok = text(1042, 2000);         // 320 KiB
+            const std::vector<int32_t> a2_tok = a1_tok + text(1043, 200); // 345.6 KiB (with mark at 1999: 409.6 KiB)
+            const std::vector<int32_t> b_tok = text(1044, 2500);          // 384 KiB
+            const std::vector<int32_t> d_tok = text(1045, 1600);          // 264 KiB
+
+            // First verify Tier 2 (strictly superseded by another parked slot A2 carrying mark 1999):
+            {
+                size_t t2_spills = 0;
+                uint64_t t2_key = 0;
+                CacheOptions t2o = options(/*park_mib=*/1, /*slots=*/4);
+                t2o.checkpoints = 4;
+                t2o.every = 0;
+                t2o.park_min = 500;
+                t2o.spill_disk_conv = make_spill_stub(t2_spills, t2_key);
+                ChatT<BigRowFake> t2chat(t2o);
+                t2chat.e.state = 64 << 10;
+
+                std::vector<int32_t> rc = c_tok;
+                t2chat.ask(rc, 0);
+                t2chat.kept.leave();
+                // Park deeper A2 carrying mark at 1999 (so A2 strictly supersedes A1!)
+                std::vector<int32_t> ra2 = a2_tok;
+                t2chat.ask(ra2, 0, /*turn=*/1999);
+                t2chat.kept.leave();
+                // Park shallower A1 (1999 only) -> C(256) + A2(409.6) + A1(320) = 985.6 <= 1024
+                t2chat.e.reset();
+                t2chat.e.eval(a1_tok.data(), 1999);
+                t2chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.begin() + 1999));
+                t2chat.kept.before(1999, true);
+                t2chat.e.eval(&a1_tok.back(), 1);
+                t2chat.kept.read(&a1_tok.back(), 1);
+                t2chat.kept.prompt_was(2000);
+                t2chat.kept.leave();
+                check(t2chat.kept.parked() == 3 && t2_spills == 0, "eager-evict-6b-t2: C, A2(1999), A1 parked");
+                // Unrelated B (320 KiB) -> Tier 2 evicts A1 -> MUST skip SSD spill!
+                std::vector<int32_t> rb = text(1046, 2000);
+                t2chat.ask(rb, 0);
+                t2chat.kept.leave();
+                check(t2chat.kept.parked() == 3 && t2_spills == 0 && t2chat.kept.disk_spills() == 0,
+                      "eager-evict-6b-t2: Tier 2 strictly-superseded pairwise eviction skipped SSD spill");
+            }
+
+            std::vector<int32_t> rc = c_tok;
+            chat.ask(rc, 0);
+            chat.kept.leave();
+            std::vector<int32_t> ra2 = a2_tok;
+            chat.ask(ra2, 0);
+            chat.kept.leave();
+            // Park shallower A1 (prefix of A2) -> C + A2 + A1 = 921.6 KiB <= 1024 KiB
+            chat.e.reset();
+            chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size() - 1);
+            chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.end() - 1));
+            chat.kept.before((int64_t) a1_tok.size() - 1, true);
+            chat.e.eval(&a1_tok.back(), 1);
+            chat.kept.read(&a1_tok.back(), 1);
+            chat.kept.prompt_was((int64_t) a1_tok.size());
+            chat.kept.leave();
+            check(chat.kept.parked() == 3 && spill_calls == 0, "eager-evict-6b: C, A2, A1 parked");
+
+            // Unrelated B triggers Tier 3 eviction of A1 -> MUST skip SSD spill!
+            std::vector<int32_t> rb = b_tok;
+            chat.ask(rb, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 3 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "eager-evict-6b: Tier 3 pairwise superseded eviction skipped SSD spill");
+
+            // Unrelated D triggers Tier 4 LRU eviction of C -> MUST spill exact C payload (1 spill)!
+            std::vector<int32_t> rd = d_tok;
+            chat.ask(rd, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 3 && spill_calls == 1 && chat.kept.disk_spills() == 1 &&
+                      spilled_payloads.size() == 1 &&
+                      spilled_payloads[0] == std::vector<int32_t>(c_tok.begin(), c_tok.begin() + 1499),
+                  "eager-evict-6b: Tier 4 LRU eviction spilled exact C payload");
+
+            // Host-RAM pressure reclamation with an active adopted `cur_` that supersedes A2 (Tier 1 victim!)
+            // MUST still select A2 at Tier 1 AND spill A2 to SSD (host-RAM reclamation preserves spill)!
+            const std::vector<int32_t> a3_cur = a2_tok + text(1047, 100);
+            chat.e.reset();
+            chat.e.eval(a3_cur.data(), (int64_t) a3_cur.size());
+            chat.kept.adopt(a3_cur);
+            prev_parked = chat.kept.parked();
+            avail = 100ull << 20;
+            const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
+            check(ev == 1 && spill_calls == 2 && chat.kept.disk_spills() == 2 &&
+                      spilled_payloads.size() == 2 &&
+                      spilled_payloads[1] == std::vector<int32_t>(a2_tok.begin(), a2_tok.begin() + 2199),
+                  "eager-evict-6b: host-RAM reclamation selected Tier 1 victim A2 and still spilled it to SSD");
+        }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+        // 6c: Async `.bcs` `DiskConversationStore`: Tier 0 & Tier 1 skip SSD spill, Tier 4 LRU &
+        //     `evict_to_ram_budget` spill to `.bcs` disk store and BOTH C and A2 restore bit-for-bit!
+        {
+            const std::string dir = disk_test_dir("whi1670_bcs_spill");
+            uint64_t avail = 200ull << 20;
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 16;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            ChatT<BigRowFake>* chat_ptr = nullptr;
+            size_t prev_parked = 0;
+            o.available = [&]() -> std::optional<uint64_t> {
+                const size_t now_p = chat_ptr ? chat_ptr->kept.parked() : prev_parked;
+                if (now_p < prev_parked) {
+                    avail += (prev_parked - now_p) * (50ull << 20);
+                    prev_parked = now_p;
+                }
+                return avail;
+            };
+
+            {
+                ChatT<BigRowFake> chat(o);
+                chat_ptr = &chat;
+                chat.e.state = 64 << 10;
+                check(chat.kept.disk_enabled(), "eager-evict-6c: .bcs disk tier enabled");
+
+                const std::vector<int32_t> c_tok = text(1051, 1500);          // 256 KiB
+                const std::vector<int32_t> a0_tok = text(1050, 3800);         // 550.4 KiB
+                const std::vector<int32_t> a1_tok = a0_tok + text(1052, 200); // 4000 tokens
+                const std::vector<int32_t> a2_tok = a1_tok + text(1053, 200); // 4200 tokens (601.6 KiB)
+                const std::vector<int32_t> d_tok = text(1054, 2000);          // 320 KiB
+
+                std::vector<int32_t> rc = c_tok;
+                chat.ask(rc, 0);
+                chat.kept.leave();
+                std::vector<int32_t> ra0 = a0_tok;
+                chat.ask(ra0, 0);
+                chat.kept.leave();
+
+                // Tier 0 eviction of A0 inside park_with_disk() -> MUST skip spill_slot_to_disk_async()!
+                chat.e.reset();
+                chat.e.eval(a1_tok.data(), 3799);
+                chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.begin() + 3799));
+                chat.kept.turn_at(3799);
+                chat.kept.before(3799, false);
+                chat.e.eval(a1_tok.data() + 3799, 200);
+                chat.kept.read(a1_tok.data() + 3799, 200);
+                chat.kept.before(3999, true);
+                chat.e.eval(a1_tok.data() + 3999, 1);
+                chat.kept.read(a1_tok.data() + 3999, 1);
+                chat.kept.prompt_was(4000);
+                chat.kept.leave();
+                chat.kept.flush_disk();
+                check(chat.kept.parked() == 2 && chat.kept.disk_stats().written == 0 &&
+                          chat.kept.disk_stats().files == 0,
+                      "eager-evict-6c: Tier 0 strictly-superseded eviction skipped .bcs SSD spill");
+
+                // Tier 1 eviction of A1 inside park_with_disk() -> MUST skip spill_slot_to_disk_async()!
+                chat.e.reset();
+                chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size());
+                chat.kept.adopt(a1_tok);
+                std::vector<int32_t> ra2 = a2_tok;
+                chat.ask(ra2, 0);
+                chat.kept.leave();
+                chat.kept.flush_disk();
+                check(chat.kept.parked() == 2, "eager-evict-6c: C and A2 parked in RAM");
+                check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                      "eager-evict-6c: Tier 1 superseded eviction skipped .bcs SSD spill");
+
+                // Tier 4 LRU eviction of C inside park_with_disk() -> MUST spill C to .bcs!
+                std::vector<int32_t> rd = d_tok;
+                chat.ask(rd, 0);
+                chat.kept.leave();
+                chat.kept.flush_disk();
+                check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                      "eager-evict-6c: Tier 4 LRU eviction spilled C to .bcs disk store");
+
+                // Host-RAM pressure reclamation MUST spill oldest remaining slot (A2) to .bcs!
+                prev_parked = chat.kept.parked();
+                avail = 100ull << 20;
+                const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
+                chat.kept.flush_disk();
+                check(ev == 1 && chat.kept.disk_stats().written == 2,
+                      "eager-evict-6c: host-RAM reclamation spilled A2 to .bcs disk store");
+
+                // Restore BOTH Tier 4 spilled C AND host-reclaimed A2 bit-for-bit from .bcs disk store
+                // after poisoning engine row buffers so Fake::reset() cannot mask missing tail loads!
+                avail = 200ull << 20;
+                std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                std::vector<int32_t> c_next = c_tok + text(1055, 10);
+                check(chat.ask(c_next, 0) == 1499,
+                      "eager-evict-6c: Tier 4 spilled C restored bit-for-bit from .bcs disk store");
+                std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                std::vector<int32_t> a2_next = a2_tok + text(1056, 10);
+                check(chat.ask(a2_next, 0) == 4199,
+                      "eager-evict-6c: host-reclaimed A2 restored bit-for-bit from .bcs disk store");
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::path(dir), ec);
+        }
+
+        // 6d: Async `.bcs` `DiskConversationStore`: Tier 2 & Tier 3 pairwise eviction inside park_with_disk() skip spill!
+        {
+            for (bool test_tier2 : {true, false}) {
+                const std::string dir = disk_test_dir(test_tier2 ? "whi1670_bcs_t2" : "whi1670_bcs_t3");
+                CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+                o.read_disk_env = false;
+
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+                    check(chat.kept.disk_enabled(), "eager-evict-6d: .bcs disk tier enabled");
+
+                    const std::vector<int32_t> c_tok = text(1061, 1500);          // 256 KiB
+                    const std::vector<int32_t> a1_tok = text(1062, 2000);         // 320 KiB
+                    const std::vector<int32_t> a2_tok = a1_tok + text(1063, 200); // 345.6 KiB (+64 KiB with mark 1999)
+                    const std::vector<int32_t> b_tok = text(1064, 2000);          // 320 KiB
+
+                    std::vector<int32_t> rc = c_tok;
+                    chat.ask(rc, 0);
+                    chat.kept.leave();
+                    std::vector<int32_t> ra2 = a2_tok;
+                    chat.ask(ra2, 0, /*turn=*/test_tier2 ? 1999 : -1);
+                    chat.kept.leave();
+                    chat.e.reset();
+                    chat.e.eval(a1_tok.data(), (int64_t) a1_tok.size() - 1);
+                    chat.kept.adopt(std::vector<int32_t>(a1_tok.begin(), a1_tok.end() - 1));
+                    chat.kept.before((int64_t) a1_tok.size() - 1, true);
+                    chat.e.eval(&a1_tok.back(), 1);
+                    chat.kept.read(&a1_tok.back(), 1);
+                    chat.kept.prompt_was((int64_t) a1_tok.size());
+                    chat.kept.leave();
+
+                    // Unrelated B triggers Tier 2 (when A2 has mark 1999) or Tier 3 eviction of A1 -> 0 .bcs spills!
+                    std::vector<int32_t> rb = b_tok;
+                    chat.ask(rb, 0);
+                    chat.kept.leave();
+                    chat.kept.flush_disk();
+                    check(chat.kept.parked() == 3, "eager-evict-6d: C, A2, B parked in RAM");
+                    check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                          test_tier2 ? "eager-evict-6d: Tier 2 pairwise superseded eviction skipped .bcs SSD spill"
+                                     : "eager-evict-6d: Tier 3 pairwise superseded eviction skipped .bcs SSD spill");
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+        }
+#endif
+
+        // 6e: H3 — Recovery-bearing Tier 1 eviction under tight `park_slots = 1`:
+        //     A1 has marks [1995, 1999]; checkpoint-poor adopted A2 has ONLY [2299] (missing its known_turn=2295).
+        //     Under `park_slots = 1`, `fit()` MUST still evict A1 from RAM (Tier 1 priority), AND MUST spill
+        //     recovery-bearing A1 to SSD so A3 (stripping thinking at 2295) recovers 1999 from SSD instead of 0!
+        //     Verified on BOTH legacy disk spill AND `.bcs` DiskConversationStore.
+        {
+            auto run_h3_spill = [&](bool with_disk_store) {
+                std::string disk_dir;
+                size_t legacy_spills = 0;
+                uint64_t next_key = 0;
+                struct FakeDiskEntry {
+                    strata::poly::ConvSavedHeader head{};
+                    std::vector<int32_t> tokens;
+                    std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+                    std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+                };
+                std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/1);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.read_disk_env = false;
+                if (!with_disk_store) {
+                    o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                            const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                        ++legacy_spills;
+                        const uint64_t key = ++next_key;
+                        const std::string path = "/fake/h3_" + std::to_string(key) + ".conv";
+                        FakeDiskEntry ent;
+                        ent.head = payload.head;
+                        ent.tokens = payload.tokens;
+                        for (const auto& m : payload.marks) {
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
+                        }
+                        for (const auto& s : payload.row_segs) {
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
+                            ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                                std::vector<uint8_t>(p, p + s.byte_len)});
+                        }
+                        fake_disk.emplace(path, std::move(ent));
+                        return {strata::poly::DiskConvSpillStatus::ready, key, path, {}};
+                    };
+                    o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t,
+                                           const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+                        auto it = fake_disk.find(path);
+                        if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+                        const FakeDiskEntry ent = it->second;
+                        std::vector<strata::poly::ConvMarkView> mvs;
+                        for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+                        std::vector<strata::poly::ConvRowSegView> svs;
+                        for (const auto& s : ent.segs)
+                            svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                                           std::get<3>(s).size()});
+                        return commit(ent.head, mvs, svs);
+                    };
+                } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                    disk_dir = disk_test_dir("whi1670_h3_spill");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+#endif
+                }
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-6e: .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> sys = text(1471, 1000);
+                    const std::vector<int32_t> a1 = sys + text(1472, 995) + text(1473, 5);      // 2000, marks [1995, 1999]
+                    const std::vector<int32_t> a2_hist = a1 + text(1474, 295);                   // 2295
+                    const std::vector<int32_t> a2 = a2_hist + text(1475, 5);                     // 2300, adopted past 2295
+                    const std::vector<int32_t> a3 = a2_hist + text(1476, 300) + text(1477, 5);   // 2600, strips at 2295
+
+                    std::vector<int32_t> r1 = a1;
+                    chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/1000);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 1, "eager-evict-6e: A1 parked");
+
+                    chat.e.reset();
+                    chat.e.eval(a2.data(), 2299);
+                    chat.kept.adopt(std::vector<int32_t>(a2.begin(), a2.begin() + 2299));
+                    chat.kept.turn_at(2295);
+                    chat.kept.prefix_at(1000);
+                    chat.kept.before(2299, true);
+                    chat.e.eval(a2.data() + 2299, 1);
+                    chat.kept.read(a2.data() + 2299, 1);
+                    chat.kept.prompt_was(2300);
+                    chat.kept.leave();   // park_slots=1 -> evicts recovery-bearing A1 -> MUST spill A1 to SSD!
+
+                    check(chat.kept.parked() == 1 && chat.kept.evictions() == 1,
+                          "eager-evict-6e: A1 evicted from RAM under park_slots=1");
+                    if (!with_disk_store) {
+                        check(legacy_spills == 1 && chat.kept.disk_spills() == 1,
+                              "eager-evict-6e: recovery-bearing Tier 1 victim A1 spilled to legacy disk");
+                    } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                        chat.kept.flush_disk();
+                        check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                              "eager-evict-6e: recovery-bearing Tier 1 victim A1 spilled to .bcs disk store");
+#endif
+                    }
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> r3 = a3;
+                    check(chat.ask(r3, 0, /*turn=*/2595, /*prefix=*/1000) == 1999,
+                          "eager-evict-6e: A3 recovered A1's 1999 checkpoint bit-for-bit from SSD instead of 0");
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_h3_spill(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_h3_spill(/*with_disk_store=*/true);
+#endif
+
+            // Competing-sibling H3 (`park_slots = 2`): park A2 ([2195, 2199]), park A1 ([1995, 1999]),
+            // adopt divergent A3 ([2299], missing its turn checkpoint 2295). A1 is evicted at Tier 1;
+            // A2 MUST NOT suppress spilling A1 because surviving A3 relies on A1 as its sole fallback!
+            auto run_h3_competing = [&](bool with_disk_store) {
+                (void) with_disk_store;
+                std::string disk_dir;
+                size_t legacy_spills = 0;
+                uint64_t next_key = 0;
+                struct FakeDiskEntry {
+                    strata::poly::ConvSavedHeader head{};
+                    std::vector<int32_t> tokens;
+                    std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+                    std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+                };
+                std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.read_disk_env = false;
+                if (!with_disk_store) {
+                    o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                            const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                        ++legacy_spills;
+                        const uint64_t key = ++next_key;
+                        const std::string path = "/fake/h3c_" + std::to_string(key) + ".conv";
+                        FakeDiskEntry ent;
+                        ent.head = payload.head;
+                        ent.tokens = payload.tokens;
+                        for (const auto& m : payload.marks) {
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
+                        }
+                        for (const auto& s : payload.row_segs) {
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
+                            ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                                std::vector<uint8_t>(p, p + s.byte_len)});
+                        }
+                        fake_disk.emplace(path, std::move(ent));
+                        return {strata::poly::DiskConvSpillStatus::ready, key, path, {}};
+                    };
+                    o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t,
+                                           const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+                        auto it = fake_disk.find(path);
+                        if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+                        const FakeDiskEntry ent = it->second;
+                        std::vector<strata::poly::ConvMarkView> mvs;
+                        for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+                        std::vector<strata::poly::ConvRowSegView> svs;
+                        for (const auto& s : ent.segs)
+                            svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                                           std::get<3>(s).size()});
+                        return commit(ent.head, mvs, svs);
+                    };
+                } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                    disk_dir = disk_test_dir("whi1670_h3_competing");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+#endif
+                }
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-6e(competing): .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> sys = text(1491, 1000);
+                    const std::vector<int32_t> a1 = sys + text(1492, 995) + text(1493, 5);    // 2000, marks [1995, 1999]
+                    const std::vector<int32_t> a2 = a1 + text(1494, 195) + text(1495, 5);     // 2200, marks [2195, 2199]
+                    const std::vector<int32_t> a3_hist = a1 + text(1496, 295);                // 2295 (diverges from A2 at 2000!)
+                    const std::vector<int32_t> a3 = a3_hist + text(1497, 5);                  // 2300, adopted past 2295 ([2299] only)
+                    const std::vector<int32_t> a4 = a3_hist + text(1498, 300) + text(1499, 5); // strips thinking at 2295
+
+                    // Park A2 first, then shallower A1 (A1 does not supersede A2 so both sit in 2 RAM slots)
+                    std::vector<int32_t> r2 = a2;
+                    chat.ask(r2, 0, /*turn=*/2195, /*prefix=*/1000);
+                    chat.kept.leave();
+                    chat.e.reset();
+                    chat.e.eval(a1.data(), 1995);
+                    chat.kept.adopt(std::vector<int32_t>(a1.begin(), a1.begin() + 1995));
+                    chat.kept.turn_at(1995);
+                    chat.kept.prefix_at(1000);
+                    chat.kept.before(1995, false);
+                    chat.e.eval(a1.data() + 1995, 4);
+                    chat.kept.read(a1.data() + 1995, 4);
+                    chat.kept.before(1999, true);
+                    chat.e.eval(a1.data() + 1999, 1);
+                    chat.kept.read(a1.data() + 1999, 1);
+                    chat.kept.prompt_was(2000);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 2, "eager-evict-6e(competing): A2 and A1 parked in 2 RAM slots");
+
+                    // Adopt divergent A3 lacking 2295 mark -> park_slots=2 evicts A1; A2 MUST NOT suppress A1's spill!
+                    chat.e.reset();
+                    chat.e.eval(a3.data(), 2299);
+                    chat.kept.adopt(std::vector<int32_t>(a3.begin(), a3.begin() + 2299));
+                    chat.kept.turn_at(2295);
+                    chat.kept.prefix_at(1000);
+                    chat.kept.before(2299, true);
+                    chat.e.eval(a3.data() + 2299, 1);
+                    chat.kept.read(a3.data() + 2299, 1);
+                    chat.kept.prompt_was(2300);
+                    chat.kept.leave();
+
+                    check(chat.kept.parked() == 2 && chat.kept.evictions() == 1,
+                          "eager-evict-6e(competing): A1 evicted from RAM while A2 and A3 stay");
+                    if (!with_disk_store) {
+                        check(legacy_spills == 1 && chat.kept.disk_spills() == 1,
+                              "eager-evict-6e(competing): competing sibling A2 did not suppress legacy spill of A1");
+                    } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                        chat.kept.flush_disk();
+                        check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                              "eager-evict-6e(competing): competing sibling A2 did not suppress .bcs spill of A1");
+#endif
+                    }
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> r4 = a4;
+                    check(chat.ask(r4, 0, /*turn=*/2595, /*prefix=*/1000) == 1999,
+                          "eager-evict-6e(competing): A4 recovered A1's 1999 checkpoint from SSD instead of 0");
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_h3_competing(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_h3_competing(/*with_disk_store=*/true);
+#endif
+
+            // Round-4 H3: Victim V carries checkpoints [1200 (last_prefix, ALREADY pinned!), 2048, 3995, 3999],
+            // surviving checkpoint-poor sibling S shares 2500 tokens (missing its turn checkpoint at 2495) and
+            // needs 2048. Serializer MUST preserve required checkpoint 2048 (NOT drop it for already-pinned 1200)!
+            auto run_h3_required_cp = [&](bool with_disk_store) {
+                (void) with_disk_store;
+                std::string disk_dir;
+                size_t legacy_spills = 0;
+                uint64_t next_key = 0;
+                struct FakeDiskEntry {
+                    strata::poly::ConvSavedHeader head{};
+                    std::vector<int32_t> tokens;
+                    std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+                    std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+                };
+                std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 6;
+                o.every = 2048;
+                o.park_min = 500;
+                o.pin_mib = 8;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.read_disk_env = false;
+                if (!with_disk_store) {
+                    o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                            const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                        ++legacy_spills;
+                        const uint64_t key = ++next_key;
+                        const std::string path = "/fake/h3req_" + std::to_string(key) + ".conv";
+                        FakeDiskEntry ent;
+                        ent.head = payload.head;
+                        ent.tokens = payload.tokens;
+                        for (const auto& m : payload.marks) {
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            const auto* p = pin.data();
+                            ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
+                        }
+                        for (const auto& s : payload.row_segs) {
+                            strata::poly::Spill::ReadPin pin(s.blob);
+                            const auto* p = pin.data();
+                            ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                                std::vector<uint8_t>(p, p + s.byte_len)});
+                        }
+                        fake_disk.emplace(path, std::move(ent));
+                        return {strata::poly::DiskConvSpillStatus::ready, key, path, {}};
+                    };
+                    o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t,
+                                           const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+                        auto it = fake_disk.find(path);
+                        if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+                        const FakeDiskEntry ent = it->second;
+                        std::vector<strata::poly::ConvMarkView> mvs;
+                        for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+                        std::vector<strata::poly::ConvRowSegView> svs;
+                        for (const auto& s : ent.segs)
+                            svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                                           std::get<3>(s).size()});
+                        return commit(ent.head, mvs, svs);
+                    };
+                } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                    disk_dir = disk_test_dir("whi1670_h3_reqcp");
+                    o.disk_dir = disk_dir;
+                    o.disk_mib = 32;
+                    o.disk_queue_mib = 16;
+                    o.disk_min_tokens = 1024;
+                    o.disk_space_floor_bytes = 0;
+#endif
+                }
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+#if STRATA_POLY_HAVE_DISK_STORE
+                    if (with_disk_store) check(chat.kept.disk_enabled(), "eager-evict-6e(reqcp): .bcs disk tier enabled");
+#endif
+                    const std::vector<int32_t> sys = text(1511, 1200);
+                    const std::vector<int32_t> shared2500 = sys + text(1512, 1300);            // 2500 (contains 2048!)
+                    const std::vector<int32_t> v_tok = shared2500 + text(1513, 1495) + text(1514, 5);  // 4000, marks [1200, 2048, 3995, 3999]
+                    const std::vector<int32_t> v_next = v_tok + text(1515, 295) + text(1516, 5);       // 4300 (supersedes V!)
+                    const std::vector<int32_t> s_hist = shared2500 + text(1517, 195);                  // 2695
+                    const std::vector<int32_t> s_tok = s_hist + text(1518, 5);                         // 2700, adopted past 2695 ([2699] only!)
+                    const std::vector<int32_t> s_strip = s_hist + text(1519, 200) + text(1520, 5);     // strips at 2695 -> needs 2048!
+
+                    // 1) Pin resident prefix at 1200, then park V with marks [1200, 2048, 3995, 3999]
+                    std::vector<int32_t> rsys = sys + text(1521, 1);
+                    chat.ask(rsys, 0, /*turn=*/-1, /*prefix=*/1200, /*auto_capture=*/false);
+                    check(chat.kept.pin_current("sys1200", /*resident=*/false) ==
+                              Conversations<BigRowFake>::Restored::ok,
+                          "eager-evict-6e(reqcp): pinned resident prefix at 1200");
+                    chat.kept.drop();
+                    chat.e.reset();
+
+                    std::vector<int32_t> rv = v_tok;
+                    chat.ask(rv, 0, /*turn=*/3995, /*prefix=*/1200, /*auto_capture=*/false);
+                    chat.kept.leave();
+                    // 2) Park checkpoint-poor sibling S ([2699] only, missing known_turn=2695) -> V & S occupy 2 slots
+                    chat.e.reset();
+                    chat.e.eval(s_tok.data(), 2699);
+                    chat.kept.adopt(std::vector<int32_t>(s_tok.begin(), s_tok.begin() + 2699));
+                    chat.kept.turn_at(2695);
+                    chat.kept.prefix_at(1200);
+                    chat.kept.before(2699, true);
+                    chat.e.eval(s_tok.data() + 2699, 1);
+                    chat.kept.read(s_tok.data() + 2699, 1);
+                    chat.kept.prompt_was(2700);
+                    chat.kept.leave();
+                    check(chat.kept.parked() == 2, "eager-evict-6e(reqcp): V and checkpoint-poor S parked in 2 slots");
+
+                    // 3) Park V_next (adopted past 4000 -> lacks 2048 mark!): park_slots=2 evicts V at Tier 1;
+                    //    V MUST spill to SSD AND preserve checkpoint 2048 (not drop it for already-pinned 1200)!
+                    chat.e.reset();
+                    chat.e.eval(v_next.data(), 4295);
+                    chat.kept.adopt(std::vector<int32_t>(v_next.begin(), v_next.begin() + 4295));
+                    chat.kept.turn_at(4295);
+                    chat.kept.prefix_at(1200);
+                    chat.kept.before(4295, false);
+                    chat.e.eval(v_next.data() + 4295, 4);
+                    chat.kept.read(v_next.data() + 4295, 4);
+                    chat.kept.before(4299, true);
+                    chat.e.eval(v_next.data() + 4299, 1);
+                    chat.kept.read(v_next.data() + 4299, 1);
+                    chat.kept.prompt_was(4300);
+                    chat.kept.leave();
+
+                    if (!with_disk_store) {
+                        check(legacy_spills == 1 && chat.kept.disk_spills() == 1,
+                              "eager-evict-6e(reqcp): V spilled to legacy disk because S needs 2048");
+                    } else {
+#if STRATA_POLY_HAVE_DISK_STORE
+                        chat.kept.flush_disk();
+                        check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                              "eager-evict-6e(reqcp): V spilled to .bcs disk store because S needs 2048");
+#endif
+                    }
+                    // Verify S's thinking-stripped continuation actually recovers 2048 (NOT 1200!) from SSD!
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> rs = s_strip;
+                    check(chat.ask(rs, 0, /*turn=*/2895, /*prefix=*/1200) == 2048,
+                          "eager-evict-6e(reqcp): spilled V preserved required checkpoint 2048 instead of dropping it for pinned 1200");
+                }
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (!disk_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(std::filesystem::path(disk_dir), ec);
+                }
+#endif
+            };
+
+            run_h3_required_cp(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+            run_h3_required_cp(/*with_disk_store=*/true);
+
+            // Round-5 H3 (`.bcs` multi-required-mark retention + checkpoint-aware holds() dedup):
+            // 1) Pre-flush a checkpoint-poor `.bcs` entry for V (tip 4399 only).
+            // 2) Park rich V carrying [1200 (uncovered last_prefix), 2048, 4096, 4395, 4399].
+            // 3) Park checkpoint-poor equal-depth V_poor ([4399] only) under park_slots=1 -> V must NOT be
+            //    dedup-skipped by holds() (previous disk copy lacks 1200 & 2048) AND select_checkpoints()
+            //    must retain BOTH 1200 AND 2048 alongside trailing [4096, 4395, 4399]!
+            {
+                const std::string dir = disk_test_dir("whi1670_bcs_multi_reqcp");
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/1);
+                o.checkpoints = 6;
+                o.every = 2048;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+                o.read_disk_env = false;
+                {
+                    ChatT<BigRowFake> chat(o);
+                    chat.e.state = 64 << 10;
+                    check(chat.kept.disk_enabled(), "eager-evict-6e(bcs-multi): .bcs disk tier enabled");
+
+                    const std::vector<int32_t> v_tok = text(1531, 4400);   // marks [1200, 2048, 4096, 4395, 4399]
+                    const std::vector<int32_t> other = text(1532, 1500);
+
+                    // Pre-flush checkpoint-poor copy of v_tok ([4399] only) to .bcs via eviction by `other`
+                    chat.e.reset();
+                    chat.e.eval(v_tok.data(), 4399);
+                    chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 4399));
+                    chat.kept.before(4399, true);
+                    chat.e.eval(v_tok.data() + 4399, 1);
+                    chat.kept.read(v_tok.data() + 4399, 1);
+                    chat.kept.prompt_was(4400);
+                    chat.kept.leave();
+                    std::vector<int32_t> ro = other;
+                    chat.ask(ro, 0);
+                    chat.kept.leave();   // Evicts poor v_tok -> writes poor [4399]-only snapshot to .bcs
+                    chat.kept.flush_disk();
+                    check(chat.kept.disk_stats().written == 1, "eager-evict-6e(bcs-multi): poor snapshot flushed first");
+
+                    // Now park rich v_tok ([1200, 2048, 4096, 4395, 4399], auto_capture=false) directly without
+                    // calling resume() (which would restore the previously flushed poor 4399-only .bcs copy!).
+                    chat.e.reset();
+                    chat.kept.drop();
+                    chat.kept.turn_at(4395);
+                    chat.kept.prefix_at(1200);
+                    auto feed_to = [&](int64_t pos, bool last) {
+                        const int64_t cur_at = chat.e.at;
+                        if (pos > cur_at) {
+                            chat.e.eval(v_tok.data() + cur_at, pos - cur_at);
+                            chat.kept.read(v_tok.data() + cur_at, pos - cur_at);
+                        }
+                        chat.kept.before(pos, last);
+                    };
+                    feed_to(1200, false);
+                    feed_to(2048, false);
+                    feed_to(4096, false);
+                    feed_to(4395, false);
+                    feed_to(4399, true);
+                    chat.e.eval(v_tok.data() + 4399, 1);
+                    chat.kept.read(v_tok.data() + 4399, 1);
+                    chat.kept.prompt_was(4400);
+                    chat.kept.leave();
+
+                    // Park equal-depth poor v_tok ([4399] only): park_slots=1 evicts rich v_tok ->
+                    // holds(cut_seq, req) MUST return false and .bcs MUST preserve BOTH 1200 and 2048!
+                    chat.e.reset();
+                    chat.e.eval(v_tok.data(), 4399);
+                    chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 4399));
+                    chat.kept.before(4399, true);
+                    chat.e.eval(v_tok.data() + 4399, 1);
+                    chat.kept.read(v_tok.data() + 4399, 1);
+                    chat.kept.prompt_was(4400);
+                    chat.kept.leave();
+                    chat.kept.flush_disk();
+                    check(chat.kept.disk_stats().written >= 3,
+                          "eager-evict-6e(bcs-multi): richer snapshot bypassed token-only holds() dedup and updated .bcs");
+
+                    // Verify BOTH 1200 AND 2048 restore bit-for-bit from .bcs!
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> p1200(v_tok.begin(), v_tok.begin() + 1200);
+                    p1200 = p1200 + text(1533, 10);
+                    check(chat.ask(p1200, 0) == 1200,
+                          "eager-evict-6e(bcs-multi): required checkpoint 1200 restored bit-for-bit from .bcs");
+
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> p2048(v_tok.begin(), v_tok.begin() + 2048);
+                    p2048 = p2048 + text(1534, 10);
+                    check(chat.ask(p2048, 0) == 2048,
+                          "eager-evict-6e(bcs-multi): required checkpoint 2048 ALSO restored bit-for-bit from .bcs");
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+
+            // Round-5 H3 (legacy dedup_saved must NOT advertise unwritten marks into disk_convs_):
+            {
+                struct FakeDiskEntry {
+                    strata::poly::ConvSavedHeader head{};
+                    std::vector<int32_t> tokens;
+                    std::vector<std::pair<int64_t, std::vector<uint8_t>>> marks;
+                    std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<uint8_t>>> segs;
+                };
+                std::unordered_map<std::string, FakeDiskEntry> fake_disk;
+                size_t corrupt_returns = 0;
+
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/1);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                        const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                    // Token-only key dedup (mirrors production main.cpp:839 dedup_saved)
+                    const uint64_t key = (uint64_t) payload.tokens.size() * 1315423911ull ^ (uint64_t) payload.tokens[0];
+                    const std::string path = "/fake/dedup_" + std::to_string(key) + ".conv";
+                    if (fake_disk.count(path)) {
+                        return {strata::poly::DiskConvSpillStatus::ready, key, path, {}, /*enqueued_pins=*/false};
+                    }
+                    FakeDiskEntry ent;
+                    ent.head = payload.head;
+                    ent.tokens = payload.tokens;
+                    for (const auto& m : payload.marks) {
+                        strata::poly::Spill::ReadPin pin(m.blob);
+                        const auto* p = pin.data();
+                        ent.marks.push_back({m.pos, std::vector<uint8_t>(p, p + pin.bytes())});
+                    }
+                    for (const auto& s : payload.row_segs) {
+                        strata::poly::Spill::ReadPin pin(s.blob);
+                        const auto* p = pin.data();
+                        ent.segs.push_back({s.desc.first, s.desc.count, s.desc.keep,
+                                            std::vector<uint8_t>(p, p + s.byte_len)});
+                    }
+                    fake_disk.emplace(path, std::move(ent));
+                    return {strata::poly::DiskConvSpillStatus::ready, key, path, {}, /*enqueued_pins=*/true};
+                };
+                o.load_disk_conv = [&](const std::string& path, const std::vector<int32_t>&, int64_t need,
+                                       const strata::poly::DiskConvCommitFn& commit) -> strata::poly::DiskConvLoad {
+                    auto it = fake_disk.find(path);
+                    if (it == fake_disk.end()) return strata::poly::DiskConvLoad::corrupt;
+                    const FakeDiskEntry ent = it->second;
+                    bool found_need = false;
+                    for (const auto& m : ent.marks)
+                        if (m.first == need) found_need = true;
+                    if (!found_need) {
+                        ++corrupt_returns;
+                        fake_disk.erase(path);
+                        return strata::poly::DiskConvLoad::corrupt;
+                    }
+                    std::vector<strata::poly::ConvMarkView> mvs;
+                    for (const auto& m : ent.marks) mvs.push_back({m.first, m.second.data(), m.second.size()});
+                    std::vector<strata::poly::ConvRowSegView> svs;
+                    for (const auto& s : ent.segs)
+                        svs.push_back({std::get<0>(s), std::get<1>(s), std::get<2>(s), std::get<3>(s).data(),
+                                       std::get<3>(s).size()});
+                    return commit(ent.head, mvs, svs);
+                };
+
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+                const std::vector<int32_t> v_tok = text(1541, 2000);
+                const std::vector<int32_t> other = text(1542, 1500);
+
+                // 1) Spill poor v_tok ([1999] only) to disk
+                chat.e.eval(v_tok.data(), 1999);
+                chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 1999));
+                chat.kept.before(1999, true);
+                chat.e.eval(v_tok.data() + 1999, 1);
+                chat.kept.read(v_tok.data() + 1999, 1);
+                chat.kept.prompt_was(2000);
+                chat.kept.leave();
+                std::vector<int32_t> ro = other;
+                chat.ask(ro, 0);
+                chat.kept.leave();   // Evicts poor v_tok -> stored on disk with marks [1999]
+
+                // 2) Park rich v_tok ([1995, 1999]) directly without resume() restoring the poor [1999] disk copy,
+                //    then evict it via equal-depth poor v_tok -> dedup_saved!
+                chat.e.reset();
+                chat.kept.drop();
+                chat.kept.turn_at(1995);
+                chat.e.eval(v_tok.data(), 1995);
+                chat.kept.read(v_tok.data(), 1995);
+                chat.kept.before(1995, false);
+                chat.e.eval(v_tok.data() + 1995, 4);
+                chat.kept.read(v_tok.data() + 1995, 4);
+                chat.kept.before(1999, true);
+                chat.e.eval(v_tok.data() + 1999, 1);
+                chat.kept.read(v_tok.data() + 1999, 1);
+                chat.kept.prompt_was(2000);
+                chat.kept.leave();
+                chat.e.reset();
+                chat.e.eval(v_tok.data(), 1999);
+                chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 1999));
+                chat.kept.before(1999, true);
+                chat.e.eval(v_tok.data() + 1999, 1);
+                chat.kept.read(v_tok.data() + 1999, 1);
+                chat.kept.prompt_was(2000);
+                chat.kept.leave();
+
+                // 3) Query diverging at 1995 must NOT think disk has 1995 and corrupt-delete the valid [1999] file!
+                std::vector<int32_t> div1995(v_tok.begin(), v_tok.begin() + 1995);
+                div1995 = div1995 + text(1543, 10);
+                check(chat.ask(div1995, 0) == 0 && corrupt_returns == 0,
+                      "eager-evict-6e(legacy-dedup): dedup_saved did not advertise unwritten mark 1995 or corrupt valid file");
+                // Evict current RAM slot so we verify the valid [1999] disk file still restores intact!
+                std::vector<int32_t> ro2 = other + text(1544, 5);
+                chat.ask(ro2, 0);
+                chat.kept.leave();
+                std::vector<int32_t> full_v = v_tok + text(1545, 5);
+                check(chat.ask(full_v, 0) == 1999,
+                      "eager-evict-6e(legacy-dedup): valid [1999] disk file survived and restored bit-for-bit");
+            }
+
+            // Round-6 H2 + H3 + M1 (real ConvDiskWriterT + load_conv_file_mmap):
+            //  (a) H2: Sync deduplication on BOTH `sync_heap=true` and `spill_disk_conv_direct` (`write_sync`)
+            //      propagates `enqueued_pins = false` so a saved `[1999]` file never acquires `[1995, 1999]` metadata.
+            //  (b) H3: After `disk_convs_` LRU-evicts the `[1999]` metadata entry (cap=32) while `ConvDiskWriter`
+            //      still remembers its `saved_keys_`, a subsequent `dedup_saved` for richer `[1995, 1999]` indexes
+            //      ONLY the format-guaranteed tip `[1999]` — never advertising `1995` or corrupt-unlinking the file!
+            //  (c) M1: A victim with > 64 checkpoints (70 marks) and > 64 `required_marks` clamps serialization to
+            //      `<= kConvMaxMarks` (64), writes a valid POLYCNV1 file, and restores cleanly via `load_conv_file_mmap`.
+            {
+                namespace fs = std::filesystem;
+                struct R6Hasher {
+                    uint64_t h = 0xcbf29ce484222325ULL;
+                    R6Hasher() = default;
+                    explicit R6Hasher(uint64_t seed) : h(seed) {}
+                    void update(const void* data, size_t n) {
+                        const auto* p = static_cast<const uint8_t*>(data);
+                        for (size_t i = 0; i < n; ++i) {
+                            h ^= p[i];
+                            h *= 0x100000001b3ULL;
+                        }
+                    }
+                    uint64_t digest() const { return h; }
+                };
+                using Writer = strata::poly::ConvDiskWriterT<R6Hasher>;
+                const fs::path tmp = unique_test_temp_dir("strata_poly_whi1670_r6_legacy");
+                std::error_code ec;
+                fs::remove_all(tmp, ec);
+                fs::create_directories(tmp, ec);
+                static constexpr uint64_t binds = 0x1670cafe0006ULL;
+
+                auto writer = std::make_shared<Writer>(2, nullptr);
+                writer->configure(256ULL << 20, 0);
+                size_t corrupt_loads = 0;
+                uint64_t last_written_marks = 0;
+                size_t sync_heap_dedup_hits = 0;
+                BigRowFake* eng_ptr = nullptr;
+                uint64_t fake_avail = 1000ull << 20;
+
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/1);
+                o.checkpoints = 72;
+                o.every = 0;
+                o.park_min = 500;
+                o.read_disk_env = false;
+                o.available = [&]() -> std::optional<uint64_t> { return fake_avail; };
+                o.spill_disk_conv = [writer, tmp, &last_written_marks, &sync_heap_dedup_hits](
+                                        strata::poly::ConvDiskPayload&& payload, size_t pinned_bytes, bool sync_heap,
+                                        bool nonblocking_io,
+                                        const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                    strata::poly::DiskConvSpillOutcome out;
+                    const uint64_t key = strata::poly::conv_file_key<R6Hasher>(
+                        binds, payload.tokens.data(), (int64_t) payload.tokens.size());
+                    const std::string fname = strata::poly::conv_filename(key);
+                    const fs::path final_path = tmp / fname;
+                    const std::string final_utf8 = final_path.string();
+                    if (sync_heap) {
+                        const auto stream_body = [&](auto&& put) -> bool {
+                            if (!put(&payload.head, sizeof(payload.head))) return false;
+                            if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
+                            const size_t sb = (size_t) payload.head.state_bytes;
+                            for (const auto& m : payload.marks) {
+                                strata::poly::Spill::ReadPin pin(m.blob);
+                                if (!pin || !put(&m.pos, sizeof(m.pos)) || !put(pin.data(), sb)) return false;
+                            }
+                            for (const auto& rs : payload.row_segs)
+                                if (!put(&rs.desc, sizeof(rs.desc))) return false;
+                            for (const auto& rs : payload.row_segs) {
+                                if (rs.byte_len > 0) {
+                                    strata::poly::Spill::ReadPin pin(rs.blob);
+                                    if (!pin || !put(pin.data(), rs.byte_len)) return false;
+                                }
+                            }
+                            return true;
+                        };
+                        auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8,
+                                                     payload.body_bytes, {}, nonblocking_io, stream_body);
+                        const uint64_t written_marks = payload.head.marks;
+                        payload.release_buffers();
+                        out.key = key;
+                        out.path_utf8 = final_utf8;
+                        out.pruned_fnames = std::move(sr.pruned_fnames);
+                        if (sr.dedup_saved || sr.dedup_inflight) {
+                            out.enqueued_pins = false;
+                            ++sync_heap_dedup_hits;
+                        }
+                        if (sr.ok) {
+                            if (!sr.dedup_saved) last_written_marks = written_marks;
+                            out.status = strata::poly::DiskConvSpillStatus::ready;
+                        } else if (sr.dedup_inflight) {
+                            out.status = strata::poly::DiskConvSpillStatus::queued;
+                        }
+                        return out;
+                    }
+                    const uint64_t total = strata::poly::kConvFrameBytes + payload.body_bytes;
+                    const auto pre = writer->precheck(binds, key, total, final_path);
+                    if (pre == Writer::EnqueueResult::dedup_saved) {
+                        out.status = strata::poly::DiskConvSpillStatus::ready;
+                        out.key = key;
+                        out.path_utf8 = final_utf8;
+                        out.enqueued_pins = false;
+                        return out;
+                    }
+                    if (pre == Writer::EnqueueResult::dedup_inflight) {
+                        out.status = strata::poly::DiskConvSpillStatus::queued;
+                        out.key = key;
+                        out.path_utf8 = final_utf8;
+                        out.enqueued_pins = false;
+                        return out;
+                    }
+                    if (pre != Writer::EnqueueResult::queued) return out;
+                    const uint64_t queued_marks = payload.head.marks;
+                    Writer::Job job;
+                    job.key = {binds, key};
+                    job.dir = tmp;
+                    job.fname = fname;
+                    job.final_path = final_path;
+                    job.final_utf8 = final_utf8;
+                    job.pinned_bytes = pinned_bytes;
+                    job.payload = std::move(payload);
+                    const auto er = writer->enqueue(std::move(job));
+                    out.key = key;
+                    out.path_utf8 = final_utf8;
+                    if (er == Writer::EnqueueResult::queued) {
+                        last_written_marks = queued_marks;
+                        out.status = strata::poly::DiskConvSpillStatus::queued;
+                    } else if (er == Writer::EnqueueResult::dedup_inflight) {
+                        out.status = strata::poly::DiskConvSpillStatus::queued;
+                        out.enqueued_pins = false;
+                    } else if (er == Writer::EnqueueResult::dedup_saved) {
+                        out.status = strata::poly::DiskConvSpillStatus::ready;
+                        out.enqueued_pins = false;
+                    }
+                    return out;
+                };
+                o.spill_disk_conv_direct = [writer, tmp](
+                                               const strata::poly::ConvSavedHeader&, uint64_t body_bytes,
+                                               const std::vector<int32_t>& tokens,
+                                               const std::function<bool(const std::function<bool(const void*, size_t)>&)>&
+                                                   stream_body,
+                                               const std::vector<std::string>&) -> strata::poly::DiskConvSpillOutcome {
+                    strata::poly::DiskConvSpillOutcome out;
+                    const uint64_t key =
+                        strata::poly::conv_file_key<R6Hasher>(binds, tokens.data(), (int64_t) tokens.size());
+                    const std::string fname = strata::poly::conv_filename(key);
+                    const fs::path final_path = tmp / fname;
+                    const std::string final_utf8 = final_path.string();
+                    auto sr = writer->write_sync({binds, key}, tmp, fname, final_path, final_utf8, body_bytes, {},
+                                                 /*try_lock_io=*/false, stream_body);
+                    out.key = key;
+                    out.path_utf8 = final_utf8;
+                    out.pruned_fnames = std::move(sr.pruned_fnames);
+                    if (sr.dedup_saved || sr.dedup_inflight) out.enqueued_pins = false;
+                    if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+                    else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+                    return out;
+                };
+                o.take_completed_disk_convs = [writer]() {
+                    std::vector<strata::poly::DiskConvCompleted> out;
+                    for (auto& ev : writer->take_completed())
+                        out.push_back({ev.key.hash, std::move(ev.path_utf8), ev.ok, std::move(ev.pruned_fnames)});
+                    return out;
+                };
+                o.wait_disk_conv = [writer](uint64_t key) { writer->wait_for_key({binds, key}); };
+                o.load_disk_conv = [&eng_ptr, &corrupt_loads](
+                                       const std::string& path, const std::vector<int32_t>& expected_seq, int64_t need,
+                                       const strata::poly::DiskConvCommitFn& commit) {
+                    const auto r = strata::poly::load_conv_file_mmap<R6Hasher>(
+                        fs::path(path), binds, eng_ptr->row_bytes(), eng_ptr->state_bytes(), 8192, expected_seq, need,
+                        commit, nullptr);
+                    if (r == strata::poly::DiskConvLoad::corrupt) ++corrupt_loads;
+                    return r;
+                };
+
+                {
+                    ChatT<BigRowFake> chat(o);
+                    eng_ptr = &chat.e;
+                    chat.e.state = 1024;
+                    const std::vector<int32_t> v_tok = text(1551, 2000);
+                    const uint64_t v_key = strata::poly::conv_file_key<R6Hasher>(binds, v_tok.data(), 1999);
+                    const fs::path v_path = tmp / strata::poly::conv_filename(v_key);
+
+                    // (a) H2: Write poor [1999] file (len=1999) via spill_disk_conv_direct (flush_to_disk), then flush
+                    //     rich [1995, 1999] (len=1999) via BOTH spill_disk_conv_direct AND sync_heap=true parked flush
+                    //     -> write_sync dedup_saved on the exact same key!
+                    chat.e.eval(v_tok.data(), 1999);
+                    chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 1999));
+                    chat.kept.before(1999, true);
+                    chat.kept.prompt_was(1999);
+                    check(chat.kept.flush_to_disk().flushed == 1,
+                          "eager-evict-6e(r6-H2): flushed poor [1999] via write_sync");
+                    check(fs::exists(v_path), "eager-evict-6e(r6-H2): poor [1999] .conv file exists on disk");
+
+                    // Build rich [1995, 1999] (len=1999) in cur_, flush via spill_disk_conv_direct -> dedup_saved,
+                    // then park it and flush parked slot -> sync_heap=true write_sync dedup_saved!
+                    chat.e.reset();
+                    chat.kept.drop();
+                    chat.kept.turn_at(1995);
+                    chat.e.eval(v_tok.data(), 1995);
+                    chat.kept.read(v_tok.data(), 1995);
+                    chat.kept.before(1995, false);
+                    chat.e.eval(v_tok.data() + 1995, 4);
+                    chat.kept.read(v_tok.data() + 1995, 4);
+                    chat.kept.before(1999, true);
+                    chat.kept.prompt_was(1999);
+                    check(chat.kept.flush_to_disk().flushed == 1,
+                          "eager-evict-6e(r6-H2): rich [1995,1999] hit direct write_sync dedup_saved");
+                    chat.kept.leave();
+                    check(chat.kept.flush_to_disk(/*timeout_ms=*/0, /*skip_current=*/true).flushed == 1 &&
+                              sync_heap_dedup_hits == 1,
+                          "eager-evict-6e(r6-H2): parked flush_to_disk hit sync_heap=true write_sync dedup_saved");
+                    fake_avail = 10ull << 20;
+                    check(chat.kept.evict_to_ram_budget(100ull << 20) == 1,
+                          "eager-evict-6e(r6-H2): evicted rich RAM slot so query exercises disk_convs_");
+                    fake_avail = 1000ull << 20;
+                    chat.e.reset();
+
+                    std::vector<int32_t> div1995(v_tok.begin(), v_tok.begin() + 1995);
+                    div1995 = div1995 + text(1552, 10);
+                    check(chat.ask(div1995, 0) == 0 && corrupt_loads == 0 && fs::exists(v_path),
+                          "eager-evict-6e(r6-H2): both sync dedup_saved paths preserved [1999] and never unlinked valid file");
+
+                    // (b) H3: Evict v_tok from bounded `disk_convs_` (cap=32 when park_slots=1) while writer's
+                    //     `saved_keys_` still remembers v_key, draining the 2-job writer queue so no filler is
+                    //     dropped as queue_full, and assert v_tok is genuinely absent from `disk_convs_` BEFORE
+                    //     spilling rich [1995, 1999] via async dedup_saved!
+                    chat.kept.drop();
+                    chat.e.reset();
+                    for (int idx = 0; idx < 35; ++idx) {
+                        std::vector<int32_t> filler = text(1600 + idx, 550);
+                        chat.ask(filler, 0);
+                        chat.kept.leave();
+                        writer->flush();
+                    }
+                    check(chat.kept.max_reach(v_tok + text(1555, 5)) == 0 && fs::exists(v_path),
+                          "eager-evict-6e(r6-H3): v_tok metadata evicted from bounded disk_convs_ while file remains on disk");
+
+                    // Park rich [1995, 1999] and force eviction via equal-depth poor v_tok -> async dedup_saved
+                    // while v_tok is ABSENT from `disk_convs_`!
+                    chat.e.reset();
+                    chat.kept.drop();
+                    chat.kept.turn_at(1995);
+                    chat.e.eval(v_tok.data(), 1995);
+                    chat.kept.read(v_tok.data(), 1995);
+                    chat.kept.before(1995, false);
+                    chat.e.eval(v_tok.data() + 1995, 4);
+                    chat.kept.read(v_tok.data() + 1995, 4);
+                    chat.kept.before(1999, true);
+                    chat.e.eval(v_tok.data() + 1999, 1);
+                    chat.kept.read(v_tok.data() + 1999, 1);
+                    chat.kept.prompt_was(2000);
+                    chat.kept.leave();
+                    writer->flush();
+                    chat.e.reset();
+                    chat.e.eval(v_tok.data(), 1999);
+                    chat.kept.adopt(std::vector<int32_t>(v_tok.begin(), v_tok.begin() + 1999));
+                    chat.kept.before(1999, true);
+                    chat.e.eval(v_tok.data() + 1999, 1);
+                    chat.kept.read(v_tok.data() + 1999, 1);
+                    chat.kept.prompt_was(2000);
+                    chat.kept.leave();
+                    writer->flush();
+
+                    // Querying 1995 must NOT advertise unwritten 1995 or corrupt-unlink v_path!
+                    std::vector<int32_t> div1995_b(v_tok.begin(), v_tok.begin() + 1995);
+                    div1995_b = div1995_b + text(1553, 10);
+                    check(chat.ask(div1995_b, 0) == 0 && corrupt_loads == 0 && fs::exists(v_path),
+                          "eager-evict-6e(r6-H3): post-metadata-eviction dedup_saved indexed tip-only and never unlinked valid file");
+                    // Evict RAM slot and verify full v_tok still restores bit-for-bit at guaranteed tip 1999!
+                    std::vector<int32_t> other = text(1554, 600);
+                    chat.ask(other, 0);
+                    chat.kept.leave();
+                    writer->flush();
+                    chat.e.reset();
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> full_v = v_tok + text(1555, 5);
+                    check(chat.ask(full_v, 0) == 1999 && corrupt_loads == 0,
+                          "eager-evict-6e(r6-H3): post-metadata-eviction dedup_saved still restores valid tip 1999 bit-for-bit");
+
+                    // (c) M1: Victim carrying 70 checkpoints (> kConvMaxMarks=64) evicted by equal-depth poor duplicate
+                    //     populates > 64 required_marks -> MUST clamp to <= 64 and restore cleanly via load_conv_file_mmap!
+                    const std::vector<int32_t> big_tok = text(1560, 2400);
+                    chat.e.reset();
+                    chat.kept.drop();
+                    int64_t pos = 0;
+                    for (int m = 1; m <= 69; ++m) {
+                        const int64_t next_p = m * 32;
+                        chat.e.eval(big_tok.data() + pos, next_p - pos);
+                        chat.kept.read(big_tok.data() + pos, next_p - pos);
+                        chat.kept.before(next_p, /*force=*/true);
+                        pos = next_p;
+                    }
+                    chat.e.eval(big_tok.data() + pos, 2399 - pos);
+                    chat.kept.read(big_tok.data() + pos, 2399 - pos);
+                    chat.kept.before(2399, true);
+                    chat.e.eval(big_tok.data() + 2399, 1);
+                    chat.kept.read(big_tok.data() + 2399, 1);
+                    chat.kept.prompt_was(2400);
+                    chat.kept.leave();
+                    writer->flush();
+
+                    // Equal-depth poor duplicate [2399] evicts the 70-mark slot -> 69 missing marks in required_marks!
+                    chat.e.reset();
+                    chat.e.eval(big_tok.data(), 2399);
+                    chat.kept.adopt(std::vector<int32_t>(big_tok.begin(), big_tok.begin() + 2399));
+                    chat.kept.before(2399, true);
+                    chat.e.eval(big_tok.data() + 2399, 1);
+                    chat.kept.read(big_tok.data() + 2399, 1);
+                    chat.kept.prompt_was(2400);
+                    chat.kept.leave();
+                    writer->flush();
+                    check(last_written_marks == strata::poly::kConvMaxMarks,
+                          "eager-evict-6e(r6-M1): serialized mark count clamped to kConvMaxMarks (64)");
+
+                    // Evict RAM slot and restore deepest required checkpoint (69 * 32 = 2208) from disk!
+                    std::vector<int32_t> other2 = text(1561, 600);
+                    chat.ask(other2, 0);
+                    chat.kept.leave();
+                    writer->flush();
+                    chat.e.reset();
+                    std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+                    std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+                    std::vector<int32_t> probe2208(big_tok.begin(), big_tok.begin() + 2208);
+                    probe2208 = probe2208 + text(1562, 10);
+                    check(chat.ask(probe2208, 0) == 2208 && corrupt_loads == 0,
+                          "eager-evict-6e(r6-M1): 64-mark clamped POLYCNV1 file loaded cleanly with zero corrupt rejections");
+                }
+                writer->stop_and_join();
+                fs::remove_all(tmp, ec);
+            }
+        }
+    }
+
+    // 7. Real-hardware WIN-136 Qwen4-35B-A3B (`--batch 2` + `effort_position="end"` + BasinKV + `.bcs`) regressions:
+    //    (7a) Promoting a mid-decode `--batch 2` slot via `adopt(..., /*inherit_parked=*/true)` inherits `turn_at`,
+    //         `prefix_at`, and saved rows zero-copy so the promoted slot immediately drops its pre-batch predecessor
+    //         (`parked == 1`, zero SSD spills) and Turn 2..5 restore directly from `turn_at` across both
+    //         `prefix_at > 0` and `prefix_at == -1` (even when batch decode adds > 80 tokens past `second_op`).
+    //         Also verifies the checkpoint-poor fallback (`adopt(..., false)` with > 80 batch-generated tokens in
+    //         `old.prompt`) is STILL recognized as same-session by `turn_header_matches()` when Turn 2 parks.
+    //    (7b) With `--shared-prefix-mib > 0` (`auto_prefixes_` capturing `1253` tokens) AND `.bcs` disk tier,
+    //         resuming a Tier-4-spilled conversation MUST prefer the deeper `.bcs` SSD snapshot (`2770` tokens)
+    //         over the shallower RAM `auto_prefixes_` (`1253` tokens), while still preferring RAM `auto_prefixes_`
+    //         when `.bcs` has no strictly deeper match.
+    {
+        constexpr int32_t kImStart = 248045;
+        constexpr int32_t kAssistant = 74455;
+        constexpr int32_t kSystem = 8678;
+        constexpr int32_t kNl = 198;
+        constexpr int32_t kThink = 248068;
+
+        auto make_effort_tail = [&](int seed, int effort_len) {
+            std::vector<int32_t> tail = {kImStart, kSystem, kNl};
+            const std::vector<int32_t> eff = text(seed, effort_len);
+            tail.insert(tail.end(), eff.begin(), eff.end());
+            tail.insert(tail.end(), {kImStart, kAssistant, kNl, kThink});
+            return tail;
+        };
+
+        // (7a-1) `adopt(seq, origin_lineage, origin_prompt)` over 5 consecutive `--batch 2` + `effort_position="end"`
+        // turns, tested with BOTH `prefix_at = 1253` (mode 0), `prefix_at = -1` + 85 batch tokens (mode 1), and
+        // `--prompt-cache 2` (`o.checkpoints = 2`, mode 2, Astra Medium #7) + generated `<|im_start|>` inside reply!
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool with_pfx = (mode == 0);
+            const int batch_gen = (mode == 1) ? 85 : 22;
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = (mode == 2) ? 2 : 8;
+            o.park_checkpoints = 2;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = with_pfx ? 16 : 0;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            std::vector<int32_t> history = text(1701 + mode * 100, 1253) + text(1702 + mode * 100, 1517);
+            int64_t prev_turn = -1;
+            for (int turn = 1; turn <= 5; ++turn) {
+                const int64_t t_pos = (int64_t) history.size();
+                std::vector<int32_t> prompt = history + make_effort_tail(1710 + mode * 100 + turn, 10);
+                const int64_t pfx = with_pfx ? 1253 : -1;
+
+                // Solo prefill + 2 generated tokens, then BGEN records lineage + parks pre-batch snapshot
+                std::vector<int32_t> leg1 = prompt;
+                const int64_t r1 = chat.ask(leg1, /*reply=*/2, /*turn=*/t_pos, /*prefix=*/pfx, /*auto_capture=*/with_pfx);
+                if (turn > 1) {
+                    check(r1 == prev_turn,
+                          "WHI-1670-7a: Turn 2..5 resumed directly at previous turn_at from RAM");
+                }
+                const uint64_t lin = chat.kept.current_lineage();
+                const int64_t orig_prompt = chat.kept.current_turn_prompt_end();
+                check(lin != 0 && orig_prompt == (int64_t) prompt.size(),
+                      "WHI-1670-7a: captured non-zero lineage and pre-batch prompt end");
+                chat.kept.leave();
+                check(chat.kept.parked() == 1,
+                      "WHI-1670-7a: pre-batch park kept exactly 1 RAM snapshot");
+
+                // Batch slot decodes `batch_gen` tokens (even quoting kImStart inside reply!), then `from_slot()`
+                // copies to seq 0 + `adopt(promoted, lin, orig_prompt)`
+                std::vector<int32_t> batch_toks = text(1730 + mode * 100 + turn, batch_gen);
+                if (batch_toks.size() > 5) batch_toks[4] = kImStart;   // Astra Medium #5: generated opener inside reply
+                std::vector<int32_t> promoted = prompt + batch_toks;
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, lin, orig_prompt);
+
+                // Continuation `GEN` (+1 token in prompt, then 40 more generated tokens)
+                std::vector<int32_t> leg2 = promoted + text(1750 + mode * 100 + turn, 1);
+                const int64_t save_rows_before = chat.e.save_rows_calls;
+                const int64_t r2 = chat.ask(leg2, /*reply=*/40, /*turn=*/t_pos, /*prefix=*/pfx);
+                check(r2 == (int64_t) promoted.size(),
+                      "WHI-1670-7a: promoted continuation reused entire adopted batch sequence");
+                chat.kept.leave();
+                check(chat.kept.parked() == 1,
+                      "WHI-1670-7a: promoted snapshot inherited turn_at and eagerly dropped pre-batch snapshot");
+                check(chat.e.save_rows_calls == save_rows_before + 1,
+                      "WHI-1670-7a: promoted park reused inherited rows and saved only incremental tail rows");
+                check(spill_calls == 0 && chat.kept.disk_spills() == 0,
+                      "WHI-1670-7a: zero SSD spills across 5 batch-promoted Qwen4 turns");
+
+                // Next turn strips both trailing effort turn and thinking at `t_pos`
+                history.insert(history.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> ans_and_next_user = text(1770 + mode * 100 + turn, 480);
+                history.insert(history.end(), ans_and_next_user.begin(), ans_and_next_user.end());
+                prev_turn = t_pos;
+            }
+        }
+
+        // (7a-2) Fallback when pre-batch slot was evicted or BCO-adopted with `origin_prompt` (no inherited marks)
+        // AND 100 batch-generated tokens in `old.prompt`: `turn_prompt_end` keeps exact `<= 96 / <= 16` verification so
+        // Turn 2 STILL eagerly drops BOTH T1 slots (`parked == 1`, zero SSD spills)!
+        {
+            size_t spill_calls = 0;
+            uint64_t next_key = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.checkpoints = 8;
+            o.park_checkpoints = 2;
+            o.every = 0;
+            o.park_min = 500;
+            o.auto_prefix_mib = 0;
+            o.spill_disk_conv = make_spill_stub(spill_calls, next_key);
+
+            ChatT<BigRowFake> chat(o);
+            chat.e.state = 64 << 10;
+
+            const std::vector<int32_t> h1 = text(1801, 1253) + text(1802, 1517);   // 2770
+            const std::vector<int32_t> p1 = h1 + make_effort_tail(1803, 10);       // 2787, turn=2770
+            std::vector<int32_t> r1 = p1;
+            chat.ask(r1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253);
+            const int64_t orig_prompt = chat.kept.current_turn_prompt_end();
+            chat.kept.leave();   // S_2786 parked with turn=2770
+
+            // Simulate checkpoint-poor batch promotion (`origin_lineage = 0`, `origin_prompt = 2787`, +100 batch tokens)
+            const std::vector<int32_t> promoted = p1 + text(1804, 100);
+            chat.e.reset();
+            chat.e.eval(promoted.data(), (int64_t) promoted.size());
+            chat.kept.adopt(promoted, /*origin_lineage=*/0, /*origin_prompt=*/orig_prompt);
+            std::vector<int32_t> r1b = promoted + text(1805, 1);
+            chat.ask(r1b, /*reply=*/30, /*turn=*/2770, /*prefix=*/1253);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2,
+                  "WHI-1670-7a(fallback): Pass B1 kept pre-batch turn fallback alongside checkpoint-poor adopt");
+
+            // Turn 2 strips effort + thinking at 2770 -> MUST restore 2770 AND eagerly drop BOTH T1 slots!
+            std::vector<int32_t> h2 = h1;
+            h2.insert(h2.end(), {kImStart, kAssistant, kNl});
+            const std::vector<int32_t> t2_body = text(1806, 500);
+            h2.insert(h2.end(), t2_body.begin(), t2_body.end());
+            const int64_t t2_turn = (int64_t) h2.size();
+            std::vector<int32_t> r2 = h2 + make_effort_tail(1807, 10);
+            check(chat.ask(r2, /*reply=*/10, /*turn=*/t2_turn, /*prefix=*/1253) == 2770,
+                  "WHI-1670-7a(fallback): Turn 2 restored 2770 from rescued pre-batch fallback");
+            chat.kept.leave();
+            check(chat.kept.parked() == 1 && spill_calls == 0 && chat.kept.disk_spills() == 0,
+                  "WHI-1670-7a(fallback): Turn 2 eagerly dropped BOTH T1 slots despite 100-token batch prompt");
+        }
+
+        // (7c) Astra High #1 + High #2 + Medium #5 + Medium #8 regressions:
+        //   - High #1: `capture_prefix_snapshot(1253)` on a slot holding a larger 2786-row inherited blob MUST
+        //     reject the unsafe byte-slice fast path (`row_slices.empty()`) and serialize exact rows via `copied_rows`.
+        //   - High #2: `BCO` (`origin_lineage == 0`) with identical tokens NEVER inherits parked `marks`/`rows`.
+        //   - Medium #5: Non-effort `H + [op, assistant] + 8 + [op, user] + 90` NEVER falsely evicts sibling `H + [op, user]`.
+        //   - Medium #8: Yielded `adopt(..., incomplete=true)` preserves incomplete protection so it NEVER eagerly
+        //     drops a completed shorter snapshot when parked before `turn_at()`.
+        {
+            // High #1 + High #2
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_min = 256;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> h1 = text(1821, 1253) + text(1822, 1517);
+                const std::vector<int32_t> p1 = h1 + make_effort_tail(1823, 10);
+                std::vector<int32_t> r1 = p1;
+                chat.ask(r1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253);
+                const uint64_t lin = chat.kept.current_lineage();
+                chat.kept.leave();
+
+                // High #2: BCO (`origin_lineage = 0`) MUST NOT inherit parked marks/rows
+                const std::vector<int32_t> promoted = p1 + text(1824, 15);
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, /*origin_lineage=*/0);
+                const int64_t save_rows_bco = chat.e.save_rows_calls;
+                std::vector<int32_t> r_bco = promoted + text(1825, 1);
+                chat.ask(r_bco, /*reply=*/5, /*turn=*/2770, /*prefix=*/1253);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2 && chat.e.save_rows_calls == save_rows_bco + 1,
+                      "WHI-1670-7c(High#2): BCO (origin_lineage=0) did not inherit parked marks or mix KV rows");
+
+                // High #1: Exact-lineage promotion inherits 2786-row blob; `capture_prefix_snapshot(1253)` MUST
+                // fall back to `copied_rows` (`row_slices.empty()`) instead of slicing the 2786-row plane-major blob!
+                chat.e.reset();
+                chat.e.eval(promoted.data(), (int64_t) promoted.size());
+                chat.kept.adopt(promoted, lin);
+                Conversations<BigRowFake>::PrefixDiskSnapshot snap;
+                check(chat.kept.capture_prefix_snapshot(1253, /*piece=*/size_t{16} << 20, snap) && snap.valid(),
+                      "WHI-1670-7c(High#1): capture_prefix_snapshot(1253) succeeded after lineage adopt");
+                check(snap.row_slices.empty() && snap.copied_rows.size() == 1253u * chat.e.row_bytes(),
+                      "WHI-1670-7c(High#1): plane-major inherited blob bypassed unsafe byte-slice and used copied_rows");
+            }
+
+            // Medium #5: Non-effort `H + [op, assistant] + 8 + [op, user] + 90` MUST NOT match sibling `H + [op, user]`
+            {
+                constexpr int32_t kUser = 846;
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> h = text(1831, 500) + text(1832, 1500);
+                std::vector<int32_t> old_sib = h;
+                old_sib.insert(old_sib.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> short_a = text(1833, 6);
+                old_sib.insert(old_sib.end(), short_a.begin(), short_a.end());
+                old_sib.insert(old_sib.end(), {kImStart, kUser, kNl});
+                const std::vector<int32_t> long_u = text(1834, 90);
+                old_sib.insert(old_sib.end(), long_u.begin(), long_u.end());
+
+                std::vector<int32_t> new_sib = h;
+                new_sib.insert(new_sib.end(), {kImStart, kUser, kNl});
+                const std::vector<int32_t> other_u = text(1835, 300);
+                new_sib.insert(new_sib.end(), other_u.begin(), other_u.end());
+                const int64_t new_turn = (int64_t) new_sib.size();
+                new_sib.insert(new_sib.end(), {kImStart, kAssistant, kNl, kThink, 42});
+
+                std::vector<int32_t> r_old = old_sib;
+                chat.ask(r_old, 0, /*turn=*/2000, /*prefix=*/500);
+                chat.kept.leave();
+                std::vector<int32_t> r_new = new_sib;
+                chat.ask(r_new, 0, /*turn=*/new_turn, /*prefix=*/500);
+                chat.kept.leave();
+                check(chat.kept.parked() == 2,
+                      "WHI-1670-7c(Med#5): non-effort [op,assistant]+8+[op,user]+90 did not match [op,user] sibling");
+            }
+
+            // Medium #8: Yielded `adopt(..., incomplete=true)` preserves incomplete protection
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+                o.checkpoints = 4;
+                o.every = 0;
+                o.park_min = 500;
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+
+                const std::vector<int32_t> base = text(1841, 2000);
+                std::vector<int32_t> r1 = base;
+                chat.ask(r1, 0, /*turn=*/1995, /*prefix=*/500);
+                const uint64_t lin = chat.kept.current_lineage();
+                chat.kept.leave();   // completed shorter snapshot [500, 1995, 1999]
+
+                // Yielded mid-prefill at 2500 without reaching its turn (incomplete=true) -> parks at 2500 without
+                // `1995`/`1999`? Even with inherited lineage and an extra tip mark at 2500, incomplete=true must
+                // NEVER drop completed `r1` unless strictly superseded!
+                std::vector<int32_t> yielded = base + text(1842, 500);
+                chat.e.reset();
+                chat.e.eval(yielded.data(), (int64_t) yielded.size());
+                chat.kept.adopt(yielded, /*origin_lineage=*/0, /*origin_prompt=*/-1, /*incomplete=*/true);
+                chat.kept.before((int64_t) yielded.size(), true);
+                chat.kept.leave();   // parks incomplete yielded slot before turn_at()
+                check(chat.kept.parked() == 2,
+                      "WHI-1670-7c(Med#8): incomplete yielded adopt did not eagerly drop completed predecessor");
+            }
+        }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+        // (7b) `.bcs` disk store vs shallower `auto_prefixes_` priority, plus Astra High #3 (`KvFull` fallback
+        // without aborting or leaking `reading_` registrations) & Medium #9 (corrupt deeper `.bcs` falls through
+        // to healthy shallower `.bcs` before `auto_prefixes_`).
+        {
+            namespace fs = std::filesystem;
+            const std::string dir = disk_test_dir("whi1670_7b_bcs_vs_auto");
+            {
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.disk_dir = dir;
+                o.disk_mib = 64;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 500;
+                o.disk_space_floor_bytes = 0;
+
+                ChatT<BigRowFake> chat(o);
+                chat.e.state = 64 << 10;
+                check(chat.kept.disk_enabled(), "WHI-1670-7b: .bcs disk tier enabled");
+
+                const std::vector<int32_t> sys = text(1901, 1253);
+                const std::vector<int32_t> sess_a_h1 = sys + text(1902, 1517);   // 2770
+                const std::vector<int32_t> sess_a_t1 = sess_a_h1 + make_effort_tail(1903, 10);
+                std::vector<int32_t> ra1 = sess_a_t1;
+                chat.ask(ra1, /*reply=*/5, /*turn=*/2770, /*prefix=*/1253, /*auto_capture=*/true);
+                chat.kept.leave();
+                check(chat.kept.auto_prefix_count() == 1,
+                      "WHI-1670-7b: auto_prefixes_ captured 1253-token shared prefix");
+
+                // Evict Session A from 2-slot RAM cache via 2 unrelated sessions -> Tier-4 LRU spills A to .bcs!
+                for (int u = 1; u <= 2; ++u) {
+                    std::vector<int32_t> ru = text(1910 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                chat.kept.flush_disk();
+                check(chat.kept.disk_stats().written >= 1,
+                      "WHI-1670-7b: Tier-4 LRU spilled Session A to .bcs SSD");
+
+                // Resume Session A Turn 2 -> MUST restore 2770 from .bcs SSD, NOT 1253 from auto_prefixes_!
+                std::vector<int32_t> sess_a_t2 = sess_a_h1;
+                sess_a_t2.insert(sess_a_t2.end(), {kImStart, kAssistant, kNl});
+                const std::vector<int32_t> t2_more = text(1920, 400);
+                sess_a_t2.insert(sess_a_t2.end(), t2_more.begin(), t2_more.end());
+                std::vector<int32_t> ra2 = sess_a_t2;
+                const int64_t got_a2 = chat.ask(ra2, /*reply=*/2, /*turn=*/(int64_t) sess_a_t2.size() - 5, /*prefix=*/1253);
+                check(got_a2 == 2770,
+                      "WHI-1670-7b: deeper .bcs SSD snapshot (2770) beat shallower RAM auto_prefix (1253)");
+                check(chat.e.holds(ra2),
+                      "WHI-1670-7b: .bcs restored KV state verified bit-for-bit");
+
+                // New sibling sharing ONLY `sys(1253)` -> RAM `auto_prefixes_` (1253) still wins over `.bcs`!
+                const size_t disk_restores_before = chat.kept.disk_stats().restored;
+                std::vector<int32_t> sib = sys + text(1930, 800);
+                const int64_t got_sib = chat.ask(sib, /*reply=*/2, /*turn=*/2045, /*prefix=*/1253);
+                check(got_sib == 1253 && chat.kept.disk_stats().restored == disk_restores_before,
+                      "WHI-1670-7b: tie/shallow match still preferred RAM auto_prefix over .bcs disk");
+            }
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+
+            // (7b-2) Astra High #3: recoverable `KvFull` on deeper `.bcs` restore falls back cleanly to
+            // RAM `auto_prefixes_` (1253) without aborting or leaking `reading_` registrations!
+            const std::string dir_kv = disk_test_dir("whi1670_7b_kvfull_fallback");
+            {
+                struct SimKvFull : std::runtime_error {
+                    using std::runtime_error::runtime_error;
+                };
+                struct KvFullFake : BigRowFake {
+                    bool fail_load_gt_1500 = false;
+                    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                        if (fail_load_gt_1500 && first + n > 1500) throw SimKvFull("simulated KvFull");
+                        BigRowFake::load_rows(src, from, count, first, n);
+                    }
+                };
+                CacheOptions o = options(/*park_mib=*/64, /*slots=*/2);
+                o.checkpoints = 8;
+                o.park_checkpoints = 2;
+                o.every = 0;
+                o.park_min = 500;
+                o.auto_prefix_mib = 16;
+                o.auto_prefix_slots = 4;
+                o.auto_prefix_min = 256;
+                o.disk_dir = dir_kv;
+                o.disk_mib = 64;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 500;
+                o.disk_space_floor_bytes = 0;
+                o.recoverable_load_error = [](const std::exception& ex) {
+                    return dynamic_cast<const SimKvFull*>(&ex) != nullptr;
+                };
+
+                ChatT<KvFullFake> chat(o);
+                chat.e.state = 64 << 10;
+                const std::vector<int32_t> sys = text(1941, 1253);
+                const std::vector<int32_t> sess_a = sys + text(1942, 1517) + make_effort_tail(1943, 10);
+                std::vector<int32_t> ra1 = sess_a;
+                chat.ask(ra1, /*reply=*/2, /*turn=*/2770, /*prefix=*/1253, /*auto_capture=*/true);
+                chat.kept.leave();
+                for (int u = 1; u <= 2; ++u) {
+                    std::vector<int32_t> ru = text(1950 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                chat.kept.flush_disk();
+                check(chat.kept.disk_stats().written >= 1, "WHI-1670-7b(High#3): spilled A to .bcs");
+
+                // Inject KvFull on deeper .bcs load -> MUST NOT throw, MUST fall back to auto_prefix (1253)!
+                chat.e.fail_load_gt_1500 = true;
+                std::vector<int32_t> ra2 = sys + text(1942, 1517) + std::vector<int32_t>{kImStart, kAssistant, kNl} +
+                                           text(1960, 200);
+                const int64_t got = chat.ask(ra2, /*reply=*/2, /*turn=*/(int64_t) ra2.size() - 5, /*prefix=*/1253);
+                check(got == 1253 && chat.e.holds(ra2),
+                      "WHI-1670-7b(High#3): recoverable KvFull on .bcs cleanly fell back to auto_prefix (1253)");
+
+                // Verify ReadingGuard released registrations: subsequent restore once KvFull clears still works!
+                chat.e.fail_load_gt_1500 = false;
+                chat.kept.leave();
+                for (int u = 3; u <= 4; ++u) {
+                    std::vector<int32_t> ru = text(1950 + u, 1600);
+                    chat.ask(ru, /*reply=*/2, /*turn=*/1595);
+                    chat.kept.leave();
+                }
+                std::vector<int32_t> ra3 = sys + text(1942, 1517) + std::vector<int32_t>{kImStart, kAssistant, kNl} +
+                                           text(1961, 200);
+                check(chat.ask(ra3, /*reply=*/2, /*turn=*/(int64_t) ra3.size() - 5, /*prefix=*/1253) == 2770,
+                      "WHI-1670-7b(High#3): healthy .bcs entry preserved and restorable once KvFull cleared");
+            }
+            fs::remove_all(dir_kv, ec);
         }
 #endif
     }
@@ -5284,9 +9103,1202 @@ void disk_lazy_named_pins() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void lazy_spill_read_pin_offload_test() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        TestHasher() = default;
+        explicit TestHasher(uint64_t seed) : h(seed) {}
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using ConvWriter = strata::poly::ConvDiskWriterT<TestHasher>;
+    using PrefixWriter = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp =
+        fs::temp_directory_path() /
+        ("strata_lazy_readpin_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    check(!ec && fs::is_directory(tmp), "lazy_readpin: temp dir created");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp};
+
+    constexpr size_t kStateBytes = 4096;
+    constexpr size_t kRowBytes = 64;
+    constexpr int64_t kTokens = 256;
+    constexpr size_t kRowTotalBytes = (size_t) kTokens * kRowBytes;
+    constexpr uint64_t kBinds = 0x51A7A123456789ABULL;
+
+    std::vector<uint8_t> want_mark(kStateBytes), want_rows(kRowTotalBytes);
+    for (size_t i = 0; i < kStateBytes; ++i) want_mark[i] = static_cast<uint8_t>((i * 31 + 7) & 0xFF);
+    for (size_t i = 0; i < kRowTotalBytes; ++i) want_rows[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+
+    auto mark_spill = std::make_shared<strata::poly::Spill>(kStateBytes);
+    auto row_spill = std::make_shared<strata::poly::Spill>(kRowTotalBytes);
+    check(mark_spill->data() != nullptr && row_spill->data() != nullptr, "lazy_readpin: spills allocated");
+    std::memcpy(mark_spill->data(), want_mark.data(), kStateBytes);
+    std::memcpy(row_spill->data(), want_rows.data(), kRowTotalBytes);
+
+    // An active ReadPin keeps a filed heap alive. Pause each disk writer and check that
+    // Spill can free both heaps while the queued job still owns the blobs.
+    auto run_paused = [&](auto& writer, auto&& job, auto queued, auto&& check_pending) {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_hook = false, go = false;
+        job.before_write_hook = [&] {
+            std::unique_lock<std::mutex> lk(mu);
+            in_hook = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return go; });
+        };
+
+        check(writer.enqueue(std::move(job)) == queued, "lazy_readpin: job queued");
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            check(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_hook; }),
+                  "lazy_readpin: worker reached before-write hook");
+        }
+        check_pending();
+        mark_spill->release();
+        row_spill->release();
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while ((mark_spill->has_heap() || row_spill->has_heap()) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(!mark_spill->has_heap() && !row_spill->has_heap(),
+                  "lazy_readpin: both heaps released before streaming");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            go = true;
+        }
+        cv.notify_all();
+        writer.flush();
+    };
+
+    std::vector<int32_t> toks((size_t) kTokens);
+    for (int64_t i = 0; i < kTokens; ++i) toks[(size_t) i] = (int32_t) (1000 + i);
+
+    // Part A: ConvDiskPayload + ConvDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        ConvWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+        writer.configure(64ULL << 20, 0);
+
+        strata::poly::ConvDiskPayload payload;
+        payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1};
+        payload.body_bytes = sizeof(strata::poly::ConvSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) +
+                             sizeof(strata::poly::ConvRowSegDesc) + kRowTotalBytes;
+        payload.tokens = toks;
+        payload.marks.push_back({kTokens, mark_spill});
+        payload.row_segs.push_back({{0, kTokens, kTokens}, row_spill, kRowTotalBytes});
+        check(payload.valid(), "lazy_readpin: ConvDiskPayload valid without pinning");
+
+        const uint64_t key = strata::poly::conv_file_key<TestHasher>(kBinds, toks.data(), kTokens);
+        const std::string fname = strata::poly::conv_filename(key);
+        const fs::path fpath = tmp / fname;
+
+        ConvWriter::Job job;
+        job.key = {kBinds, key};
+        job.dir = tmp;
+        job.fname = fname;
+        job.final_path = fpath;
+        job.final_utf8 = fpath.string();
+        job.pinned_bytes = kStateBytes + kRowTotalBytes;
+        job.heap_bytes = job.pinned_bytes;
+        job.payload = std::move(payload);
+        run_paused(writer, std::move(job), ConvWriter::EnqueueResult::queued, [&] {
+            check(writer.pending_heap_bytes() == kStateBytes + kRowTotalBytes &&
+                      writer.pending_bytes() == writer.pending_heap_bytes(),
+                  "lazy_readpin: heap-backed job counted while active");
+        });
+        check(writer.pending_heap_bytes() == 0 && writer.pending_bytes() == 0,
+              "lazy_readpin: completion clears both byte counts");
+        const auto st = writer.stats();
+        check(st.written_async == 1 && st.errors == 0, "lazy_readpin: conv worker wrote cleanly");
+
+        // Verify bit-exact restoration via load_conv_file_mmap.
+        bool committed = false;
+        const auto res = strata::poly::load_conv_file_mmap<TestHasher>(
+            fpath, kBinds, kRowBytes, kStateBytes, 4096, toks, kTokens,
+            [&](const strata::poly::ConvSavedHeader& h, const std::vector<strata::poly::ConvMarkView>& ms,
+                const std::vector<strata::poly::ConvRowSegView>& rs) {
+                check(h.marks == 1 && ms.size() == 1 && ms[0].pos == kTokens && ms[0].bytes == kStateBytes,
+                      "lazy_readpin: restored conv mark metadata exact");
+                check(std::memcmp(ms[0].data, want_mark.data(), kStateBytes) == 0,
+                      "lazy_readpin: restored conv mark payload bit-exact");
+                check(h.row_segs == 1 && rs.size() == 1 && rs[0].bytes == kRowTotalBytes,
+                      "lazy_readpin: restored conv row metadata exact");
+                check(std::memcmp(rs[0].data, want_rows.data(), kRowTotalBytes) == 0,
+                      "lazy_readpin: restored conv row payload bit-exact");
+                committed = true;
+                return strata::poly::DiskConvLoad::ok;
+            });
+        check(res == strata::poly::DiskConvLoad::ok && committed, "lazy_readpin: conv mmap restore succeeded");
+    }
+
+    // Part B: SharedPrefixPayload + SharedPrefixDiskWriterT defers Spill::ReadPin to worker thread.
+    {
+        PrefixWriter writer(/*max_pending=*/2, /*log=*/nullptr);
+
+        // Restore the heaps so an eager prefix pin would hold them.
+        check(mark_spill->pin_ram() && row_spill->pin_ram(), "lazy_readpin: restore both heaps");
+        mark_spill->unpin_ram();
+        row_spill->unpin_ram();
+        PrefixWriter::Job job;
+        job.key = {kBinds, 0x0000000000000042ULL};
+        job.at = kTokens;
+        job.max_context = 4096;
+        job.piece_bytes = 65536;
+        job.free_floor_mib = 0;
+        job.max_slots = 4;
+        job.dir = tmp;
+        job.fname = "prefix-0000000000000042.bin";
+        job.final_path = tmp / job.fname;
+        job.final_utf8 = job.final_path.string();
+        job.payload.head = {kRowBytes, kStateBytes, (uint64_t) kTokens, (uint64_t) kTokens, 1, 1024};
+        job.payload.body_bytes =
+            sizeof(strata::poly::SharedPrefixSavedHeader) + (uint64_t) kTokens * 4 + (8 + kStateBytes) + kRowTotalBytes;
+        job.payload.tokens = toks;
+        job.payload.marks.push_back({kTokens, mark_spill});
+        job.payload.row_slices.push_back({row_spill, 0, kRowTotalBytes});
+        check(job.payload.valid(), "lazy_readpin: SharedPrefixPayload valid without pinning");
+
+        const fs::path fpath = job.final_path;
+        run_paused(writer, std::move(job), PrefixWriter::EnqueueResult::queued, [] {});
+        const auto st = writer.stats();
+        check(st.written == 1 && st.errors == 0, "lazy_readpin: prefix worker wrote cleanly");
+
+        // Verify integrity and bit-exact payload on disk.
+        check(PrefixWriter::verify_integrity(fpath, kBinds, kRowBytes, kStateBytes, 4096, 65536, kTokens, toks),
+              "lazy_readpin: prefix file verify_integrity passed");
+        std::ifstream in(fpath, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const size_t mark_off =
+            sizeof(PrefixWriter::kMagic) + 8 + sizeof(strata::poly::SharedPrefixSavedHeader) + (size_t) kTokens * 4;
+        check(raw.size() == mark_off + 8 + kStateBytes + kRowTotalBytes + 8, "lazy_readpin: prefix file size");
+        int64_t disk_pos = 0;
+        std::memcpy(&disk_pos, raw.data() + mark_off, sizeof(disk_pos));
+        check(disk_pos == kTokens, "lazy_readpin: prefix disk mark pos exact");
+        check(std::memcmp(raw.data() + mark_off + 8, want_mark.data(), kStateBytes) == 0,
+              "lazy_readpin: prefix disk mark payload bit-exact");
+        const size_t rows_off = mark_off + 8 + kStateBytes;
+        check(std::memcmp(raw.data() + rows_off, want_rows.data(), kRowTotalBytes) == 0,
+              "lazy_readpin: prefix disk row payload bit-exact");
+    }
+
+    // Capture through Conversations as well. Retaining a snapshot must allow release() to
+    // shed the heap even while the caller holds the complete payload.
+    {
+        CacheOptions o = options(16, 1);
+        o.read_disk_env = false;
+        o.every = 128;
+        o.park_min = 64;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 64;
+        strata::poly::ConvDiskPayload evicted;
+        o.spill_disk_conv = [&](strata::poly::ConvDiskPayload&& payload, size_t, bool, bool,
+                                const std::vector<std::string>&) {
+            evicted = std::move(payload);
+            return strata::poly::DiskConvSpillOutcome{};
+        };
+
+        Chat c(o);
+        auto p1 = text(880, 256), p2 = text(881, 256), p3 = text(882, 256);
+        check(c.ask(p1, 1, -1, 192, true) == 0, "lazy_readpin: capture shared prefix");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(192, 65536, snap) && snap.valid() && !snap.row_slices.empty(),
+              "lazy_readpin: prefix snapshot retains mark and row blobs");
+        check(c.ask(p2, 1) == 0 && c.ask(p3, 1) == 0 && evicted.valid() && !evicted.row_segs.empty(),
+              "lazy_readpin: evicted slot retains mark and row blobs");
+
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            auto check_released = [&](const auto& slices) {
+                for (const auto& slice : slices) {
+                    slice.blob->release();
+                    while (slice.blob->has_heap() && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    check(!slice.blob->has_heap(), "lazy_readpin: captured blob releases its heap");
+                }
+            };
+            check_released(snap.marks);
+            check_released(snap.row_slices);
+            check_released(evicted.marks);
+            check_released(evicted.row_segs);
+        }
+    }
+}
+
+void checkpoint_dtype_q8_0_test() {
+    using strata::poly::CheckpointDtype;
+    using strata::poly::checkpoint_dtype_name;
+    using strata::poly::checkpoint_state_data_bytes;
+    using strata::poly::pack_q8_0_bf16_floats;
+    using strata::poly::pack_state_f32_to_q8_0;
+    using strata::poly::unpack_q8_0_bf16_floats;
+    using strata::poly::unpack_state_q8_0_to_f32;
+
+    // 1. Dtype names & exact size formulas (including 0, non-multiples of 32, and ~0.53x bf16 / ~0.27x f32 ratio).
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kF32), "f32") == 0, "q8_0 name f32");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kBF16), "bf16") == 0, "q8_0 name bf16");
+    check(std::strcmp(checkpoint_dtype_name(CheckpointDtype::kQ8_0), "q8_0") == 0, "q8_0 name q8_0");
+    check(checkpoint_state_data_bytes(0, CheckpointDtype::kQ8_0) == 0, "q8_0 bytes(0)==0");
+    check(checkpoint_state_data_bytes(1, CheckpointDtype::kQ8_0) == 3, "q8_0 bytes(1)==3");
+    check(checkpoint_state_data_bytes(31, CheckpointDtype::kQ8_0) == 33, "q8_0 bytes(31)==33");
+    check(checkpoint_state_data_bytes(32, CheckpointDtype::kQ8_0) == 34, "q8_0 bytes(32)==34");
+    check(checkpoint_state_data_bytes(33, CheckpointDtype::kQ8_0) == 37, "q8_0 bytes(33)==37");
+    check(checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0) == 1064, "q8_0 bytes(1000)==1064");
+    const size_t q8_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kQ8_0);
+    const size_t bf_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kBF16);
+    const size_t f32_1000 = checkpoint_state_data_bytes(1000, CheckpointDtype::kF32);
+    check(q8_1000 * 100 < bf_1000 * 55 && q8_1000 * 100 < f32_1000 * 28,
+          "q8_0 size is ~0.53x of bf16 and ~0.27x of f32");
+
+    auto serial_run = [](int n, auto&& fn) {
+        for (int i = 0; i < n; ++i) fn(i);
+    };
+    auto par_run = [](int n, auto&& fn) {
+        std::vector<std::thread> ts;
+        for (int i = 0; i < n; ++i) ts.emplace_back([&, i] { fn(i); });
+        for (auto& t : ts) t.join();
+    };
+
+    // 2. Round-trip accuracy across wide scale regimes (1e-20, 1e-35, 1.0, 1e20) + exact zeros.
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (const float scale_mag : {1.0f, 1e20f, 1e-20f, 1e-35f}) {
+        const size_t n = 1024;
+        std::vector<float> src(n), dst_f(n);
+        for (size_t i = 0; i < n; ++i) src[i] = (i % 19 == 0) ? 0.0f : (dist(rng) * scale_mag);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(n, CheckpointDtype::kQ8_0));
+        pack_q8_0_bf16_floats(src.data(), packed.data(), n);
+        unpack_q8_0_bf16_floats(packed.data(), dst_f.data(), n);
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            check(std::isfinite(dst_f[i]), "q8_0 unpacked finite");
+            if (src[i] == 0.0f) check(dst_f[i] == 0.0f, "q8_0 exact zero preserved");
+            const double d = static_cast<double>(dst_f[i]) - static_cast<double>(src[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        const double rel_rmse = std::sqrt(sq_err / sq_ref);
+        check(rel_rmse < 0.01, "q8_0 relative RMSE < 0.01 across extreme scales");
+    }
+
+    // 3. Exact zero block + NaN/Inf safety.
+    {
+        std::vector<float> zeros(64, 0.0f), out_z(64, 1.0f);
+        std::vector<uint8_t> packed(checkpoint_state_data_bytes(64, CheckpointDtype::kQ8_0), 0xFF);
+        pack_q8_0_bf16_floats(zeros.data(), packed.data(), 64);
+        for (uint8_t b : packed) check(b == 0, "q8_0 all-zero block packs to all zero bytes");
+        unpack_q8_0_bf16_floats(packed.data(), out_z.data(), 64);
+        for (float v : out_z) check(v == 0.0f, "q8_0 all-zero block unpacks to exact 0.0f");
+
+        std::vector<float> tricky(64, 0.0f), out_t(64, 0.0f);
+        for (size_t i = 0; i < 32; ++i) tricky[i] = (float) ((int) i - 16) * 0.25f;
+        tricky[3] = std::numeric_limits<float>::quiet_NaN();
+        tricky[7] = std::numeric_limits<float>::infinity();
+        tricky[11] = -std::numeric_limits<float>::infinity();
+        // Second block: exclusively non-finite values.
+        for (size_t i = 32; i < 64; ++i)
+            tricky[i] = (i % 2 == 0) ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        pack_q8_0_bf16_floats(tricky.data(), packed.data(), 64);
+        unpack_q8_0_bf16_floats(packed.data(), out_t.data(), 64);
+        for (size_t i = 0; i < 64; ++i) check(std::isfinite(out_t[i]), "q8_0 NaN/Inf sanitized to finite");
+        check(out_t[3] == 0.0f && out_t[7] == 0.0f && out_t[11] == 0.0f, "q8_0 non-finite lanes become 0");
+        check(std::fabs(out_t[31] - tricky[31]) < 0.05f, "q8_0 finite neighbors preserved alongside NaN/Inf");
+        for (size_t i = 32; i < 64; ++i) check(out_t[i] == 0.0f, "q8_0 all-nonfinite block unpacks to 0");
+    }
+
+    // 4. Non-multiples of 32 (0, 1, 31, 32, 33, 1000, 300003) + unaligned buffers + verbatim extra + parallel parity.
+    for (const size_t state_n : {size_t(0), size_t(1), size_t(31), size_t(32), size_t(33), size_t(1000), size_t(300003)}) {
+        const size_t extra = 137;
+        const size_t data_b = checkpoint_state_data_bytes(state_n, CheckpointDtype::kQ8_0);
+        std::vector<uint8_t> raw_buf(state_n * 4 + extra + 7);
+        uint8_t* raw = raw_buf.data() + 3;   // unaligned
+        for (size_t i = 0; i < state_n; ++i) {
+            const float v = (float) ((int) (i % 251) - 125) * 0.03125f;
+            std::memcpy(raw + i * 4, &v, 4);
+        }
+        for (size_t i = 0; i < extra; ++i) raw[state_n * 4 + i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+
+        std::vector<uint8_t> dst_s_buf(data_b + extra + 7, 0xCC), dst_p_buf(data_b + extra + 7, 0xDD);
+        uint8_t* dst_s = dst_s_buf.data() + 1;
+        uint8_t* dst_p = dst_p_buf.data() + 3;
+        pack_state_f32_to_q8_0(raw, dst_s, state_n, extra, serial_run);
+        pack_state_f32_to_q8_0(raw, dst_p, state_n, extra, par_run);
+        check(std::memcmp(dst_s, dst_p, data_b + extra) == 0, "q8_0 parallel pack matches serial bit-for-bit");
+        check(std::memcmp(dst_p + data_b, raw + state_n * 4, extra) == 0, "q8_0 pack preserves extra_bytes verbatim");
+
+        if (state_n > 0) {
+            std::vector<uint8_t> un_s(state_n * 4), un_p(state_n * 4);
+            unpack_state_q8_0_to_f32(dst_s, un_s.data(), state_n, serial_run);
+            unpack_state_q8_0_to_f32(dst_p, un_p.data(), state_n, par_run);
+            check(un_s == un_p, "q8_0 parallel unpack matches serial bit-for-bit");
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (size_t i = 0; i < state_n; ++i) {
+                float a = 0.0f, b = 0.0f;
+                std::memcpy(&a, raw + i * 4, 4);
+                std::memcpy(&b, un_p.data() + i * 4, 4);
+                const double d = static_cast<double>(b) - static_cast<double>(a);
+                sq_err += d * d;
+                sq_ref += static_cast<double>(a) * static_cast<double>(a);
+            }
+            if (sq_ref > 0.0) check(std::sqrt(sq_err / sq_ref) < 0.01, "q8_0 state_n round-trip RMSE < 0.01");
+        }
+    }
+
+    // 5. Conversations<Q8Fake> integration: HasRawStateApi compaction with non-multiple-of-32 state_n.
+    {
+        constexpr size_t kFloats = 8195;   // non-multiple of 32
+        constexpr size_t kExtra = 64;
+        struct Q8Fake {
+            int64_t at = 0;
+            std::vector<float> st = std::vector<float>(kFloats, 0.f);
+            std::vector<uint8_t> extra = std::vector<uint8_t>(kExtra, 0);
+            std::vector<uint8_t> h_scratch = std::vector<uint8_t>(kFloats * 4 + kExtra, 0);
+            std::vector<uint64_t> rows_a = std::vector<uint64_t>(1 << 15, 0);
+            int pack_stage_calls = 0;
+
+            void reset() {
+                at = 0;
+                std::fill(st.begin(), st.end(), 0.f);
+                std::fill(extra.begin(), extra.end(), 0);
+            }
+            void eval(const int32_t* t, int64_t n) {
+                for (int64_t i = 0; i < n; ++i, ++at) {
+                    const float v = (float) ((t[i] % 251) - 125) * 0.0625f + (float) (at % 17) * 0.125f;
+                    st[(size_t) (at % (int64_t) kFloats)] = v;
+                    extra[(size_t) (at % (int64_t) kExtra)] = (uint8_t) (t[i] & 0xFF);
+                    rows_a[(size_t) at] = (uint64_t) (uint32_t) t[i] ^ ((uint64_t) at << 32);
+                }
+            }
+            size_t raw_state_bytes() const { return kFloats * 4 + kExtra; }
+            size_t state_bytes() const {
+                return checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0) + kExtra;
+            }
+            void save_raw(uint8_t* dst) const {
+                std::memcpy(dst, st.data(), kFloats * 4);
+                std::memcpy(dst + kFloats * 4, extra.data(), kExtra);
+            }
+            void save_state(uint8_t* dst) const {
+                std::vector<uint8_t> raw(raw_state_bytes());
+                save_raw(raw.data());
+                pack_state_f32_to_q8_0(raw.data(), dst, kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_stage(const uint8_t* raw) {
+                ++pack_stage_calls;
+                pack_state_f32_to_q8_0(raw, h_scratch.data(), kFloats, kExtra, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+            }
+            void pack_state_take(uint8_t* dst) const { std::memcpy(dst, h_scratch.data(), state_bytes()); }
+            void load_state(const uint8_t* src, int64_t pos) {
+                const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+                unpack_state_q8_0_to_f32(src, reinterpret_cast<uint8_t*>(st.data()), kFloats, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+                std::memcpy(extra.data(), src + data_b, kExtra);
+                at = pos;
+            }
+            size_t row_bytes() const { return 8; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                std::memcpy(dst, &rows_a[(size_t) first], (size_t) n * 8);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t /*count*/, int64_t first, int64_t n) {
+                std::memcpy(&rows_a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+            }
+        };
+
+        Q8Fake eng;
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 500;
+        Conversations<Q8Fake> conv(eng, o);
+
+        std::vector<int32_t> ids = text(95, 6500);
+        check(conv.resume(ids) == 0, "q8_0 conv: fresh prompt");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        conv.inside(0, 6499, due);
+        int64_t done = 0;
+        std::vector<uint8_t> save_state_4000;
+        for (const auto& d : due) {
+            eng.eval(ids.data() + done, d.first - done);
+            done = d.first;
+            if (d.second) {
+                eng.save_raw(d.second);
+                if (d.first == 4000) {
+                    save_state_4000.resize(eng.state_bytes());
+                    eng.save_state(save_state_4000.data());
+                }
+            }
+        }
+        eng.eval(ids.data() + done, 6499 - done);
+        conv.read(ids.data(), 6499);
+        conv.before(6499, true);
+        eng.eval(&ids[6499], 1);
+        conv.read(&ids[6499], 1);
+        conv.prompt_was(6500);
+        check(eng.pack_stage_calls == 6, "q8_0 conv: pack_state_stage ran for all 6 due marks");
+
+        std::vector<int32_t> other = text(96, 1200);
+        check(conv.resume(other) == 0, "q8_0 conv: switch parks room 1");
+        const size_t expect_parked = 6 * eng.state_bytes() + 6499 * eng.row_bytes();
+        check(conv.parked_bytes() == expect_parked, "q8_0 conv: exact compact parked_bytes");
+        check(eng.state_bytes() * 100 < (kFloats * 2 + kExtra) * 55, "q8_0 conv: checkpoint ~0.53x of bf16");
+
+        std::vector<int32_t> branch_4000(ids.begin(), ids.begin() + 4000);
+        branch_4000.push_back(77777);
+        check(conv.resume(branch_4000) == 4000, "q8_0 conv: resumes at compacted mark 4000");
+        std::vector<uint8_t> mark_at_4000(eng.state_bytes());
+        eng.save_state(mark_at_4000.data());
+        // Verify extra_bytes restored verbatim and re-packed state matches save_state(4000) closely (exact extra!).
+        const size_t data_b = checkpoint_state_data_bytes(kFloats, CheckpointDtype::kQ8_0);
+        check(save_state_4000.size() == eng.state_bytes(), "q8_0 conv: captured reference mark 4000");
+        check(std::memcmp(mark_at_4000.data() + data_b, save_state_4000.data() + data_b, kExtra) == 0,
+              "q8_0 conv: restored mark 4000 preserves extra_bytes verbatim");
+        // Quantize -> dequantize -> re-quantize on Q8_0 with exact same BF16 scale should be bit-identical!
+        check(mark_at_4000 == save_state_4000,
+              "q8_0 conv: compacted inside()/read() mark restores identical bytes to save_state() at pos 4000");
+    }
+}
+
+#if STRATA_POLY_HAVE_DISK_STORE
+// derive_disk_identity() mixes row_format_tag() and checkpoint_dtype() so format changes never cross-load.
+void disk_identity_row_format_and_ckpt_dtype() {
+    struct TaggedFake : Fake {
+        std::string fmt_tag = "row-format-a";
+        strata::poly::CheckpointDtype ckpt_dt = strata::poly::CheckpointDtype::kBF16;
+        std::string row_format_tag() const { return fmt_tag; }
+        strata::poly::CheckpointDtype checkpoint_dtype() const { return ckpt_dt; }
+    };
+
+    const std::string dir = disk_test_dir("ident_fmt_dt");
+    const std::vector<int32_t> seq = text(1601, 5000);
+    const std::vector<int32_t> probe = seq + text(1602, 20);
+
+    auto make_opts = [&]() {
+        CacheOptions o = options(0, 1);
+        o.disk_dir = dir;
+        o.disk_mib = 64;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.disk_identity = 0;   // auto-derived via derive_disk_identity()
+        o.read_disk_env = false;
+        return o;
+    };
+
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.disk_enabled(), "disk-identity: store enabled");
+        check(kept.resume(seq) == 0, "disk-identity: initial read from 0");
+        for (int64_t i = 0; i < (int64_t) seq.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) seq.size());
+            e.eval(&seq[(size_t) i], 1);
+            kept.read(&seq[(size_t) i], 1);
+        }
+        kept.prompt_was((int64_t) seq.size());
+        const auto fr = kept.flush_to_disk(5000);
+        check(fr.flushed == 1, "disk-identity: flushed initial conversation");
+    }
+
+    // Different row_format_tag() must derive a different identity -> must NOT cross-load.
+    {
+        TaggedFake e;
+        e.fmt_tag = "row-format-b";
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed row_format_tag() derives distinct identity and refuses cross-load");
+    }
+
+    // Different checkpoint_dtype() (even with identical state_bytes()) must derive a different identity.
+    {
+        TaggedFake e;
+        e.ckpt_dt = strata::poly::CheckpointDtype::kQ8_0;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == 0,
+              "disk-identity: changed checkpoint_dtype() derives distinct identity and refuses cross-load");
+    }
+
+    // Matching row_format_tag() and checkpoint_dtype() restores cleanly.
+    {
+        TaggedFake e;
+        Conversations<TaggedFake> kept(e, make_opts());
+        check(kept.resume(probe) == (int64_t) seq.size() && e.holds(seq),
+              "disk-identity: matching row_format_tag() + checkpoint_dtype() restores cleanly");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+void radix_prefix_cases() {
+    // 1. Default-OFF byte-identity: radix_prefix=false never arms fork_ and ignores extra_marks().
+    {
+        CacheOptions o = options(64);
+        check(!o.radix_prefix && o.radix_fork_min == 128, "radix_prefix defaults to false with radix_fork_min=128");
+        Chat c(o);
+        const std::vector<int32_t> shared = text(901, 4500);
+        std::vector<int32_t> r1 = shared + text(902, 500);
+        std::vector<int32_t> r2 = shared + text(903, 500);
+        std::vector<int32_t> r3 = shared + text(904, 500);
+        check(c.ask(r1, 3, -1, -1, false, {600, 1800, 3500}) == 0, "default-off r1 starts at 0");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r1 arms no fork");
+        check(c.ask(r2) == 4096, "default-off r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == -1 && c.kept.active_fork_pos() == -1, "default-off r2 arms no fork");
+        check(c.ask(r3) == 4096, "default-off r3 still resumes at 4096 (no fork checkpoint created)");
+        std::vector<int32_t> sub600(shared.begin(), shared.begin() + 600);
+        sub600 = sub600 + text(905, 400);
+        check(c.ask(sub600) == 0, "default-off extra_marks was a strict no-op");
+    }
+
+    // 2. Dynamic Radix Fork-Point: Req 1 [0..5000), Req 2 shares [0..4500) + diff suffix -> arms fork_=4500;
+    // Req 3 [0..4500) + 3rd suffix resumes at EXACT 4500 (reading only 500 prompt tokens!).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(911, 4500);
+        std::vector<int32_t> r1 = shared + text(912, 500);
+        std::vector<int32_t> r2 = shared + text(913, 500);
+        std::vector<int32_t> r3 = shared + text(914, 500);
+        check(c.ask(r1, 3) == 0, "radix r1 reads from 0");
+        check(c.kept.armed_fork_pos() == -1, "radix r1 has no prior peer -> no fork");
+        check(c.ask(r2, 3) == 4096, "radix r2 resumes at periodic 4096");
+        check(c.kept.armed_fork_pos() == 4500 && c.kept.active_fork_pos() == 4500,
+              "radix r2 armed and captured dynamic fork checkpoint at 4500");
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "radix r3 resumes directly at exact fork 4500");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "radix r3 reads only 500 prompt tokens + 3 reply");
+        check(c.e.holds(r3), "radix r3 engine state is bit-exact");
+
+        // Small delta below radix_fork_min does NOT arm fork_.
+        std::vector<int32_t> small_div(shared.begin(), shared.begin() + 4150);
+        small_div = small_div + text(915, 300);   // best_lcp = 4150, resumed_at = 4096, delta = 54 < 128
+        check(c.ask(small_div, 3) == 4096, "radix small delta resumes at 4096");
+        check(c.kept.armed_fork_pos() == -1, "radix delta < radix_fork_min does not arm fork");
+    }
+
+    // 3. Dynamic Radix Fork-Point even when resumed_at == 0 (every=0, no intermediate mark in cur_ before replacement).
+    {
+        CacheOptions o = options(0);
+        o.every = 0;
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(921, 3000);
+        std::vector<int32_t> r1 = shared + text(922, 500);
+        std::vector<int32_t> r2 = shared + text(923, 500);
+        std::vector<int32_t> r3 = shared + text(924, 500);
+        check(c.ask(r1, 3) == 0, "radix every=0 r1 starts at 0");
+        check(c.ask(r2, 3) == 0, "radix every=0 r2 resumes at 0 because r1 only marked 3499");
+        check(c.kept.active_fork_pos() == 3000,
+              "radix best_lcp computed before cur_ reset -> armed and captured fork at 3000");
+        check(c.ask(r3, 3) == 3000, "radix every=0 r3 resumes at 3000");
+        check(c.e.holds(r3), "radix every=0 r3 engine state is bit-exact");
+    }
+
+    // 4. Hot-Node Promotion Surviving --park-checkpoints 2 & Parked-Slot Eviction + Idempotency.
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(931, 4500);
+        std::vector<int32_t> r1 = shared + text(932, 500);
+        std::vector<int32_t> r2 = shared + text(933, 500);
+        std::vector<int32_t> rx1 = text(934, 3000);
+        std::vector<int32_t> rx2 = text(935, 3000);
+        std::vector<int32_t> r3 = shared + text(936, 500);
+
+        check(c.ask(r1, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 0, "hot-node r1 starts at 0");
+        check(c.kept.auto_prefix_count() == 0, "hot-node r1 promotes nothing on first sight");
+
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 4096, "hot-node r2 resumes at 4096");
+        check(c.kept.active_fork_pos() == 4500, "hot-node r2 captured fork at 4500");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 4500,
+              "hot-node r2 promoted fork 4500 into auto_prefixes_");
+
+        // Idempotency check: pinning the same 4500-token fork again does NOT create a duplicate or re-save rows.
+        bool cap_new = true;
+        const int64_t sr_before = c.e.save_rows_calls;
+        check(c.kept.pin_auto_prefix(4500, &cap_new) == Restored::ok && !cap_new,
+              "hot-node second pin_auto_prefix(4500) is idempotent (captured_new=false)");
+        check(c.kept.auto_prefix_count() == 1 && c.e.save_rows_calls == sr_before,
+              "hot-node idempotent pin allocates zero duplicate slots or row copies");
+
+        // Two unrelated chats completely flush cur_ AND the single parked slot!
+        check(c.ask(rx1, 3) == 0, "unrelated rx1 parks r2");
+        check(c.ask(rx2, 3) == 0, "unrelated rx2 evicts r2 from parked slots");
+        check(c.kept.parked() == 1 && c.kept.evictions() >= 1, "r2's parked slot was evicted");
+
+        // Req 3 MUST still resume at 4500 from auto_prefixes_!
+        const int64_t read_before = c.e.read;
+        check(c.ask(r3, 3) == 4500, "hot-node r3 resumes at 4500 from auto_prefixes_ after slot eviction");
+        if (quits == 0) check(c.e.read - read_before == 500 + 3, "hot-node r3 reads only 500 suffix tokens + reply");
+        check(c.e.holds(r3), "hot-node r3 engine state is bit-exact");
+    }
+
+    // 5. extra_marks multi-breakpoint: capture, drop_of() protection, exact resume at each mark, and checkpoints cap!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 1000;   // periodic marks at 1000, 2000, 3000, 4000 -> total marks > 6 so drop_of() MUST run!
+        Chat c(o);
+        const std::vector<int32_t> base = text(941, 4600);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {3500, 600, 1800, 600}) == 0,
+              "extra_marks r1 reads from 0 with unsorted+dup extra marks");
+        // Verify each explicit mark survived drop_of() and resumes at its exact position.
+        for (const int64_t bp : {600, 1800, 3500}) {
+            std::vector<int32_t> probe(base.begin(), base.begin() + (std::ptrdiff_t) bp);
+            probe = probe + text(950 + (int) bp, 200);
+            check(c.ask(probe, 3) == bp, "extra_marks probe resumes at exact client breakpoint");
+            check(c.e.holds(probe), "extra_marks probe engine state is bit-exact");
+        }
+    }
+    {
+        // Cap invariant: even when more protected marks exist than o.checkpoints, marks.size() NEVER exceeds cap.
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 3;
+        o.every = 500;
+        o.auto_prefix_mib = 16;
+        Chat c(o);
+        std::vector<int32_t> p = text(961, 4000);
+        check(c.ask(p, 3, /*turn=*/2900, /*prefix=*/400, false, {700, 1200, 2100, 3300}) == 0,
+              "extra_marks cap-stress prompt completes cleanly");
+        check(c.e.holds(p), "extra_marks cap-stress engine state is bit-exact");
+        // Resuming from a copy with prefix up to 3999 still reaches valid checkpoint <= 3999 (cap preserved).
+        std::vector<int32_t> p2(p.begin(), p.begin() + 4000);
+        p2 = p2 + text(962, 50);
+        check(c.ask(p2, 3) == 4000 || c.e.holds(p2), "extra_marks cap-stress follow-up is valid");
+    }
+
+    // 6. Rewind / Drop / Leave safety: all three clear fork_ and extra_marks_.
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(971, 3000);
+        std::vector<int32_t> r1 = shared + text(972, 500);
+        std::vector<int32_t> r2 = shared + text(973, 500);
+        c.ask(r1, 3);
+
+        // rewind() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "rewind check resumes at 2048");
+        c.kept.extra_marks({2300, 2700});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before rewind");
+        check(c.kept.until_checkpoint(2048, 1000) == 2300 - 2048, "extra_marks visible before rewind");
+        (void) c.kept.rewind();
+        check(c.kept.armed_fork_pos() == -1, "rewind clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "rewind clears extra_marks_");
+
+        // drop() clears fork_ and extra_marks_
+        check(c.kept.resume(r2) == 2048, "drop check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000, "fork armed before drop");
+        c.kept.drop();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1, "drop clears fork_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "drop clears extra_marks_");
+
+        // leave() clears fork_, reused_branch_, and extra_marks_
+        c.ask(r1, 3);
+        check(c.kept.resume(r2) == 2048, "leave check resumes at 2048");
+        c.kept.extra_marks({2300});
+        check(c.kept.armed_fork_pos() == 3000 && c.kept.reused_branch_pos() == 2048,
+              "fork and reused_branch armed before leave");
+        c.kept.leave();
+        c.e.reset();
+        check(c.kept.armed_fork_pos() == -1 && c.kept.reused_branch_pos() == -1,
+              "leave clears fork_ and reused_branch_");
+        check(c.kept.until_checkpoint(2048, 1000) == 1000, "leave clears extra_marks_");
+    }
+
+    // 7. Reused-branch hot-node promotion (Fix 1): single-turn extra_marks creates zero auto_prefixes_ churn;
+    // linear continuation leaves reused_branch_pos() == -1; 2nd request branching at the mark promotes it so
+    // Req 3 survives parked-slot eviction!
+    {
+        CacheOptions o = options(64, /*slots=*/1);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(974, 3500);
+        std::vector<int32_t> r1 = shared + text(975, 400);
+        check(c.ask(r1, 3, -1, -1, false, {3500}, /*auto_capture_fork=*/true) == 0, "branch-promo r1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "single-turn extra_marks causes zero auto_prefixes_ churn");
+        // Linear continuation on cur_: reused_branch_pos() must stay -1 (no promotion).
+        std::vector<int32_t> cont = r1 + text(976, 100);
+        check(c.ask(cont, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == (int64_t) r1.size(),
+              "linear continuation resumes from cur_ end");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "linear continuation does not promote reused_branch_");
+        // 2nd request branches at explicit extra_mark 3500 -> reused_branch_pos() == 3500 -> promoted to auto_prefixes_!
+        std::vector<int32_t> r2 = shared + text(977, 400);
+        check(c.ask(r2, 3, -1, -1, false, {}, /*auto_capture_fork=*/true) == 3500,
+              "branch-promo r2 branches at explicit mark 3500");
+        check(c.kept.reused_branch_pos() == 3500 && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_tokens() == 3500,
+              "branch-promo r2 promoted reused branch 3500 to auto_prefixes_");
+        // Flush parked slots with two unrelated chats, then verify r3 still resumes at 3500 from auto_prefixes_!
+        std::vector<int32_t> rx1 = text(978, 2500), rx2 = text(979, 2500);
+        check(c.ask(rx1, 3) == 0 && c.ask(rx2, 3) == 0, "unrelated chats evict parked slot");
+        std::vector<int32_t> r3 = shared + text(980, 400);
+        check(c.ask(r3, 3) == 3500 && c.e.holds(r3),
+              "branch-promo r3 survives slot eviction via promoted auto_prefixes_");
+    }
+
+    // 8. Two-tier drop_for_current() priority (Fix 3): 4 extra_marks NEVER evict Tier-1 prefix_ or fork_!
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(985, 3000);
+        std::vector<int32_t> r1 = shared + text(986, 1000);
+        check(c.ask(r1, 3, /*turn=*/3600, /*prefix=*/400, false) == 0, "tier-priority r1");
+        // r2 shares [0..3000) -> resumes at 400 (prefix), arms fork_=3000, ALSO gets 4 extra_marks + turn_=3600 + last=3999
+        // Total marks = 8 > checkpoints=6: Pass 2 must drop extra_marks before ever touching prefix_=400 or fork_=3000!
+        std::vector<int32_t> r2 = shared + text(987, 1000);
+        check(c.ask(r2, 3, /*turn=*/3600, /*prefix=*/400, false, {700, 1100, 1500, 1900}) == 400,
+              "tier-priority r2 resumes at 400");
+        check(c.kept.active_fork_pos() == 3000, "tier-priority: fork_=3000 survived 4 extra_marks");
+        std::vector<int32_t> p_fork = shared + text(988, 200);
+        check(c.ask(p_fork, 3) == 3000, "tier-priority: probe resumes at surviving fork_=3000");
+        std::vector<int32_t> p_pre(shared.begin(), shared.begin() + 400);
+        p_pre = p_pre + text(989, 200);
+        check(c.ask(p_pre, 3) == 400, "tier-priority: probe resumes at surviving prefix_=400");
+    }
+
+    // 9. extra_marks() > 4 keeps the 4 deepest positions (Fix 7) & trim_marks_for_park() enforces cap when unshared (Fix 6).
+    {
+        CacheOptions o = options(64);
+        o.radix_prefix = true;
+        o.checkpoints = 6;
+        o.every = 0;
+        Chat c(o);
+        const std::vector<int32_t> base = text(991, 4000);
+        std::vector<int32_t> r1 = base;
+        check(c.ask(r1, 3, -1, -1, false, {100, 500, 1200, 2200, 3200}) == 0, "deepest-4 r1");
+        // 100 was dropped (5th shallowest), 3200 (deepest) was kept!
+        std::vector<int32_t> p3200(base.begin(), base.begin() + 3200);
+        p3200 = p3200 + text(992, 100);
+        check(c.ask(p3200, 3) == 3200, "deepest-4: deepest mark 3200 kept");
+        std::vector<int32_t> p100(base.begin(), base.begin() + 100);
+        p100 = p100 + text(993, 100);
+        check(c.ask(p100, 3) == 0, "deepest-4: shallowest 5th mark 100 dropped");
+    }
+    {
+        // Unshared last_fork with auto_prefix_mib == 0 and park_checkpoints = 2 must still obey non_shared cap!
+        CacheOptions o = options(64, /*slots=*/2);
+        o.radix_prefix = true;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 0;   // unshared fork!
+        o.every = 0;
+        Chat c(o);
+        c.e.state = 64 << 10;   // 64 KiB per checkpoint so parked_bytes distinguishes 2 vs 3 marks clearly
+        const std::vector<int32_t> shared = text(994, 2000);
+        std::vector<int32_t> r1 = shared + text(995, 1000);
+        std::vector<int32_t> r2 = shared + text(996, 1000);
+        c.ask(r1, 3, /*turn=*/2500);
+        c.ask(r2, 3, /*turn=*/2500);   // r2 has tip(2999), last_turn(2500), AND unshared last_fork(2000) -> 3 marks
+        check(c.kept.active_fork_pos() == 2000, "park-cap: r2 captured unshared fork at 2000");
+        // Park r2 by switching to unrelated chat: trim_marks_for_park must trim unshared marks to <= 2 (tip + last_turn)
+        std::vector<int32_t> rx = text(997, 2000);
+        c.ask(rx, 3);
+        // Only r1 and r2 are parked (each <= 2 marks of 64 KiB + rows): probe r2 at turn=2500 survives, unshared fork=2000 trimmed!
+        std::vector<int32_t> p_turn(r2.begin(), r2.begin() + 2500);
+        p_turn = p_turn + text(998, 50);
+        check(c.ask(p_turn, 3) == 2500, "park-cap: last_turn(2500) preserved when parking with park_checkpoints=2");
+        // Verify unshared fork=2000 was trimmed on park (r1 had only 2500 & 2999; r2 trimmed 2000 to fit park_checkpoints=2)
+        std::vector<int32_t> p_fork(shared.begin(), shared.begin() + 2000);
+        p_fork = p_fork + text(999, 50);
+        check(c.ask(p_fork, 3) == 0, "park-cap: unshared last_fork(2000) dropped to enforce park_checkpoints=2 cap");
+    }
+}
+
+void radix_prefix_rewind_stress() {
+    // Under quits > 0 (frequent mid-prefill rewind + retry), dynamic fork checkpointing, extra_marks,
+    // park_checkpoints=2, and hot-node auto-pinning must preserve bit-exact engine state and exact fork resume.
+    CacheOptions o = options(64, /*slots=*/2);
+    o.radix_prefix = true;
+    o.park_checkpoints = 2;
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_min = 256;
+    o.checkpoints = 6;
+    o.every = 2048;
+    Chat c(o);
+    const std::vector<int32_t> shared = text(981, 4500);
+    std::vector<int32_t> r1 = shared + text(982, 500);
+    std::vector<int32_t> r2 = shared + text(983, 500);
+    std::vector<int32_t> r3 = shared + text(984, 500);
+    c.ask(r1, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    c.ask(r2, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true);
+    // Whether r2 succeeded on attempt 1 or rewound after capturing 4500 and retried, 4500 is now checkpointed!
+    check(c.ask(r3, 3, -1, 1024, /*auto_capture=*/true, {600, 1800, 3500}, /*auto_capture_fork=*/true) == 4500,
+          "radix rewind stress: r3 still resumes at exact fork 4500 after mid-prefill rewinds");
+    check(c.e.holds(r3), "radix rewind stress: r3 engine state is bit-exact");
+    // Unrelated chats + probes at extra_marks breakpoints stay bit-exact under rewinds.
+    for (const int64_t bp : {600, 1800, 3500}) {
+        std::vector<int32_t> probe(shared.begin(), shared.begin() + (std::ptrdiff_t) bp);
+        probe = probe + text(990 + (int) bp, 300);
+        c.ask(probe, 3, -1, -1, false, {bp}, true);
+        check(c.e.holds(probe), "radix rewind stress: probe engine state is bit-exact");
+    }
+}
+
+void linear_turn_tail_no_false_branch_cases() {
+    auto make_tail = [](int len) {
+        std::vector<int32_t> t((size_t) len);
+        for (int i = 0; i < len; ++i) t[(size_t) i] = 60000 + i;   // disjoint from text() [0, 50000)
+        return t;
+    };
+    const std::vector<int32_t> tail34 = make_tail(34);
+
+    // 1. Single linear multi-turn conversation with 34-token effort+assistant tail (prompt - turn_at == 34)
+    //    over 6 consecutive turns: both without and with a static prefix_at.
+    for (const bool with_static_prefix : {false, true}) {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t static_prefix = with_static_prefix ? 2000 : -1;
+        std::vector<int32_t> hist = text(1010, 5178);
+        int64_t expected_resume = 0;
+        for (int turn = 0; turn < 6; ++turn) {
+            if (turn > 0) hist = hist + text(1020 + turn, 300);
+            const int64_t turn_pos = (int64_t) hist.size();
+            std::vector<int32_t> prompt = hist + tail34;   // prompt - turn_at == 34
+            const int64_t got = c.ask(prompt, /*reply=*/3, /*turn=*/turn_pos, /*prefix=*/static_prefix,
+                                      /*auto_capture=*/with_static_prefix, {}, /*auto_capture_fork=*/true);
+            check(got == expected_resume, "linear-turn-tail: resumed at exact last_turn");
+            check(c.kept.reused_branch_pos() == -1, "linear-turn-tail: reused_branch_pos stays -1");
+            check(c.kept.parked() == 0 && c.kept.evictions() == 0,
+                  "linear-turn-tail: zero parked slots and zero evictions across 6 linear turns");
+            if (with_static_prefix) {
+                check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == static_prefix,
+                      "linear-turn-tail: static prefix_at captured once without per-turn churn");
+            } else {
+                check(c.kept.auto_prefix_count() == 0,
+                      "linear-turn-tail: zero spurious auto_prefixes on linear turns");
+            }
+            check(c.e.holds(prompt), "linear-turn-tail: engine state bit-exact");
+            expected_resume = turn_pos;
+        }
+    }
+
+    // 2. Two interleaved rooms sharing a static prefix_at, both with 34-token effort_position=end tails,
+    //    alternating 6 turns (R1T1 -> R2T1 -> R1T2 -> R2T2 -> R1T3 -> R2T3).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+        Chat c(o);
+
+        const int64_t prefix = 2000;
+        const std::vector<int32_t> sys = text(1100, (int) prefix);
+        std::vector<int32_t> r1_hist = sys + text(1101, 500);   // 2500
+        std::vector<int32_t> r2_body = text(1201, 600);
+        r2_body[0] = (r1_hist[(size_t) prefix] + 1) % 50000;    // guarantee exact divergence at prefix
+        std::vector<int32_t> r2_hist = sys + r2_body;           // 2600
+
+        // R1T1
+        std::vector<int32_t> p = r1_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == 0,
+              "interleaved-rooms R1T1 starts at 0");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 0 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 0,
+              "interleaved-rooms R1T1 clean initial state");
+
+        // R2T1 forks at shared prefix (same < R1.last_turn) -> reused_branch_pos() == prefix, parks R1, promotes prefix once
+        p = r2_hist + tail34;
+        check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == prefix,
+              "interleaved-rooms R2T1 forks at shared prefix");
+        check(c.kept.reused_branch_pos() == prefix && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+              "interleaved-rooms R2T1 parks R1 and promotes shared prefix once");
+
+        int64_t r1_expect = (int64_t) r1_hist.size();   // 2500
+        int64_t r2_expect = (int64_t) r2_hist.size();   // 2600
+
+        // Alternating R1T2 -> R2T2 -> R1T3 -> R2T3 (each resumes own last_turn with best != cur_)
+        for (int round = 2; round <= 3; ++round) {
+            r1_hist = r1_hist + text(1100 + round, 300);
+            p = r1_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r1_hist.size(), prefix, false, {}, true) == r1_expect,
+                  "interleaved-rooms R1 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R1 linear resume causes zero false branch/prefix churn");
+            r1_expect = (int64_t) r1_hist.size();
+
+            r2_hist = r2_hist + text(1200 + round, 300);
+            p = r2_hist + tail34;
+            check(c.ask(p, 3, (int64_t) r2_hist.size(), prefix, false, {}, true) == r2_expect,
+                  "interleaved-rooms R2 resumes at own last_turn");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.evictions() == 0 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == prefix,
+                  "interleaved-rooms R2 linear resume causes zero false branch/prefix churn");
+            r2_expect = (int64_t) r2_hist.size();
+        }
+    }
+
+    // 3. Resuming a parked slot at its own tip (best != cur_, same >= target.prompt, radix_prefix=true)
+    //    does NOT set reused_branch_pos() (stays -1).
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        std::vector<int32_t> a = text(1301, 3000);
+        const int64_t a_prompt = (int64_t) a.size();
+        check(c.ask(a, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat A initial");
+        std::vector<int32_t> b = text(1302, 3000);
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 0, "parked-tip: chat B parks A");
+        check(c.kept.parked() == 1, "parked-tip: A is parked");
+
+        // Continue A past its reply (same == a_prompt + 3 > target.prompt, best != cur_).
+        std::vector<int32_t> a_cont = a + text(1303, 100);
+        check(c.ask(a_cont, 3, -1, -1, false, {}, true) == a_prompt - 1,
+              "parked-tip: A resumes from its parked tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: resuming parked slot at tip leaves reused_branch_pos == -1");
+
+        // Park A again via B, then resume A with rewritten reply (same == target.prompt, best != cur_).
+        std::vector<int32_t> b_cont = b + text(1304, 50);
+        check(c.ask(b_cont, 3, -1, -1, false, {}, true) == 2999, "parked-tip: B resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0,
+              "parked-tip: B tip resume leaves reused_branch_pos == -1");
+        std::vector<int32_t> a_rewrite(a_cont.begin(), a_cont.begin() + (std::ptrdiff_t) (a_cont.size() - 3));
+        a_rewrite = a_rewrite + make_tail(20);   // diverges right at target.prompt
+        check(c.ask(a_rewrite, 3, -1, -1, false, {}, true) == (int64_t) (a_cont.size() - 3) - 1,
+              "parked-tip: A rewritten reply resumes from tip");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.parked() == 1 && c.kept.evictions() == 0,
+              "parked-tip: same == target.prompt on parked slot leaves reused_branch_pos == -1");
+    }
+
+    // 4. Mid-prompt rollback where at == last_turn but prompt - last_turn > 128 (e.g. 200)
+    //    STILL calls branch(at) (preserves parent) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> base = text(1401, 3000);
+        std::vector<int32_t> a = base + make_tail(200);   // prompt = 3200, last_turn = 3000 -> tail = 200 > 128
+        check(c.ask(a, 3, /*turn=*/3000, -1, false, {}, true) == 0, "mid-rollback: initial prompt");
+
+        std::vector<int32_t> b = base + text(1402, 150);   // diverges at 3000 == last_turn
+        check(c.ask(b, 3, -1, -1, false, {}, true) == 3000, "mid-rollback: resumes at last_turn 3000");
+        check(c.kept.reused_branch_pos() == 3000 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 3000,
+              "mid-rollback: prompt - last_turn == 200 > 128 still branches and sets reused_branch_pos");
+
+        // Parent `a` must still be preserved in parked slot (resumable at its tip 3199).
+        std::vector<int32_t> a_next = a + text(1403, 40);
+        check(c.ask(a_next, 3) == 3199, "mid-rollback: preserved parent remains resumable at tip 3199");
+
+        // Exact boundary check: tail == 128 is linear, tail == 129 branches.
+        Chat c128(o);
+        std::vector<int32_t> p128 = base + make_tail(128);
+        c128.ask(p128, 3, /*turn=*/3000);
+        std::vector<int32_t> q128 = base + text(1404, 60);
+        check(c128.ask(q128, 3) == 3000 && c128.kept.reused_branch_pos() == -1 && c128.kept.parked() == 0,
+              "mid-rollback boundary: prompt - last_turn == 128 stays linear");
+
+        Chat c129(o);
+        std::vector<int32_t> p129 = base + make_tail(129);
+        c129.ask(p129, 3, /*turn=*/3000);
+        std::vector<int32_t> q129 = base + text(1405, 60);
+        check(c129.ask(q129, 3) == 3000 && c129.kept.reused_branch_pos() == 3000 && c129.kept.parked() == 1,
+              "mid-rollback boundary: prompt - last_turn == 129 branches and sets reused_branch_pos");
+    }
+
+    // 5. True fork BEFORE last_turn (at < last_turn even when prompt - last_turn == 34)
+    //    STILL calls branch(at) and sets reused_branch_pos() == at.
+    {
+        CacheOptions o = options(64, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.every = 2048;
+        Chat c(o);
+
+        const std::vector<int32_t> shared = text(1501, 2048);
+        std::vector<int32_t> mid1 = text(1502, 1000);
+        std::vector<int32_t> mid2 = text(1503, 400);
+        mid2[0] = (mid1[0] + 1) % 50000;                  // guarantee exact divergence at 2048
+
+        std::vector<int32_t> a = shared + mid1 + tail34;  // prompt = 3082, last_turn = 3048 (tail = 34)
+        check(c.ask(a, 3, /*turn=*/3048, -1, false, {}, true) == 0, "true-fork-before-turn: initial prompt");
+
+        std::vector<int32_t> b = shared + mid2 + tail34;  // diverges at 2048 < last_turn (3048)
+        check(c.ask(b, 3, /*turn=*/2448, -1, false, {}, true) == 2048,
+              "true-fork-before-turn: resumes at checkpoint 2048 before last_turn");
+        check(c.kept.reused_branch_pos() == 2048 && c.kept.parked() == 1 &&
+                  c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 2048,
+              "true-fork-before-turn: branches cleanly and sets reused_branch_pos == 2048");
+
+        // Parent `a` remains intact and linearly resumable at its own last_turn (3048).
+        std::vector<int32_t> a_next = shared + mid1 + text(1504, 200) + tail34;
+        check(c.ask(a_next, 3, /*turn=*/3248, -1, false, {}, true) == 3048,
+              "true-fork-before-turn: parked parent still resumes at its own last_turn 3048");
+        check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 1 && c.kept.auto_prefix_count() == 1,
+              "true-fork-before-turn: resuming parked parent at last_turn stays linear");
+    }
+}
+
+void radix_parked_sibling() {
+    CacheOptions o = options(64, /*slots=*/1);
+    o.radix_prefix = true;
+    o.every = 0;
+    Chat c(o);
+    const auto head = text(1510, 1500);
+    auto parent = head + text(1511, 200);
+    auto sibling = head + text(1512, 34);
+    auto next = head + text(1513, 34);
+    parent[1500] = 1;
+    sibling[1500] = 2;
+    next[1500] = 3;
+    c.ask(parent, 1, 1500);
+    // Branch at the parent's last_turn. The sibling has no turn marker of its own.
+    check(c.ask(sibling, 1) == 1500 && c.kept.parked() == 1, "sibling branches from the long parent");
+    auto other = text(1514, 2000);
+    c.ask(other, 1);
+    check(c.kept.evictions() == 1, "parking the short sibling evicts the original parent");
+    check(c.ask(next, 1) == 1500 && c.kept.reused_branch_pos() == 1500,
+          "a parked sibling without last_turn must branch even with a short tail");
+    check(c.kept.max_reach(sibling) == 1533, "the parked sibling's own tip survives the fork");
+}
+
+void radix_explicit_prefix_marks() {
+    for (bool explicit_marks : {false, true}) {
+        CacheOptions o = options(0);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.every = 128;
+        o.checkpoints = 16;
+        Chat c(o);
+        auto prompt = text(1520, 1200);
+        const std::vector<int64_t> marks = explicit_marks ? std::vector<int64_t>{100, 256, 500, 800}
+                                                          : std::vector<int64_t>{};
+        c.ask(prompt, 1, -1, 1024, false, marks);
+        std::vector<int64_t> expected = marks;
+        expected.push_back(1024);
+        std::vector<uint8_t> bytes;
+        check(c.kept.save_prefix(1024, 4096, [&](const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            bytes.insert(bytes.end(), p, p + n);
+            return true;
+        }), "non-CoW prefix saved");
+        check(bytes.size() == c.kept.prefix_save_bytes(1024, 4096), "prefix byte count includes explicit marks");
+        Conversations<Fake>::Saved header{};
+        std::memcpy(&header, bytes.data(), sizeof header);
+        check(header.marks == expected.size(), "no implicit checkpoints before the endpoint on disk");
+        Conversations<Fake>::PrefixDiskSnapshot snap;
+        check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.valid() &&
+                  snap.marks.size() == expected.size(), "async snapshot has the same checkpoint count");
+        size_t off = sizeof header + header.tokens * sizeof(int32_t);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            int64_t pos;
+            std::memcpy(&pos, bytes.data() + off, sizeof pos);
+            check(pos == expected[i] && snap.marks[i].pos == pos, "sync and async preserve each explicit mark");
+            off += sizeof pos + header.state_bytes;
+        }
+        check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok, "non-CoW prefix pinned");
+        c.kept.drop();
+        c.e.reset();
+        auto probe = prompt;
+        probe[900] = -2;
+        check(c.kept.max_reach(probe) == (explicit_marks ? 800 : 0), "implicit periodic marks are not pinned");
+        for (int64_t pos : expected) {
+            auto fork = prompt;
+            fork[(size_t) pos] ^= 1;
+            check(c.ask(fork, 1) == pos, "pinned prefix resumes exactly at the client breakpoint");
+            c.kept.drop();
+            c.e.reset();
+        }
+    }
+    // A later request can promote a branch without repeating the original breakpoints.
+    CacheOptions o = options(0);
+    o.radix_prefix = true;
+    o.auto_prefix_mib = 16;
+    o.every = 128;
+    o.checkpoints = 16;
+    Chat c(o);
+    auto original = text(1521, 1200);
+    c.ask(original, 1, -1, 1024, false, {300, 600});
+    auto branch = original;
+    branch[1024] ^= 1;
+    check(c.ask(branch, 1, -1, -1, false, {}, true) == 1024, "branch promotes the 1024-token endpoint");
+    Conversations<Fake>::PrefixDiskSnapshot snap;
+    check(c.kept.capture_prefix_snapshot(1024, 4096, snap) && snap.marks.size() == 3 &&
+              snap.marks[0].pos == 300 && snap.marks[1].pos == 600 && snap.marks[2].pos == 1024,
+          "promoted branch retains earlier explicit marks across resume");
+    c.kept.extra_marks({768});
+    check(c.kept.pin_auto_prefix(1024) == Conversations<Fake>::Restored::ok && c.kept.auto_prefix_count() == 1,
+          "re-pinning upgrades an existing prefix without duplicating it");
+    c.kept.drop();
+    c.e.reset();
+    // With parking disabled, only the auto-prefix can answer these probes.
+    auto earlier = original;
+    earlier[600] ^= 1;
+    check(c.kept.max_reach(earlier) == 600, "prior explicit mark still present after re-pinning");
+    auto probe = original;
+    probe[768] ^= 1;
+    check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
+    lazy_spill_read_pin_offload_test();
     persistent_shared_prefix();
     async_shared_prefix_disk_writer();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -5297,6 +10309,10 @@ int main() {
         last_turn();
         limits();
         any_order();
+        radix_prefix_cases();
+        linear_turn_tail_no_false_branch_cases();
+        radix_parked_sibling();
+        radix_explicit_prefix_marks();
     }
     far = 0;
     session_files();
@@ -5310,6 +10326,7 @@ int main() {
     auto_shared_prefix_cow_disk_seam();
     auto_shared_prefix_cow_budget_and_rows();
     checkpoint_dtype_bf16_and_peak_ram();
+    checkpoint_dtype_q8_0_test();
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
     pin_current_idempotent_and_resident_transitions();
@@ -5318,10 +10335,12 @@ int main() {
     for (const int64_t f : {6000, 700}) {
         far = f;
         any_order();
+        radix_prefix_rewind_stress();
     }
     quits = 0;
     long_read();
 #if STRATA_POLY_HAVE_DISK_STORE
+    disk_identity_row_format_and_ckpt_dtype();
     disk_ram_refusal_and_dedup();
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
@@ -5333,6 +10352,7 @@ int main() {
     auto_prefix_skipped_when_rows_cannot_be_saved();
     flush_to_disk_and_bound_batch_slot_cases();
     same_session_eviction_and_supersede_cases();
+    whi1670_eager_eviction_and_spill_skip_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

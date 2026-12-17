@@ -3,6 +3,7 @@
 #include "draft_head_q4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "quantized.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include <algorithm>
 #include <cmath>
@@ -135,15 +136,13 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
     const uintptr_t w_mask = kind ? 7u : 15u;
     const bool aligned = (reinterpret_cast<uintptr_t>(w) & w_mask) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-    static const bool is_a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    static const bool m5_decode = [] {
+    const bool is_a10 = metal_detail::hw_topo().is_apple10;
+    static const int m5_decode_env = [] {
         const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        return is_a10;
+        if (v && *v) return std::string_view(v) == "1" ? 1 : 0;
+        return -1;
     }();
+    const bool m5_decode = m5_decode_env >= 0 ? (m5_decode_env != 0) : is_a10;
     if (m5_decode && group == no && (ni & 3) == 0 && rows <= 8 && gpu::metal::optimize() &&
         ((ni >= 128 && no >= 512) || (ni >= 128 && ni < 512 && no >= 256))) {
         a.count = uint64_t(rows);
@@ -272,12 +271,7 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                                          gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
     const size_t sizes[6] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     if (m5_decode && gate != 5 && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
         !tail_renorm && bias_from_rank == 0 &&
         experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
@@ -362,6 +356,11 @@ static void activation(const float* gate, const float* up, float* out, int n, in
     element(a,stream);
 }
 void swiglu_clamp(const float* g,const float* u,float* o,int n,float limit,void* s) { activation(g,u,o,n,1,limit,5,s); }
+bool swiglu_clamp_half(const float* g,const float* u,void* out_h,int n,float limit,void* s) {
+    if (n <= 0) return true;
+    activation(g,u,static_cast<float*>(out_h),n,1,limit,15,s);
+    return true;
+}
 // NVFP4 experts' global scales (ExpertScales) on their rows: basic.metal's poly_expert_rows, its `kind`
 namespace {
 struct ExpertArgs {
@@ -448,6 +447,120 @@ void moe_sum(const float* x,const float* w,float* acc,int n,int used,int rows,vo
     }
     BasicArgs a{{x,w,acc}}; a.n=n; a.stride=used; a.count=uint64_t(n)*rows; a.kind=7; element(a,s);
 }
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream) {
+    if (n_embd <= 0 || n_tok <= 0 || n_rows <= 0) return;
+    if (acc_rows <= 0) throw std::invalid_argument("moe_gather_add: invalid acc_rows");
+    struct GatherAddArgs {
+        const void* p[6]{};
+        int n = 0;
+        int n_tok = 0;
+        uint64_t count = 0;
+    };
+    static_assert(sizeof(GatherAddArgs) == 64);
+    GatherAddArgs a{{dx, tok_ids, tok_off, row_idx, row_w, acc}};
+    for (auto& ptr : a.p) {
+        if (!ptr) throw std::invalid_argument("moe_gather_add: null pointer");
+        void* mapped = nullptr;
+        const auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        ptr = mapped;
+    }
+    const gpu::metal::Access modes[6] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW,
+    };
+    const size_t sizes[6] = {
+        4ULL * size_t(n_rows) * size_t(n_embd),
+        4ULL * size_t(n_tok),
+        4ULL * size_t(n_tok + 1),
+        4ULL * size_t(n_rows),
+        4ULL * size_t(n_rows),
+        4ULL * size_t(acc_rows) * size_t(n_embd),
+    };
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = 4ULL * uint64_t(n_rows) * uint64_t(n_embd)
+                         + 8ULL * uint64_t(n_tok) * uint64_t(n_embd)
+                         + 4ULL * (2ULL * uint64_t(n_tok) + 1ULL + 2ULL * uint64_t(n_rows));
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b,
+                                    2ULL * uint64_t(n_rows) * uint64_t(n_embd)});
+    }
+    const uint32_t threads = 64u;
+    if ((n_embd & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(a.p[0]) | reinterpret_cast<uintptr_t>(a.p[5])) & 15u) == 0 &&
+        gpu::metal::optimize()) {
+        const int n4 = n_embd >> 2;
+        const uint64_t count4 = uint64_t(n4) * uint64_t(n_tok);
+        a.n = n4;
+        a.n_tok = n_tok;
+        a.count = count4;
+        launch("poly_moe_gather_add_v4", a, stream,
+               {uint32_t((count4 + threads - 1u) / threads), 1, 1}, threads,
+               {a.p, 6, true, nullptr, modes, sizes});
+        return;
+    }
+    const uint64_t count = uint64_t(n_embd) * uint64_t(n_tok);
+    a.n = n_embd;
+    a.n_tok = n_tok;
+    a.count = count;
+    launch("poly_moe_gather_add_f32", a, stream,
+           {uint32_t((count + threads - 1u) / threads), 1, 1}, threads,
+           {a.p, 6, true, nullptr, modes, sizes});
+}
+void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
+                 int n_embd, int n_rows, int src_rows, void* stream) {
+    if (n_embd <= 0 || n_rows <= 0) return;
+    if (src_rows <= 0) throw std::invalid_argument("gather_half: invalid src_rows");
+    struct GatherHalfArgs {
+        const void* p[3]{};
+        int n = 0;
+        int n_rows = 0;
+        uint64_t count = 0;
+    };
+    static_assert(sizeof(GatherHalfArgs) == 40);
+    GatherHalfArgs a{{src_f16, row_ids, dst_f16}};
+    for (auto& ptr : a.p) {
+        if (!ptr) throw std::invalid_argument("gather_half: null pointer");
+        void* mapped = nullptr;
+        const auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        ptr = mapped;
+    }
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+    };
+    const size_t sizes[3] = {
+        2ULL * size_t(src_rows) * size_t(n_embd),
+        4ULL * size_t(n_rows),
+        2ULL * size_t(n_rows) * size_t(n_embd),
+    };
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = 4ULL * uint64_t(n_rows) * uint64_t(n_embd);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 0ULL});
+    }
+    const uint32_t threads = 256u;
+    if ((n_embd & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(a.p[0]) | reinterpret_cast<uintptr_t>(a.p[2])) & 15u) == 0 &&
+        gpu::metal::optimize()) {
+        const int n8 = n_embd >> 3;
+        const uint64_t count8 = uint64_t(n8) * uint64_t(n_rows);
+        a.n = n8;
+        a.n_rows = n_rows;
+        a.count = count8;
+        launch("poly_gather_half_v8", a, stream,
+               {uint32_t((count8 + threads - 1u) / threads), 1, 1}, threads,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
+    const uint64_t count = uint64_t(n_embd) * uint64_t(n_rows);
+    a.n = n_embd;
+    a.n_rows = n_rows;
+    a.count = count;
+    launch("poly_gather_half_f16", a, stream,
+           {uint32_t((count + threads - 1u) / threads), 1, 1}, threads,
+           {a.p, 3, true, nullptr, modes, sizes});
+}
 void mul_sigmoid(float* acc,const float* g,int n,int rows,int stride,bool one,void* s) {
     BasicArgs a{{acc,g}}; a.n=n; a.rows=one; a.stride=stride; a.count=uint64_t(n)*rows; a.kind=8; element(a,s);
 }
@@ -478,12 +591,7 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
 void likeliest(const float* logits,int n,Likeliest* out,void* s) {
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
@@ -501,12 +609,7 @@ void likeliest_remap_ids(Likeliest* out,int rows,const int32_t* vocab_dev,int n,
 }
 void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
     if(rows<=0) return;
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};

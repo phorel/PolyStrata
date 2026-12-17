@@ -129,22 +129,36 @@ void test_24gib_elastic_vision_full_lifecycle() {
     CHECK(midgen_no_grow.action == MetalMindAction::None);
     CHECK(midgen_no_grow.next_growth_samples == 1);
 
-    //   b) During post-resize XNU settle cooldown, transient non-zero mid-gen compressor spike does not panic-shrink;
-    //      once cooldown expires, sustained >= 512 MiB host deficit shrinks cleanly; target == 0 shrinks immediately.
+    // Missing VM counters or excessive wired memory must block growth even with ample host headroom.
+    MetalMindInput unsafe = midgen_under;
+    unsafe.allow_grow = true;
+    unsafe.vm.pressure_level = 1;
+    unsafe.vm.valid = false;
+    CHECK(metal_evaluate_mind_calc(unsafe).action == MetalMindAction::None);
+    unsafe.vm.valid = true;
+    unsafe.vm.wired_bytes = 14 * GiB;
+    unsafe.vm.compressor_bytes = 0;
+    CHECK(metal_evaluate_mind_calc(unsafe).action == MetalMindAction::None);
+
+    //   b) Defer a nonzero trim until the request boundary unless XNU reports CRITICAL pressure.
     MetalMindInput midgen_spike = steady_in;
     midgen_spike.allow_grow = false;
-    midgen_spike.host_avail_bytes = 2000 * MiB; // 1072 MiB below 3072 MiB reserve -> target > 0
-    midgen_spike.in_midgen_shrink_cooldown = true;
-    CHECK(metal_evaluate_mind_calc(midgen_spike).action == MetalMindAction::None);
+    midgen_spike.host_avail_bytes = 2000 * MiB; // 1072 MiB below reserve
+    for (uint32_t pressure : {0u, 1u, 2u}) {
+        midgen_spike.vm.pressure_level = pressure;
+        CHECK(metal_evaluate_mind_calc(midgen_spike).action == MetalMindAction::None);
+    }
+    midgen_spike.vm.pressure_level = 4;
+    CHECK(metal_evaluate_mind_calc(midgen_spike).action == MetalMindAction::Shrink);
+    midgen_spike.vm.pressure_level = 2;
+    midgen_spike.allow_grow = true;
+    const MetalMindResult at_boundary = metal_evaluate_mind_calc(midgen_spike);
+    CHECK(at_boundary.action == MetalMindAction::Shrink);
+    CHECK(at_boundary.target_bytes == held_steady - size_t(1072) * MiB);
 
-    midgen_spike.in_midgen_shrink_cooldown = false;
-    const MetalMindResult midgen_after_cd = metal_evaluate_mind_calc(midgen_spike);
-    CHECK(midgen_after_cd.action == MetalMindAction::Shrink);
-    CHECK(midgen_after_cd.target_bytes == held_steady - size_t(1072) * MiB);
-
-    // Hard target == 0 shrinks immediately even inside mid-gen cooldown.
+    // Hard target == 0 shrinks immediately even during generation.
     MetalMindInput midgen_zero = midgen_spike;
-    midgen_zero.in_midgen_shrink_cooldown = true;
+    midgen_zero.allow_grow = false;
     midgen_zero.held_cache_bytes = size_t(400) * MiB;
     midgen_zero.metal_allocated_bytes = steady_metal_non_cache + midgen_zero.held_cache_bytes;
     midgen_zero.host_avail_bytes = 0;

@@ -127,22 +127,35 @@ void test_acceptance_fall_and_hold() {
 
 void test_cold_spike() {
     WideCap w(4);
-    // two-token rounds with 1 CPU expert per row: the base
+    // With a base of one CPU expert per row, the spike threshold is 6 on Metal and 3 elsewhere.
+#if defined(STRATA_GPU_METAL)
+    constexpr double threshold = 6.0;
+#else
+    constexpr double threshold = 3.0;
+#endif
     for (int i = 0; i < WideCap::kRaise; ++i) w.saw(false, 2, 1, 1, 3.0, 3);
     CHECK(w.cap() == 3);
     CHECK(w.base_cold() > 0.99 && w.base_cold() < 1.01);
-    // a wide round under 2 * 1 + 1 = 3 per row is no spike
-    w.saw(false, 3, 2, 2, 2.9 * 5, 5);
+    // A round under the threshold must not count toward a spike
+    w.saw(false, 3, 2, 2, (threshold - 0.1) * 5, 5);
     CHECK(w.cap() == 3 && w.backoffs() == 0);
     // one spike alone does not fall; a calm round between two spikes resets the count
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 3);
     w.saw(false, 3, 2, 2, 1.0 * 5, 5);
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 3 && w.backoffs() == 0);
     // two in a row fall, even with every guess right
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 2 && w.backoffs() == 1);
+#if defined(STRATA_GPU_METAL)
+    // Metal high-hit-rate regime (base_ ~ 0.5 cold/row, kSpikeAdd = 4.0): 2 normal cold experts/row must NOT trip a spike
+    WideCap hi(4);
+    for (int i = 0; i < WideCap::kRaise; ++i) hi.saw(false, 2, 1, 1, 1.5, 3);
+    CHECK(hi.cap() == 3 && hi.base_cold() > 0.49 && hi.base_cold() < 0.51);
+    for (int i = 0; i < 6; ++i) hi.saw(false, 3, 2, 2, 2.0 * 5, 5);
+    CHECK(hi.cap() == 3 && hi.backoffs() == 0);
+#endif
     // zero rows and negative counts are harmless
     WideCap z(4);
     z.saw(false, 2, 1, 1, -5.0, 0);
@@ -160,13 +173,26 @@ void test_answer_start() {
     const double acc = w.acceptance();
     w.start();
     CHECK(w.cap() == 2 && w.streak() == 0);
-    CHECK(w.hold() == WideCap::kHold0 && w.backoffs() == 1);
+    // start() halves/caps cross-request hold_ (kHold0 -> kHold0 / 2) and resets next_hold_ to kHold0
+    CHECK(w.hold() == WideCap::kHold0 / 2 && w.backoffs() == 1);
     CHECK(w.base_cold() == base && w.acceptance() == acc);
-    // hold_ still blocks raising during the new answer until it counts down
-    for (int i = 0; i < WideCap::kHold0 - 1; ++i) full(w);
+    // decayed hold_ still blocks raising until it counts down
+    for (int i = 0; i < WideCap::kHold0 / 2 - 1; ++i) full(w);
     CHECK(w.cap() == 2);
     full(w);
     CHECK(w.cap() == 3);
+    // next fall after start() uses reset next_hold_ == kHold0 (not doubled 2 * kHold0)
+    for (int i = 0; i < 20 && w.cap() == 3; ++i) w.saw(false, 3, 2, 0, 0.0, 5);
+    CHECK(w.hold() == WideCap::kHold0);
+    // verify large hold_ (e.g. kHoldMax) is capped to kHold0 on start()
+    for (int k = 0; k < 5; ++k) {
+        while (w.hold() > 0) w.saw(false, 1, 0, 0, 0.0, 1);
+        raise_to(w, 3);
+        for (int i = 0; i < 20 && w.cap() == 3; ++i) w.saw(false, 3, 2, 0, 0.0, 5);
+    }
+    CHECK(w.hold() == WideCap::kHoldMax);
+    w.start();
+    CHECK(w.hold() == WideCap::kHold0);
 }
 
 void test_burst_window_cap() {

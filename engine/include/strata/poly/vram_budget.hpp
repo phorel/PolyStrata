@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <vector>
 
@@ -17,6 +19,22 @@ inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    //
 inline uint64_t parse_wddm_vram_floor_bytes(const char* env_value) {
     if (env_value == nullptr || *env_value == '\0') return kDefaultWddmVramFloorBytes;
     const int mib = std::atoi(env_value);
+    return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0;
+}
+
+inline bool parse_max_vram_mib(const char* value, int& out_mib) {
+    if (value == nullptr || *value == '\0') return false;
+    if (value[0] < '0' || value[0] > '9') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0') return false;
+    if (parsed > static_cast<unsigned long long>(std::numeric_limits<int>::max())) return false;
+    out_mib = static_cast<int>(parsed);
+    return true;
+}
+
+inline uint64_t max_vram_mib_to_bytes(int mib) {
     return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0;
 }
 
@@ -36,6 +54,7 @@ inline uint64_t vram_saturating_mul(uint64_t a, uint64_t b) {
 struct VramBudgetConfig {
     uint64_t reserve_bytes = 0;       // ShrinkAndFree / cover() minimum margin
     uint64_t grow_reserve_bytes = 0;  // GrowCache target margin (0 => falls back to reserve_bytes)
+    uint64_t max_vram_bytes = 0;      // opt-in (--max-vram-mib / STRATA_MAX_VRAM_MIB): per-model ceiling (0 => disabled)
     uint64_t wddm_floor_bytes = kDefaultWddmVramFloorBytes;
     uint64_t arena_hysteresis_bytes = kDefaultArenaHysteresisBytes;
     int64_t poll_interval_ms = kDefaultVramPollIntervalMs;
@@ -49,6 +68,7 @@ struct VramBudgetSnapshot {
     uint64_t dxgi_budget_bytes = 0;
     uint64_t dxgi_usage_bytes = 0;
     uint64_t cuda_free_bytes = 0;
+    uint64_t engine_used_bytes = 0;   // this process's total committed VRAM (includes vpool_bytes)
     uint64_t vpool_bytes = 0;
     uint64_t kv_step_bytes = 0;
     uint64_t extra_need_bytes = 0;
@@ -73,6 +93,37 @@ struct VramPressureDecision {
     uint64_t grow_budget_bytes = 0;
     bool can_cover_need = true;
 };
+
+struct MaxVramCacheCapResult {
+    uint64_t capped_cache_bytes = 0;
+    uint64_t mandatory_bytes = 0;
+    bool clamped = false;
+    bool mandatory_exceeds_cap = false;
+};
+
+inline MaxVramCacheCapResult clamp_cache_budget_to_max_vram(uint64_t requested_cache_bytes,
+                                                            uint64_t max_vram_bytes,
+                                                            uint64_t engine_used_bytes,
+                                                            uint64_t post_cache_bytes,
+                                                            uint64_t vpool_bytes = 0) {
+    MaxVramCacheCapResult r{};
+    const uint64_t active_used = vram_saturating_sub(engine_used_bytes, vpool_bytes);
+    r.mandatory_bytes = vram_saturating_add(active_used, post_cache_bytes);
+    if (max_vram_bytes == 0) {
+        r.capped_cache_bytes = requested_cache_bytes;
+        return r;
+    }
+    if (r.mandatory_bytes > max_vram_bytes) {
+        r.capped_cache_bytes = 0;
+        r.clamped = (requested_cache_bytes > 0);
+        r.mandatory_exceeds_cap = true;
+        return r;
+    }
+    const uint64_t cap_room = vram_saturating_sub(max_vram_bytes, r.mandatory_bytes);
+    r.capped_cache_bytes = std::min(requested_cache_bytes, cap_room);
+    r.clamped = (r.capped_cache_bytes < requested_cache_bytes);
+    return r;
+}
 
 inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap) {
     VramPressureDecision d{};
@@ -108,7 +159,11 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     const uint64_t cuda_req = vram_saturating_add(cuda_base_margin, cuda_new_need);
     const uint64_t cuda_over = vram_saturating_sub(cuda_req, snap.cuda_free_bytes);
 
-    const uint64_t deficit = std::max(dxgi_over, cuda_over);
+    const uint64_t cap_req = vram_saturating_add(snap.engine_used_bytes, cuda_new_need);
+    const uint64_t cap_over =
+        cfg.max_vram_bytes > 0 ? vram_saturating_sub(cap_req, cfg.max_vram_bytes) : 0;
+
+    const uint64_t deficit = std::max({dxgi_over, cuda_over, cap_over});
     if (deficit > 0) {
         d.action = VramPressureAction::ShrinkAndFree;
         d.shrink_target_bytes = deficit;
@@ -134,7 +189,13 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
                  : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
     const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, cuda_keep_with_slack);
-    const uint64_t headroom = std::min(dxgi_headroom, cuda_headroom);
+
+    const uint64_t engine_effective_grow_usage = vram_saturating_sub(snap.engine_used_bytes, snap.vpool_bytes);
+    const uint64_t cap_headroom =
+        cfg.max_vram_bytes > 0
+            ? vram_saturating_sub(cfg.max_vram_bytes, vram_saturating_add(engine_effective_grow_usage, slack))
+            : std::numeric_limits<uint64_t>::max();
+    const uint64_t headroom = std::min({dxgi_headroom, cuda_headroom, cap_headroom});
 
     if (headroom >= cfg.arena_hysteresis_bytes && cfg.arena_hysteresis_bytes > 0) {
         d.action = VramPressureAction::GrowCache;
@@ -170,6 +231,11 @@ inline uint64_t reclaimable_cache_headroom_bytes(const VramBudgetConfig& cfg,
         const uint64_t dxgi_free = vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes);
         const uint64_t dxgi_room = vram_saturating_sub(dxgi_free, dxgi_floor);
         room = std::min(room, dxgi_room);
+    }
+    if (cfg.max_vram_bytes > 0) {
+        const uint64_t cap_free = vram_saturating_sub(cfg.max_vram_bytes, snap.engine_used_bytes);
+        const uint64_t cap_room = vram_saturating_sub(cap_free, static_cast<uint64_t>(slack_bytes));
+        room = std::min(room, cap_room);
     }
     return room;
 }

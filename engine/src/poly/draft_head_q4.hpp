@@ -118,9 +118,10 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
     return true;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 
-#if !defined(STRATA_USE_HIP)
+// the zero-copy indexed head (qwen4.cu) is CUDA's: HIP and SYCL gather the curated rows instead
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 inline bool q4_draft_head_indexed_supported(uint32_t type) {
     return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
 }
@@ -163,7 +164,7 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
 
-#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
+#endif  // !STRATA_GPU_METAL
 
 #if defined(STRATA_GPU_METAL)
 /// Metal curated MTP draft head, zero-copy: y[t][o] = weights[row_ids[o]] . x[t] for `rows` (1..8) q8_1 input rows,

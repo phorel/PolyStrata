@@ -88,7 +88,7 @@ inline size_t draft_head_screen_top1_scratch_bytes(int64_t n_rows) noexcept {
     return (size_t) tiles * (size_t) (kScreenTop1Per + 1) * 8u;  // cand + part float2
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 
 /// Packs `out_rows` rows from native device head `head_src` (`src_type`, `[src_rows, n_in]`) into the 2-bit screen
 /// table `screen_dst` (sized by `draft_head_screen_bytes(n_in, out_rows)`).
@@ -136,6 +136,6 @@ inline void draft_head_screen_topk(const void*, const void*, uint32_t, const voi
 inline void draft_head_screen_top1(const void*, const void*, uint32_t, const void*, const float*, int, int64_t, float,
                                    const int32_t*, void*, int32_t*, float*, float*, void*) {}
 
-#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
+#endif  // !STRATA_GPU_METAL
 
 }  // namespace strata::poly
