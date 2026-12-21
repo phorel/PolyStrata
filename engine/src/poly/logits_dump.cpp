@@ -70,6 +70,7 @@ const char* const kUsage =
     "  --threads N              CPU expert worker threads\n"
     "  --no-graphs              disable CUDA graph replay\n"
     "  --expert-profile FILE    read-only expert profile path\n"
+    "  --ple-gguf PATH          qwen4exp: take the PLE n-gram table from this GGUF\n"
     "  --env K=V                set environment variable before Engine::open (repeatable)\n"
     "  --allow-prefill-bypass   allow chunk sizes that bypass tail-skip/defer-rank/cold-lut paths\n";
 
@@ -319,6 +320,7 @@ int main(int argc, char** argv) {
             else if (a == "--layer-split") o.layer_split = val();
             else if (a == "--stage-ahead") o.stage_ahead = number(a, val(), 0);
             else if (a == "--expert-profile") o.profile = val();
+            else if (a == "--ple-gguf") o.ple_gguf = val();
             else if (a == "--env") {
                 const std::string kv = val();
                 const size_t eq = kv.find('=');
