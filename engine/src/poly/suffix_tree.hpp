@@ -151,6 +151,17 @@ public:
         return avail;
     }
 
+    /// How many of a draft's leading tokens the occurrence before the most recent one continued with too; all of
+    /// them when the match has no second occurrence.
+    int agreed(const int32_t* draft, int k) const noexcept {
+        if (last_match_prev_pos_ < 0) return k;
+        const int start = last_match_prev_pos_ + 1;
+        const int n = std::min(k, static_cast<int>(tokens_.size()) - start);
+        int i = 0;
+        while (i < n && tokens_[static_cast<size_t>(start + i)] == draft[i]) ++i;
+        return i;
+    }
+
     /// Omni-Tree v2: query up to 2 distinct historical continuations (primary most-recent longest suffix match +
     /// secondary earlier/shorter-suffix occurrence whose first continuation token differs from out1[0]).
     int propose_two(int max_k1, int32_t* out1, int& match1,

@@ -1425,6 +1425,11 @@ struct Session {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
             return !(v != nullptr && v[0] == '0');
         }();
+        // Opt-in: a sampled answer leaves a repeat more often, so its lookup drafts are checked before they are used.
+        static const bool lookup_confirm_on = [] {
+            const char* v = std::getenv("STRATA_POLY_LOOKUP_CONFIRM");
+            return v != nullptr && v[0] == '1';
+        }();
         if (look) {
             const size_t prev_n = repeats_synced.size();
             const bool prefix_ok =
@@ -1775,10 +1780,14 @@ struct Session {
                         offered = take_k;
                         match = sam_match;
                     }
+                    if (lookup_confirm_on && s.temperature > 0.0f && offered > 0) {
+                        offered = sam.agreed(w + 1, offered);
+                        if (offered == 0) match = 0;
+                    }
                 }
                 const int repeat_widest = match >= kCopyMatch ? step_most : std::min(step_most, kBlockWindow);
                 const int widest = match >= kCopyMatch ? step_most : std::min(step_most, block_window);   // this round's window
-                const int k = std::min(offered, repeat_widest - 1);
+                int k = std::min(offered, repeat_widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
@@ -1896,6 +1905,10 @@ struct Session {
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
                     }
+                    // the block names another next token, and is surer of it than lookups of this length have been right
+                    if (lookup_confirm_on && s.temperature > 0.0f && k > 0 && n_d > 0 && d[0] != w[1] &&
+                        dp[0] >= policy.lookup_rate(match))
+                        k = 0;
                     use = policy.choose(1 + n_d, k, match);
                     if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
                         !(grammar && grammar->active()) && tb_max_win >= most) {
