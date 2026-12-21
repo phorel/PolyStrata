@@ -198,7 +198,11 @@ void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::m
         ck(cudaStreamSynchronize(st), "pre-graph sync");
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
+#if defined(STRATA_USE_HIP)
+        ck(cudaStreamBeginCapture(st, hipStreamCaptureModeGlobal), "begin capture");
+#else
         ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "begin capture");
+#endif
         strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, 1, st);
         if (!q4_lm_head_sm120_pick_likeliest(head, d_xq, 1, d_bp_picks, st)) {
             std::fprintf(stderr, "FAIL: bitplane graph capture returned false\n");

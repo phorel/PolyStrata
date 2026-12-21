@@ -217,7 +217,7 @@ void run_case(const FormatCase& fc, int n_embd, int n_ff, int n_expert, int n_us
     ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "xq");
     ck(cudaMalloc(&d_hq_ref, static_cast<size_t>(max_rr) * hq_row), "hq_ref");
     ck(cudaMalloc(&d_hq_got, static_cast<size_t>(max_rr) * hq_row), "hq_got");
-    ck(cudaMalloc(&d_grp, k::kMmvqIdsGroupBytes), "grp");
+    ck(cudaMalloc(&d_grp, std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes)), "grp");
     ck(cudaMalloc(&d_g, static_cast<size_t>(max_rr) * 2 * n_ff * sizeof(float)), "g");
     ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "out_ref");
     ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "out_got");
@@ -256,6 +256,7 @@ void run_case(const FormatCase& fc, int n_embd, int n_ff, int n_expert, int n_us
         fa.hq = d_hq_got;
         fa.out = d_out_got;
         fa.grp_buf = d_grp;
+        fa.grp_bytes = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
         fa.gate_scale = d_gs;
         fa.up_scale = d_us;
         fa.clamp_limit = clamp_limit;
@@ -348,7 +349,7 @@ void run_bench(const FormatCase& fc, int n_tok, std::mt19937& rng, cudaStream_t 
     float *d_g = nullptr, *d_out = nullptr;
     ck(cudaMalloc(&d_xq, static_cast<size_t>(n_tok) * xq_row), "xq");
     ck(cudaMalloc(&d_hq, static_cast<size_t>(rr) * hq_row), "hq");
-    ck(cudaMalloc(&d_grp, k::kMmvqIdsGroupBytes), "grp");
+    ck(cudaMalloc(&d_grp, std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes)), "grp");
     ck(cudaMalloc(&d_g, static_cast<size_t>(rr) * 2 * n_ff * sizeof(float)), "g");
     ck(cudaMalloc(&d_out, static_cast<size_t>(rr) * n_embd * sizeof(float)), "out");
     k::native_quantize_q8_1(d_x, d_xq, n_embd, n_tok, st);
@@ -386,6 +387,7 @@ void run_bench(const FormatCase& fc, int n_tok, std::mt19937& rng, cudaStream_t 
     p::PolyMoeFusedArgs fa;
     fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
     fa.xq = d_xq; fa.hq = d_hq; fa.out = d_out; fa.grp_buf = d_grp;
+    fa.grp_bytes = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
     fa.clamp_limit = inf; fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
 
     p::poly_moe_fused_set_nt512(0);
@@ -446,6 +448,13 @@ int main(int argc, char** argv) {
     // Finite clamp + per-expert gate/up scales check on IQ2_XS and Q4_K.
     run_case({17, 17, "IQ2_XS(clamp+sc)"}, 512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
     run_case({12, 12, "Q4_K(clamp+sc)"},   512, 256, 6, 4, {1, 4}, 7.0f, true, rng, st);
+    // Wide batch grouping check: rr=96 (NTH=128) and rr=144 (NTH=256).
+    run_case({17, 17, "IQ2_XS(grp256)"},   512, 256, 16, 8, {12, 18}, inf, false, rng, st);
+    // Small Q8_0 shape hitting use_sub16 (n_items == 16) in poly_down_lds_kernel.
+    run_case({8,  8,  "Q8_0(sub16)"},      256, 128, 12, 2, {1, 2, 4, 8}, inf, false, rng, st);
+    // High-concurrency dedup test (rr = 128 and 256 -> poly_moe_group_kernel<256> and kLdsNt=8).
+    run_case({12, 14, "Q4_K+Q6_K(hi-conc)"}, 2048, 512, 16, 8, {16, 32}, inf, false, rng, st);
+    run_case({13, 13, "Q5_K(hi-conc)"},      2048, 512, 16, 8, {16, 32}, inf, false, rng, st);
 
     if (bench) {
         const FormatCase kBench[] = {
@@ -453,12 +462,16 @@ int main(int argc, char** argv) {
             {17, 11, "IQ2_XS+Q3_K"},
             {23, 23, "IQ4_XS"},
             {12, 12, "Q4_K"},
+            {13, 13, "Q5_K"},
             {14, 14, "Q6_K"},
+            {12, 14, "Q4_K+Q6_K"},
             {8,  8,  "Q8_0"},
         };
         for (const FormatCase& fc : kBench) {
             run_bench(fc, 1, rng, st);
             run_bench(fc, 4, rng, st);
+            run_bench(fc, 8, rng, st);
+            run_bench(fc, 16, rng, st);
         }
     }
 

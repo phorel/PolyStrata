@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basinkv.hpp"
+#include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
@@ -47,6 +48,11 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     bool card_cache_bias() const override { return true; }
+#if defined(STRATA_GPU_METAL)
+    bool batch_df2_active() const override;
+    void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
+                           int32_t* out_toks, float* out_probs) override;
+#endif
 
 protected:
     using Engine::draft_rows;
@@ -82,6 +88,17 @@ protected:
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+    bool supports_batch_df2() const override;
+    int batch_df2_max_rows() const override;
+    int batch_df2_block_size() const override;
+    bool batch_df2_slot_ready(int seq) const override;
+    bool draft_batch_df2(const int* seqs, const int32_t* anchors, const int64_t* pos0, const int* n_new, int n,
+                         int max_drafts, int32_t* out_drafts, float* out_probs, bool use_step_taps = false,
+                         const int* step_first = nullptr) override;
+    bool step_ro_verify_supported() const override;
+    void alloc_step_ro_verify() override;
+    void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
+                               const int64_t* pos0, int n) override;
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet (its kernels have no SYCL code)
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
@@ -98,6 +115,7 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void on_eval_abort() override;
     void kv_layout_changed() override;
     void kv_to_host(int64_t pos) override;
     void restore_whole_from_host(int64_t pos);
@@ -191,6 +209,7 @@ protected:
     bool pick_guess(Likeliest* out) override;   // 2-bit shortlist screen / head2 / Leviathan MTP sampler; not on Metal
     void on_draft_picked(int i) override;       // publishes MTP stochastic top-16 slot into dflash2_draw_context()
     void prepare_lm_head() override;            // q8_planes in-place repack + opt-in SM120 bit-plane LM head
+    bool bitplane_picks_ready() const override { return lm_head_sm120_ != nullptr; }
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
@@ -207,6 +226,8 @@ protected:
     bool supports_moe_agg() const override { return true; }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
+    bool agg_can_defer_tail(int il) const override;
+    void agg_set_deferred_tail(bool active, const float* tail_state) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
@@ -234,9 +255,9 @@ protected:
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
-               whole_rec_ && !bell_ && all_cached() && !rows_of_ && !in_step_ && !opt_.dump && !basinkv_on() &&
+               whole_rec_ && !bell_ && all_cached() && !opt_.dump && !basinkv_on() &&
                snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
-               n >= 1 && n <= 8;
+               n >= 1 && n <= 31;
 #else
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
@@ -258,7 +279,11 @@ protected:
 
 private:
     static constexpr int kPleRing = 32;
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kIdxRawRing = 128;   // covers wide-M RO burst verify up to M=64 without wraparound overwrite
+#else
     static constexpr int kIdxRawRing = 32;
+#endif
     static constexpr int kKvStageRows = 8192;
     static constexpr int kDf2Ring = DFlash2Drafter::kRing;
     static constexpr int kDf2StageRows = 64;
@@ -484,7 +509,8 @@ private:
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm.  r_fused (CUDA):
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const float* r_xn = nullptr, const float* r_fused = nullptr);
+                   const float* r_xn = nullptr, const float* r_fused = nullptr,
+                   bool i8m_first_ready = false, bool gr_f16_ready = false);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
@@ -640,6 +666,7 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
+    const float* gr_deferred_inj_ptr_ = nullptr;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
@@ -810,6 +837,28 @@ private:
     int64_t df2_synced_pos_ = -1;   ///< Hybrid DFlash2: pos through which owner seq's taps are synced (-1 = stale)
     int64_t df2_warm_tokens_ = 0;   ///< Hybrid DFlash2: contiguous warm context tokens in df2_'s ring
 
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kDf2MultiTapRows = 32;
+    struct Df2SlotState {
+        int64_t synced_pos = -1;
+        int64_t warm_tokens = 0;
+        int pending_row0 = 0;
+        int pending_n = 0;
+        int64_t pending_pos0 = 0;
+        bool pending_from_multi = false;
+    };
+    bool df2_multi_on_ = false;
+    float* d_df2_multi_taps_ = nullptr;
+    void* ev_df2_multi_tap_ = nullptr;
+    std::vector<Df2SlotState> df2_slots_;
+    int df2_landing_owner_ = -1;
+    void ensure_df2_slot_for_pos(int seq, int64_t pos0);
+    void flush_df2_landing(int only_seq = -1);
+    void flush_df2_multi_taps(int only_seq = -1);
+    void on_before_step_multi() override;
+    void on_keep_step_multi(const int* seqs, const int64_t* pos0, const int* first,
+                            const int* kept, const int* rows, int n_seqs) override;
+#endif
     // Opt-in DMTP speculative drafter (STRATA_POLY_DMTP_DIR, co-loaded with native MTP)
     static constexpr int kDmtpStageRows = 256;
     static constexpr int kDmtpUploadRows = 64;
@@ -883,6 +932,11 @@ private:
     float* gdn_ro_buf_ = nullptr;
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
+#if defined(STRATA_GPU_METAL)
+    std::vector<Q4GdnRoSeqLayer> h_gdn_ro_seq_;
+    bool ro_verify_seqs_active(int total_rows) const override;
+    void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) override;
+#endif
     float* ple_ro_in_ = nullptr;
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet
     bool tree_en_ = false;
@@ -949,6 +1003,20 @@ private:
     // Opt-in load-time dense weight requantization (--dense-requant)
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
+
+    // Native multi-concurrency Batched DFlash2 & multi-slot RO verify (CUDA; 0 env vars)
+    static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
+    bool batch_df2_on_ = false;
+    float* batch_gdn_ro_buf_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    std::vector<Q4BatchGdnRoLayer> h_batch_gdn_ro_;
+    Q4BatchGdnRoLayer* d_batch_gdn_ro_ = nullptr;
+#endif
+    int batch_gdn_ro_count_ = 0;
+    float* batch_ple_ro_in_ = nullptr;
+    float* d_batch_df2_step_taps_ = nullptr;
+    std::vector<int64_t> df2_slot_synced_pos_;
+    std::vector<int64_t> df2_slot_warm_tokens_;
 };
 
 }  // namespace strata::poly

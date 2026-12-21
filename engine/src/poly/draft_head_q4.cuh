@@ -691,7 +691,7 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
 
 }  // namespace
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
 namespace {
 __device__ inline float ldw(const half* w, size_t i) { return __half2float(w[i]); }
 

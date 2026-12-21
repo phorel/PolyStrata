@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -203,17 +204,22 @@ struct ConvArgs {
     uint64_t stride;
     int channels, rows, kind;
     uint32_t snaps;
-    int snap_fmt, pad;
+    int snap_fmt, x_stride;
 };
 static_assert(sizeof(ConvArgs) == 80);
 void convolution(const float* x, float* state, const float* w, float* out, int channels, int rows,
                  void* stream, void* snap, size_t stride, unsigned snaps, int kind,
-                 int snap_fmt = 0, uint32_t* snap_ovf = nullptr) {
+                 int snap_fmt = 0, uint32_t* snap_ovf = nullptr, int x_stride = 0) {
     if (rows <= 0 || channels <= 0) return;
     void* ovf = (snap && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
-    ConvArgs a{x,state,w,out,snap,ovf,stride,channels,rows,kind,snaps,snap_fmt,0};
+    ConvArgs a{x,state,w,out,snap,ovf,stride,channels,rows,kind,snaps,snap_fmt,x_stride};
     const void* refs[6]={x,state,w,out,snap,ovf};
-    const size_t x_b = 4ULL * size_t(channels) * size_t(rows) * (kind ? 1ULL : 3ULL);
+    const size_t x_b = [&] {
+        if (kind == 0) return 4ULL * size_t(channels) * size_t(rows) * 3ULL;
+        const size_t eff_stride = (x_stride > 0) ? size_t(x_stride) : size_t(channels);
+        return (rows > 1) ? 4ULL * (size_t(rows - 1) * eff_stride + size_t(channels))
+                          : 4ULL * size_t(channels);
+    }();
     const size_t s_b = 4ULL * size_t(channels) * (kind ? 3ULL : 2ULL);
     const size_t w_b = 4ULL * size_t(channels) * (kind ? 4ULL : 3ULL);
     const size_t o_b = 4ULL * size_t(channels) * size_t(rows);
@@ -235,7 +241,11 @@ void shortconv(const float* x, float* state, const float* w, float* out, int cha
 }
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows,
                void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf);
+    convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf,0);
+}
+void conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out, int channels, int rows,
+                        void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf,x_stride);
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
                 const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,
@@ -408,6 +418,19 @@ bool swiglu_clamp_half_rows(const float* gu,void* out_h,int n,int rows,float lim
     return true;
 }
 void geglu(const float* g,const float* u,float* o,int n,void* s) { activation(g,u,o,n,1,0,6,s); }
+namespace metal_detail {
+void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, void* s) {
+    if (n <= 0) return;
+    if (!gate || !up || !out_h) throw std::invalid_argument("geglu_half: null pointer");
+    if (uint64_t(n) > uint64_t(std::numeric_limits<uint32_t>::max()) - 255ULL)
+        throw std::invalid_argument("geglu_half: count overflow");
+    BasicArgs a{{gate, up, out_h, nullptr}};
+    a.n = 1;
+    a.count = uint64_t(n);
+    a.kind = 16;
+    element(a, s);
+}
+}
 void geglu_rows(const float* gu,float* o,int n,int rows,void* s,const ExpertScales* sc) {
     if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,6,0,s);
     else activation(gu,nullptr,o,n,rows,0,6,s);

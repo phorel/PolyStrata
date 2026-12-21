@@ -171,13 +171,13 @@ What `--mode linger` picks:
 
 | Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
 | --- | --- | --- | --- | --- |
-| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 384 MiB), fp16 snapshots | on |
-| 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
+| 18 GB or less | 24,576 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
+| 19 to 47 GB | 32,768 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
 | 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 
 Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
-time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
+time (or 512 on Apple M5 and newer when `STRATA_METAL_AUTOTUNE` is not disabled) and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
 `--window 2` otherwise. From 32 GB it maps the PLE table (`--ple-mmap`) and omits `--prompt-batch` unless you
 pass one. With `--prompt-batch` omitted, `STRATA_METAL_AUTOTUNE` on, Metal optimization on, at least 4096
 tokens of context and the small-RAM cap inactive, Apple10 Macs with at least 64 GiB raise the default 1024 to
@@ -215,6 +215,7 @@ The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA
 starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
 a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
 A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
+A `strata-poly` that does not advertise Metal `nvfp4` support in `--help` falls back from `--kv nvfp4` to `--kv q8_0`.
 
 The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the
 default). `STRATA_PLE_DIRECT=1`, `0` or `auto` sets the same when no flag is given; `auto` reads from disk when the
@@ -730,8 +731,21 @@ You can turn each feature off separately.
   long prompts. It defaults to off. For automatic CPU selection, `STRATA_POLY_SME_DISK_CAP`
   limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
   the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
-- `STRATA_METAL_BASINKV_QSA_PREFILL=1` turns on QSA-sparse BasinKV prefill for Qwen4. It selects past
-  cold blocks while keeping the sink, local context and current pack. It is off by default.
+- `STRATA_METAL_BASINKV_QSA_PREFILL` controls QSA-sparse BasinKV prefill for Qwen4 on Metal when
+  `--basinkv --basinkv-qsa` is active. It is off by default (unset, `auto`, `0`, `off`, `false`,
+  or `no`) because 8-probe block selection degrades multi-key recall on long contexts (such as
+  NVIDIA RULER). Set `STRATA_METAL_BASINKV_QSA_PREFILL=1` (or `on` / `true` / `yes`) to opt in
+  to QSA-sparse prefill past the 4,096-token staging window while keeping the sink, local
+  context, and current pack. For smaller KV memory on Qwen4 with native per-token QSA accuracy,
+  prefer `--kv nvfp4`.
+- `STRATA_METAL_MAX_READ_MIB` caps the host residual buffer used for multi-batch prompt reads on
+  Metal. The default (`auto`) uses `total_ram / 64`, clamped to 64..2048 MiB (so 128 GiB and above
+  stay at 2048 MiB). Set `0` to keep the full 2048 MiB cap, or an integer in 64..2048 MiB.
+- `STRATA_POLY_STAGE_UNCACHED` controls uncached (`F_NOCACHE` on macOS, `O_DIRECT` on Linux) reads
+  for unkept cold experts during prompt staging. The default (`auto`) turns it on in Metal unified
+  memory when experts outside VRAM do not fit free RAM, keeping hot cached and pool experts warm
+  while preventing cyclic prompt scans from filling the OS file cache. Set `0` to disable it or `1`
+  to force it on platforms that support uncached reads.
 
 ### Optional INT8 prompt processing on Apple10
 

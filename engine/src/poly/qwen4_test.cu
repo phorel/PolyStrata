@@ -1030,6 +1030,9 @@ void test_qsa_score_bits(std::mt19937& rng) {
         ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c");
         ck(cudaMemcpy(d_pool, pool.data(), pool.size() * 4, cudaMemcpyHostToDevice), "c");
         std::vector<float> a((size_t) cs_.rows * stride), b(a.size());
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        q4_qsa_hip_wmma_override(0);
+#endif
         for (const bool tiled : {true, false}) {
             q4_qsa_score_tiled(tiled);
             ck(cudaMemset(d_sc, 0x7f, a.size() * 4), "z");
@@ -1039,6 +1042,9 @@ void test_qsa_score_bits(std::mt19937& rng) {
             ck(cudaMemcpy((tiled ? a : b).data(), d_sc, a.size() * 4, cudaMemcpyDeviceToHost), "c");
         }
         q4_qsa_score_tiled(true);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        q4_qsa_hip_wmma_override(-1);
+#endif
         for (int t = 0; t < cs_.rows; ++t)
             for (int k = 0; k < cs_.max_b; ++k, ++checked)
             {
@@ -1163,6 +1169,8 @@ void test_qsa_g8_bits(std::mt19937& rng) {
             std::vector<float> out8(q.size()), outg(q.size());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             q4_qsa_v3_override(0);
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            q4_qsa_hip_wmma_override(0);
 #endif
             for (const bool g8 : {true, false}) {
                 q4_qsa_attend_g8(g8);
@@ -1175,6 +1183,8 @@ void test_qsa_g8_bits(std::mt19937& rng) {
             q4_qsa_attend_g8(true);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             q4_qsa_v3_override(-1);
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            q4_qsa_hip_wmma_override(-1);
 #endif
             for (size_t i = 0; i < q.size(); ++i, ++checked) differ += std::memcmp(&out8[i], &outg[i], 4) != 0;
             cudaFree(d_q); cudaFree(d_out); cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_kc); cudaFree(d_vc);

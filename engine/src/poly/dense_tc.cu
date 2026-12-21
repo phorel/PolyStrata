@@ -7,6 +7,9 @@
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -312,9 +315,18 @@ bool thin_device_sm80() noexcept {
 #endif  // CUDA SM80+ thin_kernel
 
 bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, float* y_f32,
-                   int m, int n, int k, int ldc, float alpha) {
+                   int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
 #if defined(STRATA_USE_HIP)
+    static const bool use_wmma = [] {
+        const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
+        return !(v && v[0] == '0');
+    }();
+    if (use_wmma && alpha == 1.0f && ldc == m &&
+        strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(
+            x_bf16, k, w_bf16, k, y_f32, n, m, k, ldc, 0.0f, stream)) {
+        return true;
+    }
     const cublasStatus_t st = cublasGemmEx(
         static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N,
         m, n, k, &alpha,
@@ -324,6 +336,7 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
         y_f32, CUDA_R_32F, ldc,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 #else
+    (void) stream;
     const cublasStatus_t st = cublasGemmEx(
         static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N,
         m, n, k, &alpha,
@@ -357,8 +370,20 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
         (void) cudaGetLastError();
     }
 #else
-    (void) keep_scratch;
-    sm80_ = false;
+    if (strata::kernels::hip_unsloth::hip_wmma_device_available()) {
+        sm80_ = true;
+        keep_ = keep_scratch;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
+            w_cap_bytes_ = kWTileWideBytes;
+        } else {
+            (void) cudaGetLastError();
+            w_cap_bytes_ = kWTileTightBytes;
+        }
+    } else {
+        (void) keep_scratch;
+        sm80_ = false;
+    }
 #endif
 }
 
@@ -650,7 +675,7 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
             const ThinSeg s{static_cast<const uint16_t*>(w), y, n_out, n_out, scale};
             if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) return true;
         }
-        return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w), x_bf16_, y, n_out, n, n_in, n_out, scale);
+        return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w), x_bf16_, y, n_out, n, n_in, n_out, scale, stream);
     }
 
     const size_t full_w_bytes = static_cast<size_t>(n_out) * static_cast<size_t>(n_in) * sizeof(uint16_t);
@@ -676,7 +701,7 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
             const ThinSeg s{w_bf16_, y + row0, m, n_out, scale};
             if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) continue;
         }
-        if (!gemm_bf16_f32(blas, w_bf16_, x_bf16_, y + row0, m, n, n_in, n_out, scale)) return false;
+        if (!gemm_bf16_f32(blas, w_bf16_, x_bf16_, y + row0, m, n, n_in, n_out, scale, stream)) return false;
     }
     return true;
 }

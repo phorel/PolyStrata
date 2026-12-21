@@ -7894,7 +7894,7 @@ def bat_arg(x) -> str:
     return '"' + s.replace('"', '\\"') + '"' if (" " in s or '"' in s) else s
 
 
-def cmake_build(src, bdir, target, defs, vcvars, bat_name):
+def cmake_build(src, bdir, target, defs, vcvars, bat_name, *, jobs=None):
     """`target`: one CMake target, or a list of them (one `--target` each: the Windows HIP engine builds `strata` and
     `strata-device` together, as tools/hip/build_windows.bat does)."""
     acquisition.require("a compile (cmake)")
@@ -7905,10 +7905,21 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
     targets = [target] if isinstance(target, str) else list(target)
+    if jobs is None:
+        n_jobs = max(2, (os.cpu_count() or 4) // 2)
+    else:
+        if isinstance(jobs, bool):
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}")
+        try:
+            n_jobs = int(jobs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}") from exc
+        if n_jobs < 1:
+            raise ValueError(f"jobs must be >= 1, got {jobs!r}")
     conf = [cmake, "-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"]), "-S", str(src), "-B", str(bdir),
             *toolkit_change_undefs(bdir, defs), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CCACHE=OFF", *cached_compiler(bdir, defs)]
     build = [cmake, "--build", str(bdir), *[x for t in targets for x in ("--target", t)],
-             "-j", str(max(2, (os.cpu_count() or 4) // 2))]
+             "-j", str(n_jobs)]
     # A failed build is tried once more: CUDA 13.0's ptxas now and then fails to parse a PTX file it just wrote, and
     # the same command then gets past it (issue #45); a second attempt only compiles what is still missing.
     if WIN:
@@ -10681,15 +10692,17 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
            "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
-NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs an NVIDIA CUDA card from Ampere (SM80) on; Qwen4 only
+NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs NVIDIA CUDA SM80+ or Apple Silicon (Metal); Qwen4 only
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
-    """Whether this card can hold the attention caches as `kv`: fp8 and nvfp4/fp4 need NVIDIA CUDA SM80+ (not HIP or Metal)."""
+    """Whether this card can hold the attention caches as `kv`: fp8 needs NVIDIA CUDA SM80+ (not HIP or Metal); nvfp4/fp4 runs on NVIDIA CUDA SM80+ and Apple Silicon (Metal), not HIP."""
     if kv not in ("fp8", "nvfp4", "fp4"):
         return True
-    if hip or sys.platform == "darwin":
+    if hip:
         return False
+    if sys.platform == "darwin":
+        return kv in ("nvfp4", "fp4")
     min_arch = FP8_KV_MIN_ARCH if kv == "fp8" else NVFP4_KV_MIN_ARCH
     try:
         return int(gpu["arch"]) >= min_arch
@@ -13331,7 +13344,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     if kv in ("nvfp4", "fp4"):
         kv_cards = [cards[i] for i in multi] if multi else [gpu]
         if not all(poly_kv_card(kv, c, hip) for c in kv_cards):
-            warn(f"--kv {kv} needs an NVIDIA CUDA card from Ampere (SM80) on; keeping fp16 attention caches")
+            warn(f"--kv {kv} needs an NVIDIA CUDA card from Ampere (SM80) on or Apple Silicon (Metal); keeping fp16 attention caches")
             kv = None
         else:
             kv = "nvfp4"
@@ -14165,7 +14178,7 @@ def main() -> int:
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
                          "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
-                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on), fp8 (Inkling 2 Mini on an NVIDIA card from "
+                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on or Apple Silicon), fp8 (Inkling 2 Mini on an NVIDIA card from "
                          "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "

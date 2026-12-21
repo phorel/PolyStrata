@@ -2,6 +2,7 @@
 // and direct-dequant dense/verify GEMM launchers for strata-poly.
 #include "moe_mpp.hpp"
 #include "hw_topo.hpp"
+#include "quantized.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/types.hpp"
 #include "launch.hpp"
@@ -23,10 +24,32 @@ std::atomic<int> g_override_mpp_verify{-1};
 std::atomic<int> g_override_moe_min{-1};
 std::atomic<int> g_override_gemm64{-1};
 std::atomic<int> g_override_moe_combine{-1};
+std::atomic<int> g_override_agg_mpp_tg{-1};
 
 bool env_flag_default0(const char* name) {
     const char* v = std::getenv(name);
     return v && std::string_view(v) == "1";
+}
+
+// STRATA_METAL_AGG_MPP_TG: unset / auto / 1 -> enabled; 0 -> disabled (for clean A/B rollback).
+bool agg_mpp_tg_enabled() noexcept {
+    const int ov = g_override_agg_mpp_tg.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_AGG_MPP_TG");
+        if (!v || !*v) return true;
+        auto eq = [&](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(v[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        return !(eq("0") || eq("off") || eq("false") || eq("no"));
+    }();
+    return on;
 }
 
 // STRATA_METAL_MOE_MPP_TG=0 puts metal_moe_mpp_run back on poly_moe_gu6/down6 (A/B); default 1
@@ -92,6 +115,23 @@ bool moe_mpp_ready() {
     static const bool ok = [] {
         std::string err;
         return gpu::metal::pipeline("poly_moe_mpp", moe_mpp_source().c_str(), "poly_moe_plan_scan", err) != nullptr;
+    }();
+    return ok;
+}
+
+bool moe_mpp_tg_exact_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = moe_mpp_source();
+            const bool gu_ok = gpu::metal::pipeline("poly_moe_mpp", src.c_str(),
+                                                    "poly_moe_gu_tg_exact_q4_K_64_32_64_4", err) != nullptr;
+            const bool dn_ok = gpu::metal::pipeline("poly_moe_mpp", src.c_str(),
+                                                    "poly_moe_down_tg_ye_exact_q4_K_64_64_64_4", err) != nullptr;
+            return gu_ok && dn_ok;
+        } catch (...) {
+            return false;
+        }
     }();
     return ok;
 }
@@ -541,19 +581,31 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     return true;
 }
 
+int moe_mpp_env_mode() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
+    return env;
+}
+
 }  // namespace
 
 bool coop_k4() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = probe_coop_k4_hw();
     return ok;
 }
 
 bool moe_mpp_enabled() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     const int ov = g_override_moe_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
+    const int env = moe_mpp_env_mode();
     if (env >= 0) return env != 0;
     return auto_moe_mpp(hw_topo(), gpu::metal::optimize()) && coop_k4();
+}
+
+bool moe_mpp_explicit() {
+    if (g_override_moe_mpp.load(std::memory_order_relaxed) >= 0) return true;
+    return moe_mpp_env_mode() >= 0;
 }
 
 OnlineBanditPick pick_moe_dq(OnlineTwoWayBandit& tuner, int gu_type, int d_type, int experts, int embd, int ff) {
@@ -564,6 +616,7 @@ OnlineBanditPick pick_moe_dq(OnlineTwoWayBandit& tuner, int gu_type, int d_type,
 }
 
 bool gemm64_enabled() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     const int ov = g_override_gemm64.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = [] {
@@ -593,19 +646,182 @@ bool mpp_verify_enabled() {
 }
 
 void set_mpp_overrides_for_test(int moe_mpp, int mpp_verify, int moe_min_rows,
-                                int gemm64, int moe_combine) {
+                                int gemm64, int moe_combine, int agg_mpp_tg) {
     g_override_moe_mpp.store(moe_mpp, std::memory_order_relaxed);
     g_override_mpp_verify.store(mpp_verify, std::memory_order_relaxed);
     g_override_moe_min.store(moe_min_rows, std::memory_order_relaxed);
     g_override_gemm64.store(gemm64, std::memory_order_relaxed);
     g_override_moe_combine.store(moe_combine, std::memory_order_relaxed);
+    g_override_agg_mpp_tg.store(agg_mpp_tg, std::memory_order_relaxed);
+}
+
+bool metal_moe_mpp_tg_subbatch_ready(int gu_type, int d_type, int n_embd, int n_ff) noexcept {
+    if (mm_backend() != MmBackend::Metal4Mpp || !gpu::metal::optimize()) return false;
+    if (!agg_mpp_tg_enabled()) return false;
+    // Static TK=64 in matmul2d requires both K dims (n_embd for gu, n_ff for down) to be multiples of 64.
+    if (n_embd <= 0 || (n_embd % 64) != 0 || n_ff <= 0 || (n_ff % 64) != 0) return false;
+    if (!mpp_k4_type_supported(gu_type) || !mpp_k4_type_supported(d_type)) return false;
+    const auto* gi = quant::type_info(gu_type);
+    const auto* di = quant::type_info(d_type);
+    if (!gi || !di || (n_embd % gi->blck) != 0 || (n_ff % di->blck) != 0) return false;
+    return moe_mpp_tg_exact_ready();
+}
+
+bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
+    if (!metal_moe_mpp_tg_subbatch_ready(p.gu_type, p.d_type, p.n_embd, p.n_ff)) return false;
+    if (!p.d_gu_ptrs || !p.d_dn_ptrs || !p.h_gu_ptrs || !p.h_dn_ptrs) return false;
+    if (!p.x_f16 || !p.hs_f16 || !p.dx_f32 || !p.d_tiles || !p.d_meta) return false;
+    if (p.m_sub <= 0 || p.m_sub > 65535 || p.sub_rows <= 0 || p.n_tiles <= 0) return false;
+
+    const char* gu_tname = mpp_type_name(p.gu_type);
+    const char* dn_tname = mpp_type_name(p.d_type);
+    if (!gu_tname || !dn_tname) return false;
+
+    std::vector<const void*> uniq_gu;
+    std::vector<const void*> uniq_dn;
+    uniq_gu.reserve(size_t(p.m_sub));
+    uniq_dn.reserve(size_t(p.m_sub));
+    uint64_t active_gu = 0;
+    uint64_t active_dn = 0;
+    for (int j = 0; j < p.m_sub; ++j) {
+        if (p.h_gu_ptrs[j]) {
+            uniq_gu.push_back(p.h_gu_ptrs[j]);
+            ++active_gu;
+        }
+        if (p.h_dn_ptrs[j]) {
+            uniq_dn.push_back(p.h_dn_ptrs[j] + p.down_off);
+            ++active_dn;
+        }
+    }
+    if (active_gu == 0 || active_dn == 0) return false;
+    std::sort(uniq_gu.begin(), uniq_gu.end());
+    uniq_gu.erase(std::unique(uniq_gu.begin(), uniq_gu.end()), uniq_gu.end());
+    std::sort(uniq_dn.begin(), uniq_dn.end());
+    uniq_dn.erase(std::unique(uniq_dn.begin(), uniq_dn.end()), uniq_dn.end());
+
+    const uint32_t gu_row = uint32_t(quant::row_bytes(p.gu_type, p.n_embd));
+    const uint32_t d_row = uint32_t(quant::row_bytes(p.d_type, p.n_ff));
+    const size_t gu_span = p.up_off + size_t(gu_row) * size_t(p.n_ff);
+    const size_t dn_w_bytes = size_t(d_row) * size_t(p.n_embd);
+
+    const size_t ptrs_b = size_t(p.m_sub) * sizeof(uint64_t);
+    const size_t x_b = size_t(p.sub_rows) * size_t(p.n_embd) * sizeof(uint16_t);
+    const size_t hs_b = size_t(p.sub_rows) * size_t(p.n_ff) * sizeof(uint16_t);
+    const size_t dx_b = size_t(p.sub_rows) * size_t(p.n_embd) * sizeof(float);
+    const size_t tiles_b = size_t(p.n_tiles) * 2ULL * sizeof(int32_t);
+    const size_t meta_b = sizeof(uint32_t);
+
+    const auto& src = moe_mpp_source();
+    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+
+    std::vector<const void*> refs;
+    std::vector<gpu::metal::Access> modes;
+    std::vector<size_t> sizes;
+    const size_t max_refs = 5u + std::max(uniq_gu.size(), uniq_dn.size());
+    refs.reserve(max_refs);
+    modes.reserve(max_refs);
+    sizes.reserve(max_refs);
+    auto add_ref = [&](const void* ptr, gpu::metal::Access mode, size_t sz) {
+        refs.push_back(ptr);
+        modes.push_back(mode);
+        sizes.push_back(sz);
+    };
+
+    // 1. poly_moe_gu_tg_exact (fused Gate + Up + SwiGLU -> hs_f16)
+    {
+        MoeMppArgs ma{};
+        ma.p[0] = p.d_gu_ptrs;
+        ma.p[1] = p.x_f16;
+        ma.p[2] = p.hs_f16;
+        ma.p[3] = p.d_tiles;
+        ma.p[4] = p.d_meta;
+        ma.p[5] = nullptr;
+        ma.up_off = uint64_t(p.up_off);
+        ma.down_off = uint64_t(p.down_off);
+        ma.gu_row = gu_row;
+        ma.d_row = d_row;
+        ma.n_embd = uint32_t(p.n_embd);
+        ma.n_ff = uint32_t(p.n_ff);
+        ma.clamp_limit = p.clamp_limit;
+
+        refs.clear();
+        modes.clear();
+        sizes.clear();
+        add_ref(ma.p[0], gpu::metal::Access::R, ptrs_b);
+        add_ref(ma.p[1], gpu::metal::Access::R, x_b);
+        add_ref(ma.p[2], gpu::metal::Access::W, hs_b);
+        add_ref(ma.p[3], gpu::metal::Access::R, tiles_b);
+        add_ref(ma.p[4], gpu::metal::Access::R, meta_b);
+        for (const void* ptr : uniq_gu) add_ref(ptr, gpu::metal::Access::R, gu_span);
+
+        if (prof) {
+            const uint64_t b = 2ULL * uint64_t(p.sub_rows) * (uint64_t(p.n_embd) + uint64_t(p.n_ff)) +
+                               active_gu * uint64_t(gu_span);
+            const uint64_t f = 4ULL * uint64_t(p.sub_rows) * uint64_t(p.n_ff) * uint64_t(p.n_embd);
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, f});
+        }
+        const std::string kname = std::string("poly_moe_gu_tg_exact_") + gu_tname + "_" +
+                                  std::to_string(kTgTM) + "_" + std::to_string(kTgGuTN) + "_" +
+                                  std::to_string(kTgTK) + "_" + std::to_string(kTgSG);
+        const uint32_t gx = (uint32_t(p.n_ff) + kTgGuTN - 1u) / kTgGuTN;
+        dispatch("poly_moe_mpp", src, kname.c_str(), ma, p.stream,
+                 {gx, uint32_t(p.n_tiles), 1u}, kTgSG * 32u,
+                 {refs.data(), refs.size(), true, nullptr, modes.data(), sizes.data()});
+    }
+
+    // 2. poly_moe_down_tg_ye_exact (coalesced hardware store -> dx_f32)
+    {
+        MoeMppArgs ma{};
+        ma.p[0] = p.d_dn_ptrs;
+        ma.p[1] = p.hs_f16;
+        ma.p[2] = p.dx_f32;
+        ma.p[3] = p.d_tiles;
+        ma.p[4] = p.d_meta;
+        ma.p[5] = nullptr;
+        ma.up_off = uint64_t(p.up_off);
+        ma.down_off = uint64_t(p.down_off);
+        ma.gu_row = gu_row;
+        ma.d_row = d_row;
+        ma.n_embd = uint32_t(p.n_embd);
+        ma.n_ff = uint32_t(p.n_ff);
+        ma.clamp_limit = p.clamp_limit;
+
+        refs.clear();
+        modes.clear();
+        sizes.clear();
+        add_ref(ma.p[0], gpu::metal::Access::R, ptrs_b);
+        add_ref(ma.p[1], gpu::metal::Access::R, hs_b);
+        add_ref(ma.p[2], gpu::metal::Access::W, dx_b);
+        add_ref(ma.p[3], gpu::metal::Access::R, tiles_b);
+        add_ref(ma.p[4], gpu::metal::Access::R, meta_b);
+        for (const void* ptr : uniq_dn) add_ref(ptr, gpu::metal::Access::R, dn_w_bytes);
+
+        if (prof) {
+            const uint64_t b = 2ULL * uint64_t(p.sub_rows) * uint64_t(p.n_ff) +
+                               4ULL * uint64_t(p.sub_rows) * uint64_t(p.n_embd) +
+                               active_dn * uint64_t(dn_w_bytes);
+            const uint64_t f = 2ULL * uint64_t(p.sub_rows) * uint64_t(p.n_embd) * uint64_t(p.n_ff);
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, b, f});
+        }
+        const std::string kname = std::string("poly_moe_down_tg_ye_exact_") + dn_tname + "_" +
+                                  std::to_string(kTgTM) + "_" + std::to_string(kTgDnTN) + "_" +
+                                  std::to_string(kTgTK) + "_" + std::to_string(kTgSG);
+        const uint32_t gx = (uint32_t(p.n_embd) + kTgDnTN - 1u) / kTgDnTN;
+        dispatch("poly_moe_mpp", src, kname.c_str(), ma, p.stream,
+                 {gx, uint32_t(p.n_tiles), 1u}, kTgSG * 32u,
+                 {refs.data(), refs.size(), true, nullptr, modes.data(), sizes.data()});
+    }
+
+    return true;
 }
 
 bool mpp_k4_type_supported(int t) noexcept { return mpp_type_name(t) != nullptr; }
 
 bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const void* x_f16,
                        const int32_t* ids, int64_t total, float* y, int64_t ld, void* stream) {
-    if (!mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready()) return false;
+    if (mm_backend() != MmBackend::Metal4Mpp || !mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() ||
+        !moe_mpp_ready())
+        return false;
     if (nr <= 0 || nc <= 0 || total <= 0 || (nc % 32) != 0) return false;
     const char* tname = mpp_type_name(type);
     if (!tname) return false;
@@ -655,6 +871,7 @@ bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const vo
 }
 
 void warm_moe_mpp_pipelines() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return;
     if (!(moe_mpp_enabled() || mpp_verify_enabled() || gemm64_enabled())) return;
     if (!coop_k4()) return;
     if ((moe_mpp_enabled() || mpp_verify_enabled()) && moe_mpp_ready()) {
@@ -696,8 +913,8 @@ void warm_moe_mpp_pipelines() {
 namespace strata::poly {
 
 bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept {
-    if (!metal_detail::moe_mpp_enabled() || !gpu::metal::optimize() || !metal_detail::coop_k4() ||
-        !metal_detail::moe_mpp_ready())
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::moe_mpp_enabled() ||
+        !gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready())
         return false;
     if (n_expert <= 0 || n_expert > 1024 || n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0)
         return false;
@@ -713,8 +930,8 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
                        const float* xn, const int32_t* ids, float* dx, void* stream,
                        const float* d_wts, float* fo, bool* combined) {
     if (combined) *combined = false;
-    if (!metal_detail::moe_mpp_enabled() || !gpu::metal::optimize() || !metal_detail::coop_k4() ||
-        !metal_detail::moe_mpp_ready())
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::moe_mpp_enabled() ||
+        !gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready())
         return false;
     const bool use_tg = metal_detail::moe_mpp_tg_enabled();
     const bool use_combine = use_tg && d_wts != nullptr && fo != nullptr && metal_detail::moe_mpp_combine_enabled();
@@ -749,7 +966,9 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
                               size_t up_off, size_t down_off, int n_expert, int n_used,
                               int n_embd, int n_ff, int n, float clamp_limit,
                               const float* xn, const int32_t* ids, float* dx, void* stream) {
-    if (!metal_detail::mpp_verify_enabled() || n < metal_detail::moe_verify_min_rows()) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::mpp_verify_enabled() ||
+        n < metal_detail::moe_verify_min_rows())
+        return false;
     if (!gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready()) return false;
     if (!table || !xn || !ids || !dx || n_used <= 0 || n_expert <= 0 || n_expert > 1024) return false;
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;

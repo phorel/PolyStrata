@@ -120,8 +120,8 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
 
 #if !defined(STRATA_GPU_METAL)
 
-// the zero-copy indexed head (qwen4.cu) is CUDA's: HIP and SYCL gather the curated rows instead
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+// zero-copy indexed head (qwen4.cu): CUDA and Wave32 HIP (SYCL gathers the curated rows instead)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
 inline bool q4_draft_head_indexed_supported(uint32_t type) {
     return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
 }

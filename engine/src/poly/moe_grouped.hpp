@@ -11,6 +11,10 @@
 
 namespace strata::poly {
 
+/// Required scratch size in bytes for `PolyMoeFusedArgs::grp_buf` to enable GPU expert dedup up to 512 slots
+/// (64 tokens x 8 experts, e.g. concurrent C4/C8 + multi-step batch MTP).
+inline constexpr size_t kPolyMoeGroupBytes = 6144;
+
 struct PolyMoeFusedArgs {
     const void* const* table = nullptr;  ///< device table of expert blob pointers [n_expert]
     const int32_t* ids = nullptr;        ///< device routing expert IDs [n_tok * n_used]
@@ -19,7 +23,8 @@ struct PolyMoeFusedArgs {
     const void* xq = nullptr;            ///< device Q8_1 input activations [n_tok, n_embd / 32]
     void* hq = nullptr;                  ///< device Q8_1 intermediate scratch [n_tok * n_used, n_ff / 32]
     float* out = nullptr;                ///< device FP32 down outputs [n_tok * n_used, n_embd]
-    void* grp_buf = nullptr;             ///< optional >= 1024 B scratch for multi-token expert dedup (rr <= 64)
+    void* grp_buf = nullptr;             ///< optional >= kPolyMoeGroupBytes scratch for multi-token expert dedup (rr <= 512)
+    size_t grp_bytes = 1024;             ///< capacity of grp_buf in bytes (must be >= kPolyMoeGroupBytes for dedup)
     const float* gate_scale = nullptr;   ///< optional per-expert gate scales [n_expert]
     const float* up_scale = nullptr;     ///< optional per-expert up scales [n_expert]
     float clamp_limit = 0.0f;            ///< SwiGLU clamp limit (+inf for unclamped)

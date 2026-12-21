@@ -250,6 +250,66 @@ class CacheFlushTests(unittest.TestCase):
         self.assertEqual(body["skipped"], 1)
         self.assertTrue(body["timed_out"])
 
+    def test_evict_ram_json_and_query_and_validation(self):
+        eng = _make_fake_engine(
+            batch=True,
+            cache_flush=True,
+            reply="FLUSHED 2 0 0 18.4 evicted=2 freed_mib=642.5\n",
+        )
+        port, _ = self._start_http(eng)
+
+        # JSON {"evict_ram": true}
+        code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 1500, "evict_ram": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            body,
+            {"status": "ok", "flushed": 2, "skipped": 0, "timed_out": False, "ms": 18.4,
+             "evicted": 2, "freed_mib": 642.5},
+        )
+        self.assertEqual(eng.proc.stdin.writes[-1], "FLUSH_CACHE timeout_ms=1500 evict_ram=1\n")
+
+        # Query ?evict_ram=1 with empty JSON body
+        code, body = self._post(port, "/v1/cache/flush?evict_ram=1", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["evicted"], 2)
+        self.assertEqual(body["freed_mib"], 642.5)
+        self.assertEqual(eng.proc.stdin.writes[-1], "FLUSH_CACHE timeout_ms=2500 evict_ram=1\n")
+
+        # Explicit false keeps legacy 5-token wire protocol and omits evict fields
+        eng_plain = _make_fake_engine(batch=False, cache_flush=True, reply="FLUSHED 1 0 0 5.0\n")
+        port_plain, _ = self._start_http(eng_plain)
+        code, body = self._post(port_plain, "/v1/cache/flush?evict_ram=0", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"status": "ok", "flushed": 1, "skipped": 0, "timed_out": False, "ms": 5.0})
+        self.assertEqual(eng_plain.proc.stdin.writes, ["FLUSH_CACHE timeout_ms=2500\n"])
+
+        # Older engine replying with 5 tokens degrades gracefully to evicted=0, freed_mib=0.0
+        code, body = self._post(port_plain, "/v1/cache/flush", {"evict_ram": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["evicted"], 0)
+        self.assertEqual(body["freed_mib"], 0.0)
+
+        # Invalid JSON type or query value -> 400
+        code, _ = self._post(port, "/v1/cache/flush", {"evict_ram": "yes"})
+        self.assertEqual(code, 400)
+        code, _ = self._post(port, "/v1/cache/flush?evict_ram=maybe", {})
+        self.assertEqual(code, 400)
+
+    def test_multi_replica_evict_ram_aggregates_evicted_and_freed_mib(self):
+        eng0 = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 1 0 0 5.0 evicted=1 freed_mib=320.2\n")
+        eng1 = _make_fake_engine(batch=True, cache_flush=True, reply="FLUSHED 2 0 0 6.0 evicted=2 freed_mib=480.3\n")
+        rep = self._make_fake_replicas([eng0, eng1])
+        port, _ = self._start_http(rep)
+
+        code, body = self._post(port, "/v1/cache/flush", {"timeout_ms": 1000, "evict_ram": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["flushed"], 3)
+        self.assertEqual(body["evicted"], 3)
+        self.assertEqual(body["freed_mib"], 800.5)
+        self.assertEqual(eng0.proc.stdin.writes, ["FLUSH_CACHE timeout_ms=1000 evict_ram=1\n"])
+        self.assertEqual(eng1.proc.stdin.writes, ["FLUSH_CACHE timeout_ms=1000 evict_ram=1\n"])
+
 
 if __name__ == "__main__":
     unittest.main()

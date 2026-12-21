@@ -9,6 +9,7 @@
 //   - Two-dispatch q4_idx_store_pool (rows > 32 - idx_block) barrier & parity regression
 
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -437,11 +438,12 @@ int test_b6_ten_boundaries() {
             std::printf("PASS %s: deferral disabled -> falls back to materialized r_\n", c.name);
         }
     }
-    // Also confirm default env opt-in flags start at 0 when unset.
+    // Confirm env flag getters match explicit env overrides or the apple10 default.
+    const bool default_on = p::metal_detail::hw_topo().is_apple10;
     const char* env_pw = std::getenv("STRATA_METAL_PARALLEL_WAVES");
     const char* env_fe = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-    const bool expect_pw = (env_pw && std::strcmp(env_pw, "1") == 0);
-    const bool expect_fe = (env_fe && std::strcmp(env_fe, "1") == 0);
+    const bool expect_pw = (env_pw && *env_pw) ? (std::strcmp(env_pw, "1") == 0) : default_on;
+    const bool expect_fe = (env_fe && *env_fe) ? (std::strcmp(env_fe, "1") == 0) : default_on;
     if (p::q4_metal_parallel_waves_enabled() != expect_pw || p::q4_metal_fused_epilogue_enabled() != expect_fe) {
         std::printf("FAIL opt-in env flag getters mismatch\n");
         ++bad;
@@ -712,10 +714,10 @@ int test_idx_store_pool_two_dispatch_barrier(g::Stream stream, std::mt19937& rng
         return 1;
     }
 
-    constexpr int kIdxRawRing = 32;
+    constexpr int kIdxRawRing = 128;
     const int idx_dim = 128;
     const int idx_block = 4;
-    const int n = 31;  // > kIdxRawRing - idx_block (28): triggers pool_only -> save_tail two-dispatch path
+    const int n = kIdxRawRing - 1;  // 127 > kIdxRawRing - idx_block (124): triggers pool_only -> save_tail two-dispatch path
     const int followup = 2;
     const int n_rot = 64;
     const int sections = 1;

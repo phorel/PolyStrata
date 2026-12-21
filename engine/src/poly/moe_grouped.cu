@@ -38,8 +38,12 @@ using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
 
 constexpr int kLdsRb = 64;  // rows per CTA in poly_down_lds_kernel
+#if defined(__HIPCC__)
+constexpr int kLdsNt = 8;   // up to 8 concurrent tokens share 1 weight pass in 64 KiB WGP LDS on gfx1151
+#else
 constexpr int kLdsNt = 4;   // entries staged in LDS per chunk (keeps register count low for full SM occupancy)
-constexpr int kMaxGroupSlots = 128;
+#endif
+constexpr int kMaxGroupSlots = 512;
 
 constexpr int VDR_Q4_K = 2;
 constexpr int VDR_Q5_K = 2;
@@ -60,29 +64,65 @@ struct PolyMoeGroups {
     int32_t n_groups;
     int32_t pad;
     int32_t grp_expert[kMaxGroupSlots];
-    uint8_t grp_start[kMaxGroupSlots + 1];
-    uint8_t ent_slot[kMaxGroupSlots];
-    uint8_t ent_tok[kMaxGroupSlots];
+    uint16_t grp_start[kMaxGroupSlots + 1];
+    uint16_t ent_slot[kMaxGroupSlots];
+    uint16_t ent_tok[kMaxGroupSlots];
 };
-static_assert(sizeof(PolyMoeGroups) <= 1024, "PolyMoeGroups must fit kMmvqIdsGroupBytes (1024 B)");
+static_assert(sizeof(PolyMoeGroups) <= kPolyMoeGroupBytes, "PolyMoeGroups must fit kPolyMoeGroupBytes");
 
 // ---- Low-level device helpers (CUDA + wave32 HIP) ----
 
 __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
+#if defined(__HIPCC__)
+    // RDNA2/3/3.5/4 natively loads 2-byte-aligned 32-bit words in one global_load_b32 instruction.
+    int v;
+    __builtin_memcpy(&v, static_cast<const uint16_t*>(x) + 2 * i32, sizeof(v));
+    return v;
+#else
     const uint16_t* x16 = static_cast<const uint16_t*>(x);
     int x32 = static_cast<int>(x16[2 * i32 + 0]);
     x32 |= static_cast<int>(x16[2 * i32 + 1]) << 16;
     return x32;
+#endif
 }
 
 __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
     return static_cast<const int*>(x)[i32];
 }
 
+__device__ __forceinline__ float moe_dpp_xor_f(float v, int offset) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    int bits = __float_as_int(v);
+    int res;
+    if (offset == 1) res = __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, false);
+    else if (offset == 2) res = __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, false);
+    else if (offset == 4) res = __builtin_amdgcn_update_dpp(bits, bits, 0x164, 0xF, 0xF, false);
+    else if (offset == 8) res = __builtin_amdgcn_update_dpp(bits, bits, 0x168, 0xF, 0xF, false);
+    else res = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xFEDCBA98u, false, false);
+    return __int_as_float(res);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, offset);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    // Materialize `v` before the reduction so LLVM does not contract a preceding single-term multiply into v_fmac_f32
+    // across the first DPP shuffle (keeps 0-ULP parity across MAX_CN specializations and with native_mmvq_ids).
+    asm("" : "+v"(v));
+    v += moe_dpp_xor_f(v, 16);
+    v += moe_dpp_xor_f(v, 8);
+    v += moe_dpp_xor_f(v, 4);
+    v += moe_dpp_xor_f(v, 2);
+    v += moe_dpp_xor_f(v, 1);
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 
 __device__ __forceinline__ int2 get_int_from_table_16(int q4, const int8_t* table) {
@@ -707,20 +747,21 @@ __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
     }
 }
 
-// ---- Kernel 0: GPU expert deduplication into contiguous group slices (rr <= 128) ----
+// ---- Kernel 0: GPU expert deduplication into contiguous group slices (n_tok > 1 && rr <= 512) ----
 
-template <int NTH>
-__global__ void __launch_bounds__(NTH)
+template <int NT>
+__global__ void __launch_bounds__(NT)
 poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups* out_) {
     pdl_trigger();
     pdl_wait();
     const int32_t* STRATA_PDL_RESTRICT ids = ids_;
     PolyMoeGroups* __restrict__ out = out_;
-    __shared__ int32_t se[NTH];
-    __shared__ uint32_t s_mask[NTH / 32];
-    __shared__ uint8_t s_grp[NTH];
-    __shared__ uint8_t s_cnt[NTH];
-    __shared__ uint8_t s_base[NTH];
+    constexpr int NW = NT / 32;
+    __shared__ int32_t se[NT];
+    __shared__ uint32_t s_mask[NW];
+    __shared__ uint16_t s_grp[NT];
+    __shared__ uint16_t s_cnt[NT];
+    __shared__ uint16_t s_base[NT];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -746,37 +787,37 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     if (lane == 0) s_mask[warp] = wm;
     __syncthreads();
 
-    const uint64_t m_lo = static_cast<uint64_t>(s_mask[0]) | (static_cast<uint64_t>(s_mask[1]) << 32);
-    const uint64_t m_hi = (NTH > 64) ? (static_cast<uint64_t>(s_mask[2]) | (static_cast<uint64_t>(s_mask[3]) << 32)) : 0ULL;
-    const int ng_lo = __popcll(m_lo);
-    const int ng = ng_lo + ((NTH > 64) ? __popcll(m_hi) : 0);
+    int ng = 0;
+#pragma unroll
+    for (int w = 0; w < NW; ++w) ng += __popc(s_mask[w]);
     if (tid == 0) out->n_groups = ng;
     if (is_lead) {
         int g = 0;
-        if (tid < 64) {
-            const uint64_t below = tid == 0 ? 0ULL : ((1ULL << tid) - 1ULL);
-            g = __popcll(m_lo & below);
-        } else {
-            const int hi_bit = tid - 64;
-            const uint64_t below = hi_bit == 0 ? 0ULL : ((1ULL << hi_bit) - 1ULL);
-            g = ng_lo + __popcll(m_hi & below);
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (w < warp) {
+                g += __popc(s_mask[w]);
+            } else if (w == warp) {
+                const uint32_t below = lane == 0 ? 0u : ((1u << lane) - 1u);
+                g += __popc(s_mask[w] & below);
+            }
         }
-        s_grp[tid] = static_cast<uint8_t>(g);
+        s_grp[tid] = static_cast<uint16_t>(g);
         int cnt = 1;
         for (int k = tid + 1; k < count; ++k) {
             if (se[k] == e) ++cnt;
         }
         out->grp_expert[g] = e;
-        s_cnt[g] = static_cast<uint8_t>(cnt);
+        s_cnt[g] = static_cast<uint16_t>(cnt);
     }
     __syncthreads();
 
     if (tid == 0) {
-        uint8_t acc = 0;
+        uint16_t acc = 0;
         for (int g = 0; g < ng; ++g) {
             out->grp_start[g] = acc;
             s_base[g] = acc;
-            acc = static_cast<uint8_t>(acc + s_cnt[g]);
+            acc = static_cast<uint16_t>(acc + s_cnt[g]);
         }
         out->grp_start[ng] = acc;
     }
@@ -785,15 +826,15 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     if (tid < count) {
         const int g = static_cast<int>(s_grp[lead]);
         const int pos = static_cast<int>(s_base[g]) + prev;
-        out->ent_slot[pos] = static_cast<uint8_t>(tid);
-        out->ent_tok[pos] = static_cast<uint8_t>(tid / n_used);
+        out->ent_slot[pos] = static_cast<uint16_t>(tid);
+        out->ent_tok[pos] = static_cast<uint16_t>(tid / n_used);
     }
 }
 
 // ---- Kernel 1: Fused Gate + Up + SwiGLU + Clamp + Q8_1 ----
 // Grid: (n_ff / 32, n_groups_cap).  Each block handles 32 gate rows and 32 up rows -> 1 Q8_1 block per entry.
 
-template <int TG, int NT = 256>
+template <int TG, int NT = 256, int MAX_CN = kLdsNt>
 __global__ void __launch_bounds__(NT)
 poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyMoeGroups* grp_,
                      size_t up_off, size_t gu_row, const block_q8_1* xq_, block_q8_1* hq_,
@@ -813,12 +854,17 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     constexpr int kWarps = NT / 32;
     constexpr int kPasses = 32 / kWarps;
     __shared__ uint32_t sgrid[grid_words<TG>()];
-    __shared__ float res[kLdsNt][64];
+    __shared__ float res[MAX_CN][64];
     extern __shared__ int sx_raw[];
 
     const int g = static_cast<int>(blockIdx.y);
     int e0, e1, expert;
-    if (grp != nullptr) {
+    if constexpr (MAX_CN == 1) {
+        if (g >= rr) return;
+        e0 = g;
+        e1 = g + 1;
+        expert = ids[g];
+    } else if (grp != nullptr) {
         if (g >= grp->n_groups) return;
         e0 = static_cast<int>(grp->grp_start[g]);
         e1 = static_cast<int>(grp->grp_start[g + 1]);
@@ -849,19 +895,32 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
         return blob + (i < 32 ? size_t(0) : up_off) + static_cast<size_t>(r0 + (i & 31)) * gu_row;
     };
 
-    for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
-        const int cn = min(kLdsNt, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += MAX_CN) {
+        const int cn = (MAX_CN == 1) ? 1 : min(MAX_CN, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
-            const int tok = grp != nullptr ? static_cast<int>(grp->ent_tok[c0 + j]) : ((c0 + j) / n_used);
+            const int tok = (MAX_CN > 1 && grp != nullptr) ? static_cast<int>(grp->ent_tok[c0 + j]) : ((c0 + j) / n_used);
             const int* src = reinterpret_cast<const int*>(xq + static_cast<size_t>(tok) * xb);
             for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
         }
         __syncthreads();
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(3);
+#endif
         for (int p = 0; p < kPasses; ++p) {
+#if defined(__HIPCC__)
+            // Split gate (waves 0..kWarps/2-1) and up (waves kWarps/2..kWarps-1) concurrently across DRAM banks.
+            const int half_w = kWarps >> 1;
+            const int is_up = warp >= half_w ? 1 : 0;
+            const int lw = warp - is_up * half_w;
+            const int i0 = is_up * 32 + p * (2 * half_w) + lw;
+            const int i1 = i0 + half_w;
+#else
             const int i0 = p * (2 * kWarps) + warp;
             const int i1 = i0 + kWarps;
+#endif
             const uint8_t* w0 = wrow(i0);
             const uint8_t* w1 = wrow(i1);
             auto pass = [&](auto ntc) {
@@ -872,6 +931,42 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     s0[j] = 0.0f;
                     s1[j] = 0.0f;
                 }
+#if defined(__HIPCC__)
+                int k = lane;
+                // 2-step K load-ahead ONLY for low-register NTC<=2; keeps VGPRs low (~64) for high WGP occupancy.
+                if constexpr (NTC <= 2 && (TG == 8 || TG == 12 || TG == 13 || TG == 14)) {
+                    for (; k + 32 < n_items; k += 64) {
+                        const int kbx0 = k / F::ipb, iqs0 = F::step * (k % F::ipb);
+                        const int k1 = k + 32;
+                        const int kbx1 = k1 / F::ipb, iqs1 = F::step * (k1 % F::ipb);
+                        const auto rw0a = Split<TG>::load(w0, kbx0, iqs0, sgrid);
+                        const auto rw1a = Split<TG>::load(w1, kbx0, iqs0, sgrid);
+                        const auto rw0b = Split<TG>::load(w0, kbx1, iqs1, sgrid);
+                        const auto rw1b = Split<TG>::load(w1, kbx1, iqs1, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xka = sx + static_cast<size_t>(j) * xb + kbx0 * (F::qk / 32);
+                            const block_q8_1* xkb = sx + static_cast<size_t>(j) * xb + kbx1 * (F::qk / 32);
+                            s0[j] += Split<TG>::apply(rw0a, xka, iqs0);
+                            s1[j] += Split<TG>::apply(rw1a, xka, iqs0);
+                            s0[j] += Split<TG>::apply(rw0b, xkb, iqs1);
+                            s1[j] += Split<TG>::apply(rw1b, xkb, iqs1);
+                        }
+                    }
+                }
+                for (; k < n_items; k += 32) {
+                    const int kbx = k / F::ipb;
+                    const int iqs = F::step * (k % F::ipb);
+                    const auto rw0 = Split<TG>::load(w0, kbx, iqs, sgrid);
+                    const auto rw1 = Split<TG>::load(w1, kbx, iqs, sgrid);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sx + static_cast<size_t>(j) * xb + kbx * (F::qk / 32);
+                        s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                        s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                    }
+                }
+#else
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb;
                     const int iqs = F::step * (k % F::ipb);
@@ -884,6 +979,7 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         s1[j] += Split<TG>::apply(rw1, xk, iqs);
                     }
                 }
+#endif
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
                     const float a = warp_sum(s0[j]);
@@ -894,13 +990,32 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (MAX_CN == 1) {
+                pass(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_CN == 4) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
             }
         }
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(0);
+#endif
 
         __syncthreads();
         if (warp < cn) {
@@ -910,8 +1025,8 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
             float amax = fabsf(xi), sum = xi;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                amax = fmaxf(amax, moe_dpp_xor_f(amax, o));
+                sum += moe_dpp_xor_f(sum, o);
             }
             const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
             const int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
@@ -926,7 +1041,7 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 // Grid: (ceil(n_embd / 64), n_groups_cap).  Stages hq (576 B at n_ff=512, n=1) once per CTA.
 // Uses 16-lane sub-warps when n_items == 16 (n_ff == 512 on IQ*/Q2_K/Q3_K/IQ4_XS) for 100% active lanes + 0-ULP parity.
 
-template <int TD, int NT = 256>
+template <int TD, int NT = 256, int MAX_CN = kLdsNt>
 __global__ void __launch_bounds__(NT)
 poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyMoeGroups* grp_,
                      size_t down_off, size_t d_row, const block_q8_1* hq_, float* out_,
@@ -947,7 +1062,12 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 
     const int g = static_cast<int>(blockIdx.y);
     int e0, e1, expert;
-    if (grp != nullptr) {
+    if constexpr (MAX_CN == 1) {
+        if (g >= rr) return;
+        e0 = g;
+        e1 = g + 1;
+        expert = ids[g];
+    } else if (grp != nullptr) {
         if (g >= grp->n_groups) return;
         e0 = static_cast<int>(grp->grp_start[g]);
         e1 = static_cast<int>(grp->grp_start[g + 1]);
@@ -973,8 +1093,8 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     // 16-lane sub-warp when n_items == 16 and n_embd % 32 == 0: 100% lane occupancy and exact 0-ULP match to warp_sum.
     const bool use_sub16 = (n_items == 16) && ((n_embd & 31) == 0);
 
-    for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
-        const int cn = min(kLdsNt, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += MAX_CN) {
+        const int cn = (MAX_CN == 1) ? 1 : min(MAX_CN, e1 - c0);
         __syncthreads();
         {
             const int* src = reinterpret_cast<const int*>(hq + static_cast<size_t>(c0) * hb);
@@ -1005,24 +1125,46 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         float v = s[j];
+#if defined(__HIPCC__)
+                        asm("" : "+v"(v));
+#endif
 #pragma unroll
-                        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        for (int o = 8; o > 0; o >>= 1) v += moe_dpp_xor_f(v, o);
                         if (t16 == 0) {
-                            const int dst = grp != nullptr ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
+                            const int dst = (MAX_CN > 1 && grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
                             out[static_cast<size_t>(dst) * n_embd + r] = v;
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                if constexpr (MAX_CN == 1) {
+                    pass16(std::integral_constant<int, 1>{});
+                } else if constexpr (MAX_CN == 4) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
                 }
             }
             continue;
         }
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(3);
+#endif
         for (int p = 0; p < kLdsRb / (2 * kWarps); ++p) {
             const int r0 = static_cast<int>(blockIdx.x) * kLdsRb + p * (2 * kWarps) + warp;
             const int r1 = r0 + kWarps;
@@ -1038,6 +1180,42 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     s0[j] = 0.0f;
                     s1[j] = 0.0f;
                 }
+#if defined(__HIPCC__)
+                int k = lane;
+                // 2-step K load-ahead only when NTC<=2 and TD has >32 items at n_ff=512 (Q6_K=128, Q8_0=32/64).
+                if constexpr (NTC <= 2 && (TD == 8 || TD == 14)) {
+                    for (; k + 32 < n_items; k += 64) {
+                        const int kbx0 = k / F::ipb, iqs0 = F::step * (k % F::ipb);
+                        const int k1 = k + 32;
+                        const int kbx1 = k1 / F::ipb, iqs1 = F::step * (k1 % F::ipb);
+                        const auto rw0a = Split<TD>::load(w0, kbx0, iqs0, sgrid);
+                        const auto rw1a = Split<TD>::load(w1, kbx0, iqs0, sgrid);
+                        const auto rw0b = Split<TD>::load(w0, kbx1, iqs1, sgrid);
+                        const auto rw1b = Split<TD>::load(w1, kbx1, iqs1, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xka = sh + static_cast<size_t>(j) * hb + kbx0 * (F::qk / 32);
+                            const block_q8_1* xkb = sh + static_cast<size_t>(j) * hb + kbx1 * (F::qk / 32);
+                            s0[j] += Split<TD>::apply(rw0a, xka, iqs0);
+                            s1[j] += Split<TD>::apply(rw1a, xka, iqs0);
+                            s0[j] += Split<TD>::apply(rw0b, xkb, iqs1);
+                            s1[j] += Split<TD>::apply(rw1b, xkb, iqs1);
+                        }
+                    }
+                }
+                for (; k < n_items; k += 32) {
+                    const int kbx = k / F::ipb;
+                    const int iqs = F::step * (k % F::ipb);
+                    const auto rw0 = Split<TD>::load(w0, kbx, iqs, sgrid);
+                    const auto rw1 = Split<TD>::load(w1, kbx, iqs, sgrid);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
+                        s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                        s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                    }
+                }
+#else
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb;
                     const int iqs = F::step * (k % F::ipb);
@@ -1050,24 +1228,44 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         s1[j] += Split<TD>::apply(rw1, xk, iqs);
                     }
                 }
+#endif
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
                     const float a = warp_sum(s0[j]);
                     const float b = warp_sum(s1[j]);
                     if (lane == 0) {
-                        const int dst = grp != nullptr ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
+                        const int dst = (MAX_CN > 1 && grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
                         out[static_cast<size_t>(dst) * n_embd + r0] = a;
                         if (two) out[static_cast<size_t>(dst) * n_embd + r1] = b;
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (MAX_CN == 1) {
+                pass(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_CN == 4) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
             }
         }
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+        __builtin_amdgcn_s_setprio(0);
+#endif
     }
 }
 
@@ -1131,7 +1329,7 @@ bool use_nt512_now(int n_embd, int n_ff) noexcept {
 #endif
 }
 
-template <int NT>
+template <int NT, int MAX_CN = kLdsNt>
 void launch_gu(int gu_type, dim3 grid, size_t sh, cudaStream_t s,
                const void* const* table, const int32_t* ids, const PolyMoeGroups* grp,
                size_t up_off, size_t gu_row, const block_q8_1* xq, block_q8_1* hq,
@@ -1139,8 +1337,8 @@ void launch_gu(int gu_type, dim3 grid, size_t sh, cudaStream_t s,
                float limit, int rr, int n_used, int n_embd, int n_ff) {
 #define POLY_GU_CASE(T)                                                                                               \
     case T:                                                                                                           \
-        launch_pdl(poly_gu_fused_kernel<T, NT>, grid, dim3(NT), sh, s, table, ids, grp, up_off, gu_row, xq, hq,       \
-                   gate_scale, up_scale, limit, rr, n_used, n_embd, n_ff);                                            \
+        launch_pdl(poly_gu_fused_kernel<T, NT, MAX_CN>, grid, dim3(NT), sh, s, table, ids, grp, up_off, gu_row, xq,   \
+                   hq, gate_scale, up_scale, limit, rr, n_used, n_embd, n_ff);                                        \
         break;
     switch (gu_type) {
         POLY_GU_CASE(8)  POLY_GU_CASE(10) POLY_GU_CASE(11) POLY_GU_CASE(12) POLY_GU_CASE(13) POLY_GU_CASE(14)
@@ -1151,15 +1349,15 @@ void launch_gu(int gu_type, dim3 grid, size_t sh, cudaStream_t s,
 #undef POLY_GU_CASE
 }
 
-template <int NT>
+template <int NT, int MAX_CN = kLdsNt>
 void launch_down(int d_type, dim3 grid, size_t sh, cudaStream_t s,
                  const void* const* table, const int32_t* ids, const PolyMoeGroups* grp,
                  size_t down_off, size_t d_row, const block_q8_1* hq, float* out,
                  int rr, int n_ff, int n_embd) {
 #define POLY_DN_CASE(T)                                                                                               \
     case T:                                                                                                           \
-        launch_pdl(poly_down_lds_kernel<T, NT>, grid, dim3(NT), sh, s, table, ids, grp, down_off, d_row, hq, out,     \
-                   rr, n_ff, n_embd);                                                                                 \
+        launch_pdl(poly_down_lds_kernel<T, NT, MAX_CN>, grid, dim3(NT), sh, s, table, ids, grp, down_off, d_row, hq,  \
+                   out, rr, n_ff, n_embd);                                                                            \
         break;
     switch (d_type) {
         POLY_DN_CASE(8)  POLY_DN_CASE(10) POLY_DN_CASE(11) POLY_DN_CASE(12) POLY_DN_CASE(13) POLY_DN_CASE(14)
@@ -1175,17 +1373,23 @@ void launch_down(int d_type, dim3 grid, size_t sh, cudaStream_t s,
 bool poly_moe_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
         return !(v != nullptr && v[0] == '0');
-#else
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-#endif
     }();
     return on;
 }
 
 bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noexcept {
     if (!fmt_ok(gu_type) || !fmt_ok(d_type)) return false;
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    // In HIP auto-mode (STRATA_POLY_MOE_FUSED unset), restrict to K-quant/Q8 types verified clean on ROCm
+    // (explicit STRATA_POLY_MOE_FUSED=1 still allows all formats).
+    static const bool explicit_on = [] {
+        const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
+        return v != nullptr && v[0] == '1';
+    }();
+    auto hip_auto_ok = [](int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14; };
+    if (!explicit_on && (!hip_auto_ok(gu_type) || !hip_auto_ok(d_type))) return false;
+#endif
     if (n_embd <= 0 || n_embd > 4096 || (n_embd % 32) != 0 || (n_embd % fmt_qk(gu_type)) != 0) return false;
     if (n_ff <= 0 || n_ff > 4096 || (n_ff % 32) != 0 || (n_ff % fmt_qk(d_type)) != 0) return false;
     return true;
@@ -1207,15 +1411,19 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
 
     const cudaStream_t s = cs(stream);
     const int fg = g_force_group_override.load(std::memory_order_relaxed);
-    const bool use_grp = (a.grp_buf != nullptr && rr <= kMaxGroupSlots) &&
+    const bool use_grp = (a.grp_buf != nullptr && a.grp_bytes >= sizeof(PolyMoeGroups) && rr <= kMaxGroupSlots) &&
                          (fg == 1 || (fg < 0 && a.n_tok > 1));
     const PolyMoeGroups* grp = nullptr;
     if (use_grp) {
         PolyMoeGroups* gbuf = static_cast<PolyMoeGroups*>(a.grp_buf);
         if (rr <= 64) {
             launch_pdl(poly_moe_group_kernel<64>, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
-        } else {
+        } else if (rr <= 128) {
             launch_pdl(poly_moe_group_kernel<128>, dim3(1), dim3(128), 0, s, a.ids, rr, a.n_used, gbuf);
+        } else if (rr <= 256) {
+            launch_pdl(poly_moe_group_kernel<256>, dim3(1), dim3(256), 0, s, a.ids, rr, a.n_used, gbuf);
+        } else {
+            launch_pdl(poly_moe_group_kernel<512>, dim3(1), dim3(512), 0, s, a.ids, rr, a.n_used, gbuf);
         }
         check_launch("poly_moe_group_kernel");
         grp = gbuf;
@@ -1224,7 +1432,7 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const size_t gu_row = fmt_row_bytes(gu_type, a.n_embd);
     const size_t d_row = fmt_row_bytes(d_type, a.n_ff);
     const size_t up_off = a.up_off ? a.up_off : static_cast<size_t>(a.n_ff) * gu_row;
-    const int chunk_nt = use_grp ? kLdsNt : 1;
+    const int chunk_nt = !use_grp ? 1 : (a.n_tok <= 4 ? 4 : kLdsNt);
     const size_t sh_gu = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_embd / 32) * sizeof(block_q8_1);
     const size_t sh_dn = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_ff / 32) * sizeof(block_q8_1);
     const dim3 grid_gu(static_cast<unsigned>(a.n_ff / 32), static_cast<unsigned>(rr));
@@ -1233,25 +1441,43 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const bool nt512 = use_nt512_now(a.n_embd, a.n_ff);
 #if !defined(__HIPCC__)
     if (nt512) {
-        launch_gu<512>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                       static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                       a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+        launch_gu<512, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                               static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                               a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
         check_launch("poly_gu_fused_kernel<512>");
-        launch_down<512>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                         static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        launch_down<512, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                 static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
         check_launch("poly_down_lds_kernel<512>");
         return true;
     }
 #else
     (void) nt512;
 #endif
-    launch_gu<256>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
-                   static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                   a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
-    check_launch("poly_gu_fused_kernel<256>");
-    launch_down<256>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                     static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
-    check_launch("poly_down_lds_kernel<256>");
+    if (chunk_nt == 1) {
+        launch_gu<256, 1>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+        check_launch("poly_gu_fused_kernel<256,1>");
+        launch_down<256, 1>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        check_launch("poly_down_lds_kernel<256,1>");
+    } else if (chunk_nt == 4) {
+        launch_gu<256, 4>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+        check_launch("poly_gu_fused_kernel<256,4>");
+        launch_down<256, 4>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        check_launch("poly_down_lds_kernel<256,4>");
+    } else {
+        launch_gu<256, kLdsNt>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                               static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                               a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+        check_launch("poly_gu_fused_kernel<256,8>");
+        launch_down<256, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                 static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        check_launch("poly_down_lds_kernel<256,8>");
+    }
     return true;
 }
 

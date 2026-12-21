@@ -7,12 +7,14 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "basinkv.hpp"
+#include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
 #include "sampler.hpp"
+#include "think_budget.hpp"
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
@@ -271,10 +273,26 @@ constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the
 
 using strata::poly::GrammarTrigger;
 using strata::poly::parse_logit_bias;
+using strata::poly::parse_think_id_list;
 using strata::poly::PolyGrammarEngine;
 using strata::poly::PolyGrammarState;
 using strata::poly::Sampler;
 using strata::poly::Sampling;
+using strata::poly::ThinkBudgetConfig;
+using strata::poly::ThinkBudgetState;
+
+int32_t sample_with_think_bias(Sampler& sampler, const float* logits, int n_vocab, const Sampling& s,
+                               const std::vector<int32_t>& history, std::mt19937_64& rng,
+                               const int32_t* grammar_mask, const ThinkBudgetState* think_budget) {
+    int32_t soft_tok = -1;
+    float soft_bias = 0.0f;
+    if (think_budget && think_budget->pending_soft_bias(soft_tok, soft_bias)) {
+        Sampling s_tmp = s;
+        s_tmp.logit_bias.emplace_back(soft_tok, soft_bias);
+        return (int32_t) sampler.pick(logits, n_vocab, s_tmp, history, rng, grammar_mask);
+    }
+    return (int32_t) sampler.pick(logits, n_vocab, s, history, rng, grammar_mask);
+}
 
 struct GenGrammarReq {
     std::string gid;
@@ -808,6 +826,8 @@ struct Session {
     strata::poly::PrefillSliceController prefill_slice{strata::poly::PrefillSliceConfig::from_env()};
     Clock::time_point last_mild_shrink_{};
     bool has_mild_shrink_ = false;
+    Clock::time_point last_empty_shrink_{};
+    bool has_empty_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
@@ -833,6 +853,18 @@ struct Session {
         }
     } conv_disk_stopper;
     strata::poly::SharedPrefixDiskWriterT<strata::core::SessionHasher> shared_prefix_writer;
+    // Declared strictly AFTER `kept` so ~Session() unregisters the host reclaim hook BEFORE `kept` is destroyed.
+    struct HostReclaimGuard {
+        Engine* eng = nullptr;
+        HostReclaimGuard(Engine& e, Conversations<Engine>& convs) : eng(&e) {
+            eng->set_host_reclaim_hook([&convs](size_t need) { return convs.evict_for_kv_growth(need); });
+        }
+        ~HostReclaimGuard() {
+            if (eng) eng->set_host_reclaim_hook({});
+        }
+        HostReclaimGuard(const HostReclaimGuard&) = delete;
+        HostReclaimGuard& operator=(const HostReclaimGuard&) = delete;
+    } host_reclaim_guard;
 
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
@@ -843,11 +875,8 @@ struct Session {
     void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
                         bool aimd_lookup, int bm_cap) {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
-        if (req_mtp_window > 0) {
-            mtp_window = std::clamp(req_mtp_window, 1, most);
-        } else {
-            mtp_window = std::min(most, (is_qwen4 && most >= 8) ? 8 : kBlockWindow);
-        }
+        mtp_window = strata::poly::Engine::resolve_mtp_window(
+            req_mtp_window, most, kBlockWindow, is_qwen4, engine.is_pre_sm80());
         leviathan = lev;
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
@@ -870,8 +899,8 @@ struct Session {
     }
 
     void sync_policy_all_cached() {
-        const int tot = engine.total_experts();
-        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
+        policy.set_all_cached(strata::poly::Engine::should_use_all_cached_policy(
+            engine.cached_experts(), engine.total_experts(), engine.is_pre_sm80()));
     }
 
     void init_grammar(const std::string& model_path, bool enable) {
@@ -919,7 +948,8 @@ struct Session {
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
-          conv_disk_stopper{conv_disk_writer} {
+          conv_disk_stopper{conv_disk_writer},
+          host_reclaim_guard(e, kept) {
         sync_policy_all_cached();
     }
 
@@ -1115,6 +1145,7 @@ struct Session {
         lk.unlock();
         if (!decision.under_pressure) {
             has_mild_shrink_ = false;
+            has_empty_shrink_ = false;
             engine.note_host_ram_ok();
             return;
         }
@@ -1126,16 +1157,21 @@ struct Session {
         if (!trim_mapped && !mapped_pressure && avail && severe) kept.clear_auto_prefixes();
         std::optional<uint64_t> after;
         size_t eng_freed = 0;
-        if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
+        const bool empty_cooldown = !force && has_empty_shrink_ && ms_since(last_empty_shrink_) < 5000.0;
+        if (!empty_cooldown && (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0)) {
             const size_t target =
                 severe ? SIZE_MAX
                        : (size_t) std::min<uint64_t>(
                              (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
             eng_freed = engine.shrink_host_ram(target);
             if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = engine.effective_host_avail_bytes();
-            if (eng_freed > 0) {
+            if (eng_freed >= (size_t(16) << 20)) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
+                has_empty_shrink_ = false;
+            } else {
+                last_empty_shrink_ = now;
+                has_empty_shrink_ = true;
             }
         }
         const bool recovered = trim_mapped && after && *after >= soft_b;
@@ -1167,6 +1203,7 @@ struct Session {
         int64_t guessed = 0, guessed_right = 0;
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
+        bool ephemeral_refused = false;
     };
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
@@ -1182,13 +1219,29 @@ struct Session {
                     const std::function<void()>* on_flush = nullptr,
                     const std::function<void()>* on_cache_change = nullptr,
                     const std::vector<int64_t>* extra_marks = nullptr,
-                    PolyGrammarState* grammar = nullptr) {
+                    PolyGrammarState* grammar = nullptr,
+                    bool ephemeral = false,
+                    ThinkBudgetState* think_budget = nullptr) {
         Result r;
+        Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids, prefill_only);
+        r.resume = kept.resume(ids, prefill_only, ephemeral);
+        if (r.resume < 0) {
+            r.ephemeral_refused = true;
+            r.finish = "ephemeral_would_evict";
+            return r;
+        }
+        if (prefill_only && ephemeral && r.resume == n) {
+            asked += n;
+            reused += r.resume;
+            on_progress(r.resume, n, 0.0, true);
+            r.prompt_ms = ms_since(t0);
+            r.finish = "stop";
+            return r;
+        }
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -1199,9 +1252,13 @@ struct Session {
             std::fflush(stdout);
         }
         if (const size_t freed = engine.trim_kv(n)) {
-            maybe_shrink_host_ram(false);
+            if (!ephemeral) maybe_shrink_host_ram(false);
             const int had = engine.cached_experts();
+#if defined(STRATA_GPU_METAL)
+            engine.mind_vram(/*allow_grow=*/false);
+#else
             engine.mind_vram();
+#endif
             sync_policy_all_cached();
             if (on_cache_change && *on_cache_change) (*on_cache_change)();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
@@ -1297,11 +1354,21 @@ struct Session {
             kept.read(ids.data() + i, m);
             i += m;
             r.read += m;
+            // Engine::read()'s eval(..., false) fast path returns asynchronously after CPU command
+            // encoding. Under --batch (`between`), synchronize before progress/tracing and before
+            // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
+            // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
+            // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
+            if (between && i < n - 1) engine.sync_stream("prefill_piece");
             if (ms_since(shown) >= 500.0 || last) {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
             }
-            maybe_shrink_host_ram(false);
+            if (!ephemeral) maybe_shrink_host_ram(false);
+            if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
+                sync_policy_all_cached();
+                if (on_cache_change && *on_cache_change) (*on_cache_change)();
+            }
             if (between && i < n - 1 && !(*between)(i)) {
                 r.gave_way = i;
                 r.finish = "cancel";
@@ -1380,21 +1447,30 @@ struct Session {
             int32_t tok = 0;
             if (follow && r.produced < (int64_t) follow->size()) {
                 tok = (*follow)[(size_t) r.produced];
+            } else if (think_budget && think_budget->next_forced_token(tok)) {
+                // In-place hard thinking budget injection: skip sampling, preserve grammar & KV.
             } else {
                 const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
-                tok = (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng, gmask);
+                tok = sample_with_think_bias(sampler, logits, engine.n_vocab(), s, history, rng, gmask, think_budget);
             }
             if (grammar) grammar->accept(tok);
+            if (think_budget) think_budget->observe(tok);
             return tok;
         };
         const auto pick_picked_eval = [&]() -> int32_t {
             const int32_t g = engine.picked(0);
-            if (!grammar || grammar->try_accept_greedy(g)) return g;
+            if (!grammar || grammar->try_accept_greedy(g)) {
+                if (think_budget) think_budget->observe(g);
+                return g;
+            }
             return pick(engine.logits_picked());
         };
         const auto pick_picked_row = [&](int row, bool& overridden) -> int32_t {
             const int32_t g = engine.picked(row);
-            if (!grammar || grammar->try_accept_greedy(g)) return g;
+            if (!grammar || grammar->try_accept_greedy(g)) {
+                if (think_budget) think_budget->observe(g);
+                return g;
+            }
             overridden = true;
             return pick(engine.logits_of_picked(row));
         };
@@ -1423,8 +1499,8 @@ struct Session {
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
         // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
+                                (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -1498,15 +1574,30 @@ struct Session {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
+                // Native thinking budget gate: disable GPU argmax while soft bias or hard injection is active,
+                // and cap speculative windows so drafts never overshoot the soft/hard boundary.
+                const bool step_card_picks = card_picks && !(think_budget && think_budget->needs_host_sampling());
+                const int tb_max_win = think_budget ? think_budget->max_spec_window(INT_MAX) : INT_MAX;
+                if (tb_max_win <= 1) {
+                    prefetched_draft = false;
+                    engine.clear_fused_draft();
+                    strata::poly::dflash2_draw_context().clear();
+                    if (step_card_picks) engine.eval_picks(grammar != nullptr);
+                    engine.eval(&t, 1, true);
+                    kept.read(&t, 1);
+                    t = step_card_picks ? pick_picked_eval() : pick(engine.logits());
+                    continue;
+                }
+                const int step_most = std::min(most, tb_max_win);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const int64_t draft_pos = engine.pos();
                 // Opt-in STRATA_POLY_LOOKUP_AIMD=1: adaptive burst lookup verification up to min(64, max_burst_window())
                 // on 100% exact lookup streaks; byte-identical default path when lookup_aimd == false.
-                if (lookup_aimd && look && aimd_win > most && engine.can_burst_window()) {
+                if (lookup_aimd && look && aimd_win > most && tb_max_win > most && engine.can_burst_window()) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
                     const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                    const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room});
+                    const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room, (int64_t) tb_max_win});
                     if (burst_want > most) {
                         const int b_off_raw = repeats.propose(burst_want - 1, w + 1);
                         const int b_off = (grammar && grammar->active() && b_off_raw > 0)
@@ -1523,7 +1614,7 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
-                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                            engine.burst_window(w, bt, step_card_picks, [&](int off, int m) -> bool {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
@@ -1536,6 +1627,7 @@ struct Session {
                                                 tok_out, grammar ? grammar->next_bitmask() : nullptr);
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
+                                            if (think_budget) think_budget->observe(next_t);
                                             if (acc) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1544,7 +1636,7 @@ struct Session {
                                                 return false;
                                             }
                                         } else {
-                                            next_t = card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
+                                            next_t = step_card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
                                             if (next_t == w[idx + 1]) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1554,7 +1646,7 @@ struct Session {
                                             }
                                         }
                                     } else {
-                                        next_t = card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
+                                        next_t = step_card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
                                     }
                                 }
                                 return true;
@@ -1574,15 +1666,15 @@ struct Session {
                         }
                     }
                 }
-                const bool room = draft_pos + most <= engine.max_context();
-                int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                const bool room = draft_pos + step_most <= engine.max_context();
+                int offered = look && room ? repeats.propose(step_most - 1, w + 1) : 0;
                 int match = repeats.last_match();
                 int sam_k = 0;
                 int sam_match = 0;
                 int sam2_k = 0;
                 int sam2_match = 0;
-                if (omni_tree_on && most > 1 && room) {
-                    const int max_sam = std::max(most - 1, aimd_cap - 1);
+                if (omni_tree_on && step_most > 1 && room) {
+                    const int max_sam = std::max(step_most - 1, std::min(aimd_cap, tb_max_win) - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
                     // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
                     // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10)
@@ -1593,16 +1685,20 @@ struct Session {
                     const bool instant_sam15 = s.temperature <= 0.0f && sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15;
                     const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
                     if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
-                        eff_burst_win > most && engine.can_burst_window()) {
+                        eff_burst_win > most && tb_max_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                        const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
-                        // Quantize RO-verify burst size to {12, 15} (matching Tier 3) so CUDA Graph capture never thrashes
-                        // across 9/10/11/13/14; shorter matches run inside the already-captured most=8 graph.
+                        const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room, (int64_t) tb_max_win});
+                        // Quantize RO-verify burst size to tile-aligned buckets ({12, 15, 31, 63} on Metal wide-M RO,
+                        // {12, 15} otherwise) so graph capture never thrashes across intermediate lengths.
                         const int allowed = grammar && grammar->active()
                                                 ? 1 + grammar->prune_drafts(sam_buf.data(), burst_want - 1)
                                                 : burst_want;
+#if defined(STRATA_GPU_METAL)
+                        const int bt = allowed >= 63 ? 63 : (allowed >= 31 ? 31 : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0)));
+#else
                         const int bt = allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0);
+#endif
                         if (bt > most) {
                             w[0] = t;
                             std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);
@@ -1613,7 +1709,7 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
-                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                            engine.burst_window(w, bt, step_card_picks, [&](int off, int m) -> bool {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
@@ -1626,6 +1722,7 @@ struct Session {
                                                 tok_out, grammar ? grammar->next_bitmask() : nullptr);
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
+                                            if (think_budget) think_budget->observe(next_t);
                                             if (acc) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1634,7 +1731,7 @@ struct Session {
                                                 return false;
                                             }
                                         } else {
-                                            next_t = card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
+                                            next_t = step_card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
                                             if (next_t == w[idx + 1]) {
                                                 more = show(next_t);
                                                 if (!more) return false;
@@ -1644,7 +1741,7 @@ struct Session {
                                             }
                                         }
                                     } else {
-                                        next_t = card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
+                                        next_t = step_card_picks ? pick_picked_row(j, burst_override) : pick(engine.logits_of(j));
                                     }
                                 }
                                 return true;
@@ -1673,23 +1770,25 @@ struct Session {
                     const int sam_min_override = engine.drafts() ? 8 : 6;
                     if (sam_k > 0 && (look > 0 || sam_match >= sam_min_override) &&
                         (sam_match > match || (sam_match == match && sam_k > offered))) {
-                        const int take_k = std::min(sam_k, most - 1);
+                        const int take_k = std::min(sam_k, step_most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;
                         match = sam_match;
                     }
                 }
-                const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
-                const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
+                const int repeat_widest = match >= kCopyMatch ? step_most : std::min(step_most, kBlockWindow);
+                const int widest = match >= kCopyMatch ? step_most : std::min(step_most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const int64_t round_swaps0 = engine.stats().swapped_experts;
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
                 const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
                                              prefetched_pos == draft_pos && engine.fused_draft_ready();
@@ -1702,7 +1801,7 @@ struct Session {
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
                 if (ask) {
-                    const int max_d = std::min(wide.active() ? std::min(most, wide.cap()) : most, block_window) - 1;
+                    const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     int n_d = 0;
                     if (engine.guesses_at_once()) {
                         auto& dctx = strata::poly::dflash2_draw_context();
@@ -1799,7 +1898,7 @@ struct Session {
                     }
                     use = policy.choose(1 + n_d, k, match);
                     if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
-                        !(grammar && grammar->active())) {
+                        !(grammar && grammar->active()) && tb_max_win >= most) {
                         const strata::poly::PolyTreeSpec* bt = engine.block_tree();
                         if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
                             bt->n - 1 <= engine.block_drafts() && !use.lookup) {
@@ -1898,9 +1997,9 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
+                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && step_most > 1 && !use_leviathan &&
                         s.temperature <= 0.0f && !use.lookup && !(grammar && grammar->active()) && active_tree == nullptr &&
-                        sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
+                        sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2 && tb_max_win >= most) {
                         const int n_neu = use.t - 1;
                         int div = 0;
                         while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
@@ -1968,6 +2067,10 @@ struct Session {
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
+                if (use.t > tb_max_win) {
+                    active_tree = nullptr;
+                    use.t = std::max(1, tb_max_win);
+                }
                 if (use.t > 1) {
                     w[0] = t;
                     if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
@@ -1977,10 +2080,10 @@ struct Session {
                 }
                 if (use.t == 1) {
                     engine.clear_fused_draft();
-                    if (card_picks) engine.eval_picks(grammar != nullptr);
+                    if (step_card_picks) engine.eval_picks(grammar != nullptr);
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
-                    t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                    t = step_card_picks ? pick_picked_eval() : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     if (lookup_aimd) aimd_win = most;
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
@@ -1991,11 +2094,11 @@ struct Session {
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
                 if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
-                    s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
-                    engine.max_burst_window() >= 15) {
+                    s.temperature <= 0.0f && step_card_picks && tb_max_win > most && use.t == most && most >= 8 &&
+                    engine.can_burst_window() && engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
                     const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                    const int ext_cap = (int) std::min<int64_t>({15, ctx_room, tok_room});
+                    const int ext_cap = (int) std::min<int64_t>({15, ctx_room, tok_room, (int64_t) tb_max_win});
                     if (ext_cap > most) {
                         const int n_blk1 = use.t - 1;
                         int ext_total = n_blk1;
@@ -2090,7 +2193,7 @@ struct Session {
                             bool more = true;
                             int32_t next_t = t;
                             bool burst_override = false;
-                            engine.burst_window(w, bt, card_picks, [&](int off, int m) -> bool {
+                            engine.burst_window(w, bt, step_card_picks, [&](int off, int m) -> bool {
                                 for (int j = 0; j < m; ++j) {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
@@ -2143,10 +2246,11 @@ struct Session {
                         }
                     }
                 }
-                if (card_picks) {
+                if (step_card_picks) {
                     engine.eval_picks(grammar != nullptr);
                     const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
-                    if (can_fuse_grammar && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
+                    const bool can_fuse_tb = !(think_budget && think_budget->restricts_speculation(use.t + 1));
+                    if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
@@ -2175,15 +2279,15 @@ struct Session {
                                      use.t + 1, use.t);
                         if (use.t == 1) {
                             engine.clear_fused_draft();
-                            if (card_picks) engine.eval_picks(grammar != nullptr);
+                            if (step_card_picks) engine.eval_picks(grammar != nullptr);
                             engine.eval(&t, 1, true);
                             kept.read(&t, 1);
-                            t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                            t = step_card_picks ? pick_picked_eval() : pick(engine.logits());
                             policy.observe(false, 1, 0, 0, count(1, 1));
                             fell_back_to_eval = true;
                             break;
                         }
-                        if (card_picks) engine.eval_picks(grammar != nullptr);
+                        if (step_card_picks) engine.eval_picks(grammar != nullptr);
                     }
                 }
                 if (fell_back_to_eval) continue;
@@ -2209,6 +2313,7 @@ struct Session {
                                                                   q_ids, q_p, q_n, tok_out, gmask);
                         t = tok_out;
                         if (grammar) grammar->accept(t);
+                        if (think_budget) think_budget->observe(t);
                         if (acc) {
                             more = show(t, /*flush=*/false);
                             if (!more) {
@@ -2230,7 +2335,7 @@ struct Session {
                     int32_t acc_toks[8] = {};
                     acc_toks[0] = w[0];
                     bool any_override = false;
-                    t = card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
+                    t = step_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
                     while (more) {
                         int matched = -1;
                         for (int b = cur + 1; b < use.t; ++b) {
@@ -2246,16 +2351,16 @@ struct Session {
                         acc_toks[n_acc] = w[matched];
                         ++n_acc;
                         cur = matched;
-                        t = card_picks ? pick_picked_row(cur, any_override) : pick(engine.logits_of(cur));
+                        t = step_card_picks ? pick_picked_row(cur, any_override) : pick(engine.logits_of(cur));
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
                     kept.read(acc_toks, n_acc);
                 } else {
                     bool any_override = false;
-                    t = card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
+                    t = step_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                        t = card_picks ? pick_picked_row(++right, any_override) : pick(engine.logits_of(++right));
+                        t = step_card_picks ? pick_picked_row(++right, any_override) : pick(engine.logits_of(++right));
                     engine.keep(right + 1);
                     if (any_override) engine.clear_fused_draft();
                     kept.read(w, right + 1);
@@ -2276,8 +2381,10 @@ struct Session {
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
+                const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
                 policy.observe(use.lookup, use.t, right, match,
-                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready()));
+                               guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
+                                           win_warmup));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;
@@ -2368,16 +2475,17 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
-               GenGrammarReq& gram,
-               const std::vector<int32_t>* bin_ids = nullptr) {
+               bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
+               GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, const std::vector<int32_t>* bin_ids = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
+    ephemeral = false;
     img_keys.clear();
     extra_marks.clear();
     s.logit_bias.clear();
     gram = GenGrammarReq{};
+    think_cfg = ThinkBudgetConfig{};
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -2416,6 +2524,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!extra_marks.empty() || !parse_extra_marks(v, extra_marks)) return false;
         }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
+        else if (key == "ephemeral") ephemeral = std::atoi(v) != 0;
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
@@ -2437,9 +2546,52 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             const long long rv = std::strtoll(v, &end, 10);
             if (errno == ERANGE || end == v || *end != '\0' || rv < 0) return false;
             gram.replay_tokens = rv;
+        } else if (key == "think_budget") {
+            errno = 0;
+            char* end = nullptr;
+            const long long bv = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || bv < INT_MIN || bv > INT_MAX) return false;
+            think_cfg.budget = (int) bv;
+        } else if (key == "think_end_ids") {
+            if (!parse_think_id_list(v, think_cfg.end_ids)) return false;
+        } else if (key == "think_inject_ids") {
+            if (!parse_think_id_list(v, think_cfg.inject_ids)) return false;
+        } else if (key == "think_open_ids") {
+            if (!parse_think_id_list(v, think_cfg.open_ids)) return false;
+        } else if (key == "think_initially_open") {
+            if (!parse_bool_flag(v, think_cfg.initially_open)) return false;
+        } else if (key == "think_soft_ratio") {
+            char* end = nullptr;
+            const float sr = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(sr)) return false;
+            think_cfg.soft_ratio = std::clamp(sr, 0.0f, 1.0f);
+        } else if (key == "think_soft_bias") {
+            char* end = nullptr;
+            const float sb = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(sb)) return false;
+            think_cfg.soft_bias = std::clamp(sb, 0.0f, 100.0f);
+        } else if (key == "think_elapsed") {
+            errno = 0;
+            char* end = nullptr;
+            const long long ev = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || ev < 0 || ev > INT_MAX) return false;
+            think_cfg.initial_think_tokens = (int) ev;
+        } else if (key == "think_end_match") {
+            errno = 0;
+            char* end = nullptr;
+            const long long em = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || em < 0 || em > INT_MAX) return false;
+            think_cfg.initial_end_match = (int) em;
+        } else if (key == "think_open_match") {
+            errno = 0;
+            char* end = nullptr;
+            const long long om = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || om < 0 || om > INT_MAX) return false;
+            think_cfg.initial_open_match = (int) om;
         }
         // other keys belong to the other engine and are skipped
     }
+    if (ephemeral && !prefill_only) return false;
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
     pictures.clear();
     if (bin_ids && !bin_ids->empty()) {
@@ -2482,6 +2634,10 @@ struct Slot {
     int64_t origin_prompt = -1;     // pre-batch prompt boundary when copied from seq 0
     bool incomplete_prefill = false; // true when yielded mid-prefill before completion
     std::unique_ptr<PolyGrammarState> grammar;
+    std::unique_ptr<ThinkBudgetState> think_budget;
+    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts> df2_draft{};
+    std::array<float, strata::poly::DFlash2Drafter::kMaxDrafts> df2_prob{};
+    int df2_draft_n = 0;
     Clock::time_point t0;
     int64_t prompt_tokens = 0, reused = 0, prompt_read = 0;
     double prompt_ms = 0.0;
@@ -2931,13 +3087,14 @@ struct PrefixFileHeader {
     uint64_t binds = 0;
     Conversations<Engine>::Saved saved{};
     std::vector<int32_t> tokens;
+    std::vector<int64_t> mark_positions;
     uint64_t file_size = 0;
     bool foreign_binds = false;
     bool header_valid = false;
 };
 
 bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds, const Engine& engine, bool read_tokens,
-                         PrefixFileHeader& out) {
+                         PrefixFileHeader& out, bool read_marks = false) {
     namespace fs = std::filesystem;
     out = PrefixFileHeader{};
     std::error_code ec;
@@ -2978,6 +3135,8 @@ bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds,
         for (int32_t t : out.tokens)
             if (t < 0 || t >= n_vocab) return false;
     }
+    if (read_marks && (!read_tokens || !strata::poly::read_disk_prefix_marks(
+                           in, h.marks, h.tokens, h.state_bytes, out.mark_positions))) return false;
     out.header_valid = true;
     return true;
 }
@@ -3267,13 +3426,14 @@ void load_shared_prefix_dir(Session& ss) {
         std::vector<int32_t> tokens;
         std::string path;
         size_t approx_bytes = 0;
+        std::vector<int64_t> mark_positions;
     };
     std::vector<Candidate> keep;
     keep.reserve((size_t) ss.flags.o.auto_prefix_slots);
     for (const FileItem& item : bins) {
         if (keep.size() >= (size_t) ss.flags.o.auto_prefix_slots) break;
         PrefixFileHeader hdr;
-        if (!inspect_prefix_file(item.path, binds, ss.engine, true, hdr)) {
+        if (!inspect_prefix_file(item.path, binds, ss.engine, true, hdr, /*read_marks=*/true)) {
             if (hdr.foreign_binds) continue;   // another model/version: leave untouched
             std::fprintf(stderr, "strata-poly: shared prefix cache: ignoring corrupt file %s\n",
                          path_utf8(item.path).c_str());
@@ -3283,13 +3443,14 @@ void load_shared_prefix_dir(Session& ss) {
         const size_t approx = (size_t) hdr.saved.marks * ss.engine.state_bytes() +
                               (size_t) hdr.saved.tokens * ss.engine.row_bytes();
         if (approx > budget) continue;
-        keep.push_back({std::move(hdr.tokens), path_utf8(item.path), approx});
+        keep.push_back({std::move(hdr.tokens), path_utf8(item.path), approx, std::move(hdr.mark_positions)});
     }
     // Register oldest-of-top-N first -> newest last so newest gets the highest LRU stamp.
     int indexed = 0;
     for (auto it = keep.rbegin(); it != keep.rend(); ++it) {
         const uint64_t key = prefix_file_key(binds, it->tokens.data(), (int64_t) it->tokens.size());
-        if (ss.kept.register_disk_auto_prefix(std::move(it->tokens), std::move(it->path), it->approx_bytes)) {
+        if (ss.kept.register_disk_auto_prefix(std::move(it->tokens), std::move(it->path), it->approx_bytes,
+                                             std::move(it->mark_positions))) {
             ss.shared_prefix_writer.mark_existing(binds, key);
             ++indexed;
         }
@@ -3471,11 +3632,11 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
-                (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
+                (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
@@ -3488,6 +3649,9 @@ int serve(Session& ss) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
                     ss.conv_cache_disk_mib);
+    }
+    if (const std::string gpu_pci = engine.gpu_pci_bus_ids(); !gpu_pci.empty()) {
+        std::printf(" gpu_pci=%s", gpu_pci.c_str());
     }
     std::printf("\n");
     std::printf("READY %d stop\n", engine.max_context());
@@ -3522,7 +3686,7 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         std::printf("CSTAT expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                     "vram_free_mib=%lld vram_used_mib=%lld\n",
-                    cur_exp, tot, (tot > 0 && cur_exp >= tot) ? 1 : 0, cur_mib,
+                    cur_exp, tot, (tot == 0 || cur_exp >= tot) ? 1 : 0, cur_mib,
                     (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib());
         std::fflush(stdout);
     };
@@ -3703,19 +3867,25 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
-        // every slot greedy with no penalty or logit_bias: the card picks, Sampler::pick()'s most_likely() to the token;
-        // slots with grammar optimistically try_accept_greedy(picked) and fall back to on-demand logits on miss.
+        // every slot greedy with no penalty, logit_bias, or active soft/hard think budget: the card picks,
+        // Sampler::pick()'s most_likely() to the token; slots with grammar optimistically try_accept_greedy(picked)
+        // and fall back to on-demand logits on miss.
         const bool any_grammar =
             std::any_of(which.begin(), which.end(), [&](size_t b) { return slots[b].grammar != nullptr; });
+        const bool any_think_host = std::any_of(which.begin(), which.end(), [&](size_t b) {
+            return slots[b].think_budget && slots[b].think_budget->needs_host_sampling();
+        });
         const bool on_card =
+            !any_think_host &&
             std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
         // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
         // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
         // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
-        if (which.size() == 1 && !seq0_busy && engine.hybrid_df2_active() && engine.max_window() > 1 &&
-            !lines.has_waiting()) {
+        if (which.size() == 1 && !seq0_busy && (engine.hybrid_df2_active() || engine.batch_df2_active()) &&
+            engine.max_window() > 1 && !lines.has_waiting()) {
             const size_t b = which[0];
             Slot& sl = slots[b];
+            sl.df2_draft_n = 0;
             const int seq = (int) b + 1;
             const int most = std::min(engine.max_window(), (int) strata::spec::DraftPolicy::kMaxT);
             if (!sl.stop && (sl.max_new - sl.produced) >= 2 &&
@@ -3750,40 +3920,64 @@ int serve(Session& ss) {
                     if (fin) {
                         sl.active = false;
                         sl.grammar.reset();
+                        sl.think_budget.reset();
                     }
                     return fin == nullptr;
                 };
                 auto pick_eval = [&]() -> int32_t {
+                    int32_t forced = -1;
+                    if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
+                        if (sl.grammar) sl.grammar->accept(forced);
+                        sl.think_budget->observe(forced);
+                        return forced;
+                    }
                     if (on_card) {
                         const int32_t g = engine.picked(0);
-                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) {
+                            if (sl.think_budget) sl.think_budget->observe(g);
+                            return g;
+                        }
                         const int32_t* gmask = sl.grammar->next_bitmask();
                         const int32_t tok =
                             (int32_t) sp.pick(engine.logits_picked(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
                         sl.grammar->accept(tok);
+                        if (sl.think_budget) sl.think_budget->observe(tok);
                         return tok;
                     }
                     const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                    const int32_t tok =
-                        (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                    const int32_t tok = sample_with_think_bias(sp, engine.logits(), engine.n_vocab(), sl.s, sl.held,
+                                                               sl.rng, gmask, sl.think_budget.get());
                     if (sl.grammar) sl.grammar->accept(tok);
+                    if (sl.think_budget) sl.think_budget->observe(tok);
                     return tok;
                 };
                 auto pick_row = [&](int row, bool& overridden) -> int32_t {
+                    int32_t forced = -1;
+                    if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
+                        overridden = true;
+                        if (sl.grammar) sl.grammar->accept(forced);
+                        sl.think_budget->observe(forced);
+                        return forced;
+                    }
                     if (on_card) {
                         const int32_t g = engine.picked(row);
-                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) {
+                            if (sl.think_budget) sl.think_budget->observe(g);
+                            return g;
+                        }
                         overridden = true;
                         const int32_t* gmask = sl.grammar->next_bitmask();
                         const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(), sl.s,
                                                               sl.held, sl.rng, gmask);
                         sl.grammar->accept(tok);
+                        if (sl.think_budget) sl.think_budget->observe(tok);
                         return tok;
                     }
                     const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                    const int32_t tok =
-                        (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                    const int32_t tok = sample_with_think_bias(sp, engine.logits_of(row), engine.n_vocab(), sl.s,
+                                                               sl.held, sl.rng, gmask, sl.think_budget.get());
                     if (sl.grammar) sl.grammar->accept(tok);
+                    if (sl.think_budget) sl.think_budget->observe(tok);
                     return tok;
                 };
 
@@ -3811,9 +4005,13 @@ int serve(Session& ss) {
                     int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
                     float dp[strata::spec::DraftPolicy::kMaxT];
                     const bool use_dcut = Guesses::dcut_enabled();
-                    const bool ask = solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
+                    const int64_t solo_swaps0 = engine.stats().swapped_experts;
+                    const bool tb_allows_spec = !sl.think_budget || sl.think_budget->max_spec_window(2) >= 2;
+                    const bool ask = tb_allows_spec &&
+                                     solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
                     const auto count = [&](int in, int n, bool fused = false) {
-                        return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                        const bool warmup = engine.stats().swapped_experts > solo_swaps0;
+                        return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                     };
                     const bool have_prefetched = solo_df2.prefetched && solo_df2.prefetched_anchor == sl.next &&
                                                  solo_df2.prefetched_pos == engine.pos() && engine.fused_draft_ready();
@@ -3872,7 +4070,8 @@ int serve(Session& ss) {
                     }
                     const int max_t = (int) std::min<int64_t>(
                         {(int64_t) use.t, sl.max_new - sl.produced,
-                         (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1});
+                         (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1,
+                         (int64_t) (sl.think_budget ? sl.think_budget->max_spec_window(use.t) : use.t)});
                     use.t = std::max(1, max_t);
                     if (sl.grammar && sl.grammar->active() && use.t > 1) {
                         use.t = 1 + sl.grammar->prune_drafts(d, use.t - 1);
@@ -3886,7 +4085,7 @@ int serve(Session& ss) {
                         const int32_t t = pick_eval();
                         emit_tok(t);
                         sl.next = t;
-                        solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
+                        if (tb_allows_spec) solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
                         if (ss.trace_events) {
                             ++df2_dec_tokens;
                             ++df2_dec_steps;
@@ -3903,7 +4102,9 @@ int serve(Session& ss) {
                     if (on_card) {
                         engine.eval_picks(sl.grammar != nullptr);
                         const bool can_fuse_grammar = !sl.grammar || sl.grammar->can_fuse_window(w, use.t);
-                        if (can_fuse_grammar && engine.can_fuse_draft() &&
+                        const bool can_fuse_tb =
+                            !sl.think_budget || !sl.think_budget->restricts_speculation(use.t + 1);
+                        if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() &&
                             engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                             sl.produced + use.t < sl.max_new) {
                             engine.fuse_draft_next();
@@ -3980,6 +4181,7 @@ int serve(Session& ss) {
                     emit_bdone(b, sl, "length");
                     sl.active = false;
                     sl.grammar.reset();
+                    sl.think_budget.reset();
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
                     maybe_emit_cache();
@@ -4001,6 +4203,662 @@ int serve(Session& ss) {
             bdec_t0 = Clock::now();
             bdec_st0 = engine.stats();
         }
+#if defined(STRATA_GPU_METAL)
+        // Multi-slot batched DFlash2 concurrent speculation (Metal): draft k tokens per active slot in one
+        // batched drafter pass, verify all slots in one step_multi() pass (RO-GDN + grouped 256-expert MoE +
+        // batched sparse QSA), and commit accepted runs via keep_step_multi() with 100% T=0 bit-exact parity.
+        if (which.size() >= 2 && which.size() <= (size_t) strata::poly::DFlash2Drafter::kMaxBatchSlots &&
+            engine.batch_df2_active()) {
+            const int c = (int) which.size();
+            static const int env_batch_df2_k = [] {
+                const char* v = std::getenv("STRATA_METAL_BATCH_DF2_K");
+                return (v && *v) ? std::atoi(v) : -1;
+            }();
+            const int max_row_k = std::max(0, (engine.step_rows_alone() / c) - 1);
+            const int max_blk_k = std::max(0, engine.draft_block_cap() - 1);
+            // Prefer native 1-layer --batch-mtp when active (keeps R <= 8 single-pass dense & LM head);
+            // fall back to multi-slot DFlash2 (R <= 16 ladder) when native MTP is absent/off or explicitly forced.
+            const int default_k = guessing ? 0 : ((c == 2) ? 3 : (c <= 5) ? 2 : 1);
+            const int k_want = env_batch_df2_k >= 0 ? env_batch_df2_k : default_k;
+            const int k_batch = std::min({k_want, max_row_k, max_blk_k, strata::poly::DFlash2Drafter::kMaxDrafts});
+            if (k_batch >= 1) {
+                constexpr int kStride = strata::poly::DFlash2Drafter::kMaxDrafts;
+                std::vector<int> multi_n_drafts(which.size(), 0);
+                std::vector<int32_t> multi_drafts(which.size() * (size_t) kStride, 0);
+                std::vector<int> d_seqs;
+                std::vector<int32_t> d_feed;
+                std::vector<size_t> d_idx;
+                int max_req_k = 0;
+                for (size_t i = 0; i < which.size(); ++i) {
+                    const Slot& sl = slots[which[i]];
+                    if (sl.stop) continue;
+                    const int64_t rem_new = sl.max_new - sl.produced - 1;
+                    const int64_t rem_ctx = (int64_t) engine.max_context() - (int64_t) sl.held.size() - 2;
+                    const int64_t rem_tb = sl.think_budget ? (int64_t) (sl.think_budget->max_spec_window(k_batch + 1) - 1) : (int64_t) k_batch;
+                    const int sk = (int) std::min<int64_t>({(int64_t) k_batch, rem_new, rem_ctx, rem_tb});
+                    if (sk >= 1) {
+                        multi_n_drafts[i] = sk;
+                        d_seqs.push_back(seqs[i]);
+                        d_feed.push_back(feed[i]);
+                        d_idx.push_back(i);
+                        if (sk > max_req_k) max_req_k = sk;
+                    }
+                }
+                if (max_req_k >= 1 && !d_seqs.empty()) {
+                    try {
+                        std::vector<int32_t> d_out(d_seqs.size() * (size_t) max_req_k, 0);
+                        engine.draft_batch_slots(d_seqs.data(), d_feed.data(), (int) d_seqs.size(), max_req_k,
+                                                 d_out.data(), nullptr);
+                        for (size_t j = 0; j < d_idx.size(); ++j) {
+                            const size_t idx = d_idx[j];
+                            int sk = multi_n_drafts[idx];
+                            int32_t* dst = multi_drafts.data() + idx * (size_t) kStride;
+                            std::memcpy(dst, d_out.data() + j * (size_t) max_req_k, (size_t) sk * sizeof(int32_t));
+                            Slot& sl = slots[which[idx]];
+                            if (sl.grammar && sl.grammar->active() && sk > 0) {
+                                sk = sl.grammar->prune_drafts(dst, sk);
+                                multi_n_drafts[idx] = sk;
+                            }
+                        }
+                        if (on_card) engine.step_picks(any_grammar);
+                        engine.step_multi(seqs.data(), feed.data(), (int) seqs.size(), multi_drafts.data(),
+                                          multi_n_drafts.data(), kStride);
+                    } catch (const strata::poly::KvFull& e) {
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s; the step's %zu answers end here\n",
+                                     e.what(), which.size());
+                        flush_batch_decode_window(true);
+                        for (size_t b : which) {
+                            Slot& sl = slots[b];
+                            emit_bdone(b, sl, "length");
+                            sl.active = false;
+                            sl.grammar.reset();
+                            sl.think_budget.reset();
+                        }
+                        std::fflush(stdout);
+                        maybe_emit_cache();
+                        return true;
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        flush_batch_decode_window(true);
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                        std::printf("ERR %s\n", e.what());
+                        std::fflush(stdout);
+                        return false;
+                    }
+
+                    kept.assign(which.size(), 1);
+                    row_of.resize(which.size());
+                    for (size_t i = 0, row = 0; i < which.size(); ++i) {
+                        slots[which[i]].held.push_back(feed[i]);
+                        row_of[i] = (int) row;
+                        row += (size_t) (1 + multi_n_drafts[i]);
+                    }
+                    constexpr int kMaxEmit = kStride + 1;
+                    std::vector<int32_t> out_toks(which.size() * (size_t) kMaxEmit, -1);
+                    std::vector<int> out_cnt(which.size(), 0);
+                    std::vector<int> out_acc(which.size(), 0);
+                    std::exception_ptr pick_err;
+                    std::mutex pick_err_mu;
+                    engine.on_threads((int) which.size(), [&](int i) {
+                        try {
+                            Slot& sl = slots[which[(size_t) i]];
+                            Sampler& sp = samplers[which[(size_t) i]];
+                            const int r0 = row_of[(size_t) i];
+                            const int nd = multi_n_drafts[(size_t) i];
+                            const int32_t* dr = multi_drafts.data() + (size_t) i * (size_t) kStride;
+                            int32_t* dst = out_toks.data() + (size_t) i * (size_t) kMaxEmit;
+                            const auto pick_and_accept = [&](int row) -> int32_t {
+                                int32_t forced = -1;
+                                if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
+                                    if (sl.grammar) sl.grammar->accept(forced);
+                                    sl.think_budget->observe(forced);
+                                    return forced;
+                                }
+                                if (on_card) {
+                                    const int32_t g = engine.picked(row);
+                                    if (!sl.grammar || sl.grammar->try_accept_greedy(g)) {
+                                        if (sl.think_budget) sl.think_budget->observe(g);
+                                        return g;
+                                    }
+                                    const int32_t* m = sl.grammar->next_bitmask();
+                                    const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row),
+                                                                          engine.n_vocab(), sl.s, sl.held, sl.rng, m);
+                                    sl.grammar->accept(tok);
+                                    if (sl.think_budget) sl.think_budget->observe(tok);
+                                    return tok;
+                                }
+                                const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                const int32_t tok = sample_with_think_bias(sp, engine.logits_of(row), engine.n_vocab(),
+                                                                           sl.s, sl.held, sl.rng, m, sl.think_budget.get());
+                                if (sl.grammar) sl.grammar->accept(tok);
+                                if (sl.think_budget) sl.think_budget->observe(tok);
+                                return tok;
+                            };
+                            const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f;
+                            int pushed = 0;
+                            int cnt = 0;
+                            int acc = 0;
+                            for (int j = 0; j <= nd; ++j) {
+                                int32_t t = 0;
+                                bool accepted = false;
+                                if (lev && j < nd) {
+                                    const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                    accepted = sp.verify_leviathan(engine.logits_of(r0 + j), engine.n_vocab(), sl.s,
+                                                                   sl.held, sl.rng, dr[j], nullptr, nullptr, 0, t, mask);
+                                    if (sl.grammar) sl.grammar->accept(t);
+                                    if (sl.think_budget) sl.think_budget->observe(t);
+                                } else {
+                                    t = pick_and_accept(r0 + j);
+                                    accepted = (j < nd && dr[j] == t);
+                                }
+                                dst[cnt++] = t;
+                                const bool ends_here = ss.is_eos(t) || sl.stop ||
+                                                       (sl.produced + (int64_t) cnt >= sl.max_new) ||
+                                                       ((long long) sl.held.size() + 2 > engine.max_context());
+                                if (accepted) ++acc;
+                                if (!accepted || ends_here || j >= nd) break;
+                                sl.held.push_back(t);
+                                ++pushed;
+                            }
+                            for (int p = 0; p < pushed; ++p) sl.held.pop_back();
+                            out_cnt[(size_t) i] = cnt;
+                            out_acc[(size_t) i] = acc;
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(pick_err_mu);
+                            if (!pick_err) pick_err = std::current_exception();
+                        }
+                    });
+                    if (pick_err) {
+                        engine.abandon_pending();
+                        flush_batch_decode_window(true);
+                        try {
+                            std::rethrow_exception(pick_err);
+                        } catch (const std::exception& e) {
+                            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                            std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                            std::printf("ERR %s\n", e.what());
+                        } catch (...) {
+                            std::fprintf(stderr, "strata-poly: batch-df2: unknown error during token pick\n");
+                            std::printf("ERR unknown error during token pick\n");
+                        }
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    for (size_t i = 0; i < which.size(); ++i) {
+                        Slot& sl = slots[which[i]];
+                        sl.drafts_off += (uint64_t) multi_n_drafts[i];
+                        const auto emit = [&](int32_t t) {
+                            ++sl.produced;
+                            std::printf("BT %zu %d\n", which[i], (int) t);
+                            const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel"
+                                            : sl.produced >= sl.max_new ? "length"
+                                            : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                            if (fin) {
+                                emit_bdone(which[i], sl, fin);
+                                sl.active = false;
+                                sl.grammar.reset();
+                                sl.think_budget.reset();
+                            }
+                            return fin == nullptr;
+                        };
+                        const int cnt = out_cnt[i];
+                        const int32_t* src = out_toks.data() + i * (size_t) kMaxEmit;
+                        int32_t last_t = src[0];
+                        kept[i] = 1;
+                        for (int j = 0; j < cnt; ++j) {
+                            if (j > 0) {
+                                sl.held.push_back(src[j - 1]);
+                                kept[i] = j + 1;
+                                ++sl.drafts_acc;
+                            }
+                            last_t = src[j];
+                            if (!emit(last_t)) break;
+                        }
+                        sl.next = last_t;
+                    }
+                    if (ss.trace_events) {
+                        ++bdec_steps;
+                        bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+                        for (size_t i = 0; i < which.size(); ++i) {
+                            bdec_tokens += kept[i];
+                            bdec_drafts_off += (uint64_t) multi_n_drafts[i];
+                            bdec_drafts_acc += (uint64_t) out_acc[i];
+                        }
+                    }
+                    try {
+                        engine.keep_step_multi(kept.data());
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        flush_batch_decode_window(true);
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                        std::printf("ERR %s\n", e.what());
+                        std::fflush(stdout);
+                        return false;
+                    }
+                    drain_lost(seq0_busy);
+                    if (ss.trace_events) flush_batch_decode_window(!writing());
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                }
+            }
+        }
+#elif !defined(STRATA_GPU_SYCL)
+        // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
+        if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
+            (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+            static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg = [] {
+                const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+                if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+                return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+            }();
+            const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
+            const int n_act = (int) which.size();
+            std::vector<size_t> idle_pad;
+            if (use_fixed_graph) {
+                idle_pad.reserve(slots.size());
+                for (size_t b = 0; b < slots.size(); ++b) {
+                    if (!slots[b].active && slots[b].held.empty()) idle_pad.push_back(b);
+                }
+            }
+            const int target_p =
+                use_fixed_graph
+                    ? strata::poly::poly_df2_prefix_bucket(n_act - 1, (int) slots.size(), n_act, /*min_active=*/2, 1)
+                    : 0;
+            const int P = (target_p > n_act && (target_p - n_act) <= (int) idle_pad.size() &&
+                           target_p <= strata::poly::DFlash2Drafter::kMaxBatchSlots)
+                              ? target_p
+                              : n_act;
+            const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
+            const int max_rows = engine.batch_df2_max_rows();
+            int W = strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, P, block_cap, block_cap, block_cap, max_rows);
+            if (W > 0 && P > 0) {
+                for (size_t b : which) {
+                    const int64_t room = engine.max_context() - (int64_t) slots[b].held.size() - 1;
+                    if (room < 1 + W) W = std::max(0, (int) room - 1);
+                }
+            }
+            if (W > 0) {
+                // Pre-draft any ready active slot whose draft buffer is empty (first batch step after admit or solo).
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_seqs{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_anc{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_pos0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_nnew{};
+                std::array<size_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_b{};
+                int n_pre = 0;
+                for (int i = 0; i < n_act; ++i) {
+                    const size_t b = which[(size_t) i];
+                    const int seq = (int) b + 1;
+                    if (slots[b].df2_draft_n < W && engine.batch_df2_slot_ready(seq)) {
+                        pre_seqs[(size_t) n_pre] = seq;
+                        pre_anc[(size_t) n_pre] = slots[b].next;
+                        pre_pos0[(size_t) n_pre] = (int64_t) slots[b].held.size();
+                        pre_nnew[(size_t) n_pre] = 0;
+                        pre_b[(size_t) n_pre] = b;
+                        ++n_pre;
+                    }
+                }
+                if (n_pre > 0) {
+                    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxDrafts>
+                        pre_d{};
+                    std::array<float, strata::poly::DFlash2Drafter::kMaxBatchSlots * strata::poly::DFlash2Drafter::kMaxDrafts>
+                        pre_p{};
+                    if (engine.draft_batch_df2(pre_seqs.data(), pre_anc.data(), pre_pos0.data(), pre_nnew.data(), n_pre,
+                                               W, pre_d.data(), pre_p.data(), false, nullptr)) {
+                        for (int j = 0; j < n_pre; ++j) {
+                            Slot& sl = slots[pre_b[(size_t) j]];
+                            for (int d = 0; d < W; ++d) {
+                                sl.df2_draft[(size_t) d] =
+                                    pre_d[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                sl.df2_prob[(size_t) d] =
+                                    pre_p[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                            }
+                            sl.df2_draft_n = W;
+                        }
+                    }
+                }
+
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_seqs{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_counts{};
+                std::array<uint8_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pad{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_first{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pos0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_eff_w{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_kept{};
+                std::vector<int32_t> b_toks((size_t) P * (size_t) (1 + W), 0);
+                for (int i = 0; i < n_act; ++i) {
+                    const size_t b = which[(size_t) i];
+                    Slot& sl = slots[b];
+                    int eff_w = std::min(W, sl.df2_draft_n);
+                    if (eff_w > 0 && sl.think_budget) {
+                        eff_w = std::min(eff_w, sl.think_budget->max_spec_window(eff_w + 1) - 1);
+                    }
+                    if (eff_w > 0 && sl.grammar && sl.grammar->active()) {
+                        eff_w = sl.grammar->prune_drafts(sl.df2_draft.data(), eff_w);
+                    }
+                    b_seqs[(size_t) i] = (int) b + 1;
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 0;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = (int64_t) sl.held.size();
+                    b_eff_w[(size_t) i] = eff_w;
+                    b_toks[(size_t) b_first[(size_t) i]] = sl.next;
+                    for (int d = 0; d < W; ++d) {
+                        b_toks[(size_t) (b_first[(size_t) i] + 1 + d)] =
+                            (d < eff_w) ? sl.df2_draft[(size_t) d] : 0;
+                    }
+                }
+                for (int i = n_act; i < P; ++i) {
+                    b_seqs[(size_t) i] = (int) idle_pad[(size_t) (i - n_act)] + 1;
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 1;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = 0;
+                    b_eff_w[(size_t) i] = 0;
+                    b_kept[(size_t) i] = 0;
+                }
+
+                bool reclaimed_df2 = false;
+            retry_step_df2:
+                try {
+                    if (on_card) engine.step_picks(any_grammar);
+                    engine.step_batch(b_seqs.data(), b_toks.data(), b_counts.data(), P, b_pad.data());
+                } catch (const strata::poly::BasinKvBlockLost& e) {
+                    flush_batch_decode_window(true);
+                    if (!e.before_change) engine.abandon_pending();
+                    lost(e, seq0_busy);
+                    for (size_t b : which) {
+                        if (!e.before_change) {
+                            end_slot(b);
+                        } else if (slots[b].active) {
+                            Slot& sl = slots[b];
+                            emit_bdone(b, sl, "length");
+                            sl.active = false;
+                            sl.df2_draft_n = 0;
+                            sl.grammar.reset();
+                            sl.think_budget.reset();
+                        }
+                    }
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                } catch (const strata::poly::KvFull& e) {
+                    if (engine.basinkv_paged() && !reclaimed_df2) {
+                        reclaimed_df2 = true;
+                        size_t freed = 0;
+                        for (size_t b = 0; b < slots.size(); ++b) {
+                            if (!slots[b].active && !slots[b].held.empty()) {
+                                slots[b] = Slot{};
+                                engine.bind((int) b + 1);
+                                engine.reset();
+                                ++freed;
+                            }
+                        }
+                        engine.bind(0);
+                        if (freed > 0) goto retry_step_df2;
+                    }
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; the step's %zu answers end here\n",
+                                 e.what(), which.size());
+                    flush_batch_decode_window(true);
+                    for (size_t b : which) {
+                        Slot& sl = slots[b];
+                        emit_bdone(b, sl, "length");
+                        sl.active = false;
+                        sl.df2_draft_n = 0;
+                        sl.grammar.reset();
+                        sl.think_budget.reset();
+                    }
+                    if (engine.basinkv_paged()) bind0();
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                } catch (const strata::poly::BasinKvPoolExhausted& e) {
+                    flush_batch_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; the step's %zu answers end here\n",
+                                 e.what(), which.size());
+                    engine.abandon_pending();
+                    for (size_t b : which) end_slot(b);
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    flush_batch_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return false;
+                }
+
+                // Per-slot verify (parallel across slots for non-greedy/grammar, direct for fast greedy).
+                struct VerifyRes {
+                    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts + 1> toks{};
+                    int n_toks = 0;
+                    int kept = 1;
+                    int acc = 0;
+                    const char* fin = nullptr;
+                };
+                std::array<VerifyRes, strata::poly::DFlash2Drafter::kMaxBatchSlots> vres{};
+                std::exception_ptr pick_err_df2;
+                std::mutex pick_err_mu_df2;
+                auto verify_one = [&](int i) {
+                    try {
+                        Slot& sl = slots[which[(size_t) i]];
+                        Sampler& sp = samplers[which[(size_t) i]];
+                        VerifyRes& vr = vres[(size_t) i];
+                        const int row0 = b_first[(size_t) i];
+                        const int eff_w = b_eff_w[(size_t) i];
+                        sl.held.push_back(b_toks[(size_t) row0]);
+                        const auto pick_and_accept = [&](int row) -> int32_t {
+                            int32_t forced = -1;
+                            if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
+                                if (sl.grammar) sl.grammar->accept(forced);
+                                sl.think_budget->observe(forced);
+                                return forced;
+                            }
+                            if (on_card) {
+                                const int32_t g = engine.picked(row);
+                                if (!sl.grammar || sl.grammar->try_accept_greedy(g)) {
+                                    if (sl.think_budget) sl.think_budget->observe(g);
+                                    return g;
+                                }
+                                const int32_t* m = sl.grammar->next_bitmask();
+                                const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(),
+                                                                      sl.s, sl.held, sl.rng, m);
+                                sl.grammar->accept(tok);
+                                if (sl.think_budget) sl.think_budget->observe(tok);
+                                return tok;
+                            }
+                            const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                            const int32_t tok = sample_with_think_bias(sp, engine.logits_of(row), engine.n_vocab(),
+                                                                       sl.s, sl.held, sl.rng, m, sl.think_budget.get());
+                            if (sl.grammar) sl.grammar->accept(tok);
+                            if (sl.think_budget) sl.think_budget->observe(tok);
+                            return tok;
+                        };
+                        auto finish_check = [&](int32_t t, long long prod) -> const char* {
+                            return ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : prod >= sl.max_new ? "length"
+                                   : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                        };
+                        const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f;
+                        int k = 0;
+                        int kept_n = 1;
+                        int right = 0;
+                        long long prod = sl.produced;
+                        int32_t t = 0;
+                        while (true) {
+                            const bool have_draft = (k < eff_w);
+                            bool matched = false;
+                            if (lev && have_draft) {
+                                const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                                matched = sp.verify_leviathan(engine.logits_of(row0 + k), engine.n_vocab(), sl.s,
+                                                              sl.held, sl.rng, b_toks[(size_t) (row0 + k + 1)],
+                                                              nullptr, nullptr, 0, t, m);
+                                if (sl.grammar) sl.grammar->accept(t);
+                                if (sl.think_budget) sl.think_budget->observe(t);
+                            } else {
+                                t = pick_and_accept(row0 + k);
+                                matched = have_draft && (t == b_toks[(size_t) (row0 + k + 1)]);
+                            }
+                            vr.toks[(size_t) vr.n_toks++] = t;
+                            ++prod;
+                            vr.fin = finish_check(t, prod);
+                            if (vr.fin) {
+                                if (matched) ++right;
+                                break;
+                            }
+                            if (!matched) break;
+                            ++right;
+                            sl.held.push_back(t);
+                            ++kept_n;
+                            ++k;
+                        }
+                        vr.kept = kept_n;
+                        vr.acc = right;
+                        sl.next = t;
+                        sl.produced = prod;
+                        sl.drafts_off += eff_w;
+                        sl.drafts_acc += right;
+                        sl.df2_draft_n = 0;
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(pick_err_mu_df2);
+                        if (!pick_err_df2) pick_err_df2 = std::current_exception();
+                    }
+                };
+                if (on_card && !any_grammar) {
+                    for (int i = 0; i < n_act; ++i) verify_one(i);
+                } else {
+                    engine.on_threads(n_act, verify_one);
+                }
+                if (pick_err_df2) {
+                    flush_batch_decode_window(true);
+                    engine.abandon_pending();
+                    try {
+                        std::rethrow_exception(pick_err_df2);
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                        std::printf("ERR %s\n", e.what());
+                    } catch (...) {
+                        std::fprintf(stderr, "strata-poly: batch-df2: unknown error during token pick\n");
+                        std::printf("ERR unknown error during token pick\n");
+                    }
+                    std::fflush(stdout);
+                    return false;
+                }
+
+                for (int i = 0; i < n_act; ++i) {
+                    const size_t b = which[(size_t) i];
+                    Slot& sl = slots[b];
+                    const VerifyRes& vr = vres[(size_t) i];
+                    b_kept[(size_t) i] = vr.kept;
+                    for (int j = 0; j < vr.n_toks; ++j) std::printf("BT %zu %d\n", b, (int) vr.toks[(size_t) j]);
+                    if (vr.fin) {
+                        emit_bdone(b, sl, vr.fin);
+                        sl.active = false;
+                        sl.df2_draft_n = 0;
+                        sl.grammar.reset();
+                        sl.think_budget.reset();
+                    }
+                }
+                if (ss.trace_events) {
+                    ++bdec_steps;
+                    bdec_slots_max = std::max(bdec_slots_max, n_act);
+                    for (int i = 0; i < n_act; ++i) {
+                        bdec_tokens += vres[(size_t) i].n_toks;
+                        bdec_drafts_off += b_eff_w[(size_t) i];
+                        bdec_drafts_acc += vres[(size_t) i].acc;
+                    }
+                }
+                try {
+                    engine.keep_step_batch(b_kept.data());
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    flush_batch_decode_window(true);
+                    if (paged_error(e)) {
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s; the step's %zu sequences start again\n",
+                                     e.what(), which.size());
+                        engine.abandon_pending();
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e))
+                            lost(*bl, seq0_busy);
+                        for (size_t b : which) end_slot(b);
+                        std::fflush(stdout);
+                        maybe_emit_cache();
+                        return true;
+                    }
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return false;
+                }
+
+                // Post-step batched DFlash2 context update + draft for all continuing active slots.
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_seqs{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_anc{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_pos0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_nnew{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_first{};
+                std::array<size_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_b{};
+                int n_post = 0;
+                for (int i = 0; i < n_act; ++i) {
+                    const size_t b = which[(size_t) i];
+                    const Slot& sl = slots[b];
+                    if (sl.active && !sl.stop && sl.produced < sl.max_new &&
+                        (long long) sl.held.size() + 2 <= engine.max_context()) {
+                        post_seqs[(size_t) n_post] = b_seqs[(size_t) i];
+                        post_anc[(size_t) n_post] = sl.next;
+                        post_pos0[(size_t) n_post] = b_pos0[(size_t) i];
+                        post_nnew[(size_t) n_post] = b_kept[(size_t) i];
+                        post_first[(size_t) n_post] = b_first[(size_t) i];
+                        post_b[(size_t) n_post] = b;
+                        ++n_post;
+                    }
+                }
+                if (n_post > 0) {
+                    const int next_tp =
+                        use_fixed_graph
+                            ? strata::poly::poly_df2_prefix_bucket(n_post - 1, (int) slots.size(), n_post, 2, 1)
+                            : 0;
+                    const int next_p = (next_tp > n_post) ? next_tp : n_post;
+                    int next_w =
+                        (n_post >= 2)
+                            ? strata::poly::poly_df2_bucket_extra(kDf2BucketCfg, next_p, block_cap, block_cap,
+                                                                  block_cap, max_rows)
+                            : 1;
+                    if (next_w > 0) {
+                        std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                                strata::poly::DFlash2Drafter::kMaxDrafts>
+                            post_d{};
+                        std::array<float, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                              strata::poly::DFlash2Drafter::kMaxDrafts>
+                            post_p{};
+                        if (engine.draft_batch_df2(post_seqs.data(), post_anc.data(), post_pos0.data(),
+                                                   post_nnew.data(), n_post, next_w, post_d.data(), post_p.data(),
+                                                   true, post_first.data())) {
+                            for (int j = 0; j < n_post; ++j) {
+                                Slot& sl = slots[post_b[(size_t) j]];
+                                for (int d = 0; d < next_w; ++d) {
+                                    sl.df2_draft[(size_t) d] =
+                                        post_d[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                    sl.df2_prob[(size_t) d] =
+                                        post_p[(size_t) j * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                }
+                                sl.df2_draft_n = next_w;
+                            }
+                        }
+                    }
+                }
+
+                drain_lost(seq0_busy);
+                if (ss.trace_events) flush_batch_decode_window(!writing());
+                std::fflush(stdout);
+                maybe_emit_cache();
+                return true;
+            }
+        }
+#endif
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;
@@ -4022,7 +4880,8 @@ int serve(Session& ss) {
                         const size_t idx = (start + k) % n_act;
                         const Slot& sl = slots[which[idx]];
                         if (sl.stop || sl.produced + 1 >= sl.max_new ||
-                            (long long) sl.held.size() + 3 > engine.max_context())
+                            (long long) sl.held.size() + 3 > engine.max_context() ||
+                            (sl.think_budget && sl.think_budget->max_spec_window(2) < 2))
                             continue;
                         draft_seqs.push_back(seqs[idx]);
                         draft_feed.push_back(feed[idx]);
@@ -4062,6 +4921,7 @@ int serve(Session& ss) {
                     emit_bdone(b, sl, "length");
                     sl.active = false;
                     sl.grammar.reset();
+                    sl.think_budget.reset();
                 }
             }
             std::fflush(stdout);
@@ -4094,6 +4954,7 @@ int serve(Session& ss) {
                 emit_bdone(b, sl, "length");
                 sl.active = false;
                 sl.grammar.reset();
+                sl.think_budget.reset();
             }
             if (engine.basinkv_paged()) bind0();   // (a throw may have left a slot's sequence bound)
             std::fflush(stdout);
@@ -4141,19 +5002,30 @@ int serve(Session& ss) {
                 Slot& sl = slots[which[(size_t) i]];
                 Sampler& sp = samplers[which[(size_t) i]];
                 const auto pick_and_accept = [&](int row) -> int32_t {
+                    int32_t forced = -1;
+                    if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
+                        if (sl.grammar) sl.grammar->accept(forced);
+                        sl.think_budget->observe(forced);
+                        return forced;
+                    }
                     if (on_card) {
                         const int32_t g = engine.picked(row);
-                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) {
+                            if (sl.think_budget) sl.think_budget->observe(g);
+                            return g;
+                        }
                         const int32_t* m = sl.grammar->next_bitmask();
                         const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(), sl.s,
                                                               sl.held, sl.rng, m);
                         sl.grammar->accept(tok);
+                        if (sl.think_budget) sl.think_budget->observe(tok);
                         return tok;
                     }
                     const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                    const int32_t tok =
-                        (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, m);
+                    const int32_t tok = sample_with_think_bias(sp, engine.logits_of(row), engine.n_vocab(), sl.s,
+                                                               sl.held, sl.rng, m, sl.think_budget.get());
                     if (sl.grammar) sl.grammar->accept(tok);
+                    if (sl.think_budget) sl.think_budget->observe(tok);
                     return tok;
                 };
                 const bool lev =
@@ -4165,6 +5037,7 @@ int serve(Session& ss) {
                     accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s,
                                                    sl.held, sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t, mask1);
                     if (sl.grammar) sl.grammar->accept(t);
+                    if (sl.think_budget) sl.think_budget->observe(t);
                 } else {
                     t = pick_and_accept(row_of[(size_t) i]);
                     accepted = guessing && guess[(size_t) i] == t;
@@ -4212,6 +5085,7 @@ int serve(Session& ss) {
                     emit_bdone(which[i], sl, fin);
                     sl.active = false;
                     sl.grammar.reset();
+                    sl.think_budget.reset();
                 }
                 return fin == nullptr;
             };
@@ -4348,7 +5222,24 @@ int serve(Session& ss) {
     strata::poly::Stats pp_prev_st;
     const auto all_cached_now = [&]() -> bool {
         const int tot = engine.total_experts();
-        return tot > 0 && engine.cached_experts() >= tot;
+        return tot == 0 || engine.cached_experts() >= tot;
+    };
+    // For pure dense models (total_experts == 0) under --batch, kPiece > 1 saves no expert
+    // streaming and only delays BYIELD preemption checks. Cap solo --batch dense pieces to <= 512
+    // tokens (matching server.py's YIELD_MIN_REMAINING_TOKENS = 512) so cached or short waiters
+    // preempt promptly, while leaving --batch 0 and all MoE models (including Metal all-cached
+    // --moe-agg and partial-cache layer-major streaming) untouched.
+    constexpr int64_t kBatchDenseSoloPieceMax = 512;
+    const auto set_prefill_piece = [&]() {
+        const bool is_writing = writing();
+        const bool cached = all_cached_now();
+        const bool is_dense = engine.total_experts() == 0;
+        ss.piece_calls = (is_writing || is_dense) ? 1 : kPiece;
+        int64_t pmax = ss.prefill_slice.next_chunk(engine.max_rows(), is_writing, cached);
+        if (!is_writing && is_dense && !slots.empty() && pmax == 0) {
+            pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
+        }
+        ss.piece_max_tokens = pmax;
     };
     // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
     // applied once its admission ends (after BADM): it stops the request if it goes on in the slot.  The rest (a
@@ -4396,7 +5287,7 @@ int serve(Session& ss) {
         const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
         const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            ids_n - at > yield_min) {
+            ids_n - at >= yield_min) {
             gives_to = to;
             return false;
         }
@@ -4430,8 +5321,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        ss.piece_calls = writing() ? 1 : kPiece;
-        ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
+        set_prefill_piece();
         if (traced_between) {
             flush_batch_decode_window(true);
             flush_solo_df2_decode_window(true);
@@ -4450,6 +5340,10 @@ int serve(Session& ss) {
         if (!writing()) {
             if (!lines.pop_for(line, 250.0)) {
                 ss.maybe_shrink_host_ram(false);
+                if (engine.mind_vram_idle([&]() { return lines.has_waiting(); }, 1)) {
+                    ss.sync_policy_all_cached();
+                    maybe_emit_cache();
+                }
                 continue;
             }
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
@@ -4611,7 +5505,7 @@ int serve(Session& ss) {
                 std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                             "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
                             engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
-                            (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
+                            (total_exp == 0 || cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
                 sync_cstat_seen();
@@ -4945,20 +5839,29 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
-        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
-        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
-        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // FLUSH_CACHE [timeout_ms=N] [evict_ram=0|1] (or alias FLUSH_CONV): persist all completed conversations
+        // resident in VRAM (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier
+        // (`.bcs` DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // When `evict_ram=1` is passed, also release RAM parked slots that are durably persisted on disk after drain.
         // Never touches actively decoding `--batch` slots (skips them).
         if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
             line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
             int64_t timeout_ms = 2500;
+            bool evict_ram = false;
             const size_t sp = line.find(' ');
             if (sp != std::string::npos) {
-                const std::string opt = line.substr(sp + 1);
-                if (opt.rfind("timeout_ms=", 0) == 0) {
-                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
-                    timeout_ms = parsed > 0 ? parsed : 2500;
+                std::istringstream iss(line.substr(sp + 1));
+                std::string opt;
+                while (iss >> opt) {
+                    if (opt.rfind("timeout_ms=", 0) == 0) {
+                        const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                        timeout_ms = parsed > 0 ? parsed : 2500;
+                    } else if (opt == "evict_ram=1" || opt == "evict_ram=true") {
+                        evict_ram = true;
+                    } else if (opt == "evict_ram=0" || opt == "evict_ram=false") {
+                        evict_ram = false;
+                    }
                 }
             }
             const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
@@ -5044,7 +5947,14 @@ int serve(Session& ss) {
                 if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
             }
 #endif
-            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            if (evict_ram) {
+                const auto er = ss.kept.evict_persisted_parked_ram();
+                const double freed_mib = (double) er.freed_bytes / (1024.0 * 1024.0);
+                std::printf("FLUSHED %zu %zu %d %.1f evicted=%zu freed_mib=%.1f\n", total_flushed, total_skipped,
+                            timed_out ? 1 : 0, ms_since(t0), er.evicted, freed_mib);
+            } else {
+                std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            }
             std::fflush(stdout);
             continue;
         }
@@ -5066,12 +5976,14 @@ int serve(Session& ss) {
             continue;
         }
         bool req_prefill_only = false;
+        bool req_ephemeral = false;
         std::vector<uint64_t> img_keys;
         int req_cvec = 1;
         std::vector<int64_t> extra_marks;
         GenGrammarReq gen_gram;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec,
-                       extra_marks, gen_gram, &bin_ids)) {
+        ThinkBudgetConfig gen_think_cfg;
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
+                       img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -5092,6 +6004,20 @@ int serve(Session& ss) {
             std::printf("ERR a token id is outside the vocabulary\n");
             std::fflush(stdout);
             continue;
+        }
+        std::unique_ptr<ThinkBudgetState> req_think_budget;
+        if (gen_think_cfg.budget >= 0) {
+            const auto bad_tid = [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); };
+            if (std::any_of(gen_think_cfg.end_ids.begin(), gen_think_cfg.end_ids.end(), bad_tid) ||
+                std::any_of(gen_think_cfg.inject_ids.begin(), gen_think_cfg.inject_ids.end(), bad_tid) ||
+                std::any_of(gen_think_cfg.open_ids.begin(), gen_think_cfg.open_ids.end(), bad_tid)) {
+                std::printf("ERR think_budget token id is outside the vocabulary\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (gen_think_cfg.enabled()) {
+                req_think_budget = std::make_unique<ThinkBudgetState>(gen_think_cfg);
+            }
         }
         std::unique_ptr<PolyGrammarState> req_grammar;
         if (gen_gram.enabled()) {
@@ -5157,6 +6083,12 @@ int serve(Session& ss) {
         // call it on a change (between requests, never inside a graph).
         const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec != 0) : true;
         if (want_cvec != cvec_cached) {
+            if (req_ephemeral) {
+                pictures.release_views();
+                std::printf("ERR ephemeral_would_evict\n");
+                std::fflush(stdout);
+                continue;
+            }
             // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
             // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
             // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
@@ -5189,17 +6121,23 @@ int serve(Session& ss) {
                 r.resume = n;
                 std::printf("RESUME %lld\n", n);
                 if (s.seed != 0) ss.rng.seed(s.seed);
-                const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
-                first = (int32_t) ss.sampler.pick(slots[(size_t) admit].first.data(), engine.n_vocab(), s, ids, ss.rng,
-                                                  gmask);
+                int32_t forced = -1;
+                if (req_think_budget && req_think_budget->next_forced_token(forced)) {
+                    first = forced;
+                } else {
+                    const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
+                    first = sample_with_think_bias(ss.sampler, slots[(size_t) admit].first.data(), engine.n_vocab(), s,
+                                                   ids, ss.rng, gmask, req_think_budget.get());
+                }
                 if (req_grammar) req_grammar->accept(first);
+                if (req_think_budget) req_think_budget->observe(first);
                 std::printf("T %d\n", (int) first);
                 std::fflush(stdout);
                 r.produced = 1;
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
+                if (!req_ephemeral) from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
                     std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
@@ -5229,24 +6167,28 @@ int serve(Session& ss) {
                 engine.bind(0);
                 ids_n = n;
                 text = pictures.at.empty();
-                ss.piece_calls = writing() ? 1 : kPiece;
-                ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
-                piece_start_at = 0;
-                piece_t0 = Clock::now();
-                ss.maybe_shrink_host_ram(false);
+                if (!req_ephemeral) ss.maybe_shrink_host_ram(false);
                 const int had = engine.cached_experts();
-                if (engine.mind_vram()) {
+#if defined(STRATA_GPU_METAL)
+                const bool vram_changed = engine.mind_vram(/*allow_grow=*/false);
+#else
+                const bool vram_changed = engine.mind_vram(/*allow_grow=*/true);
+#endif
+                if (vram_changed) {
                     ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 }
                 maybe_emit_cache();
+                set_prefill_piece();
+                piece_start_at = 0;
+                piece_t0 = Clock::now();
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
                 std::function<void()> capture_prefix;
-                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
                       try {
@@ -5313,6 +6255,7 @@ int serve(Session& ss) {
                             resume = at;
                             pp_prev_at = at;
                             piece_start_at = at;
+                            piece_t0 = Clock::now();
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();
@@ -5328,10 +6271,18 @@ int serve(Session& ss) {
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
-                    &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get());
+                    &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
+                    req_think_budget.get());
                 co_ok = ss.co_done;
                 ss.co_read.clear();
-                if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                if (r.ephemeral_refused) {
+                    pictures.release_views();
+                    std::printf("ERR ephemeral_would_evict\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                ss.kept.mark_cur_ephemeral(req_ephemeral);
+                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }
@@ -5436,6 +6387,7 @@ int serve(Session& ss) {
             }
             if (goes_on) {
                 sl.active = true;
+                sl.df2_draft_n = 0;
                 sl.next = first;
                 sl.produced = 1;
                 sl.max_new = admit_max;
@@ -5443,6 +6395,7 @@ int serve(Session& ss) {
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.grammar = std::move(req_grammar);
+                sl.think_budget = std::move(req_think_budget);
                 sl.t0 = Clock::now();
                 sl.prompt_tokens = n;
                 sl.reused = r.resume;
@@ -5635,12 +6588,26 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     join(0);
     const Clock::time_point t1 = Clock::now();
     // --batch-mtp: each sequence guesses the token after its next one, a step checks the guesses, and a sequence
-    // that has its max_new tokens leaves the steps
+    // that has its max_new tokens leaves the steps.
+    // Native batched DFlash2: multi-slot draft_slots() + fixed-graph {2,4,6,8} bucketing + RO verify.
     const bool guessing = engine.steps_guesses();
+    const bool use_batch_df2 = !guessing && engine.batch_df2_active();
+    const strata::poly::PolyDf2BucketConfig df2_cfg = [] {
+        const char* env = std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS");
+#if defined(STRATA_USE_HIP)
+        if (!env || !*env) env = "7,7,4,3,2,1,0,0";
+#endif
+        return strata::poly::parse_poly_df2_buckets(env, /*default_on=*/true);
+    }();
+    const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
     long long steps = 0, offered = 0, right = 0;
     std::vector<int> live, kept, draft_live;
     std::vector<int32_t> feed, guess, draft_feed, draft_out;
     std::vector<size_t> draft_idx;
+    std::vector<std::array<int32_t, strata::poly::DFlash2Drafter::kMaxDrafts>> slot_df2_d((size_t) k);
+    std::vector<int> slot_df2_n((size_t) k, 0);
+    std::vector<int64_t> slot_pos((size_t) k, 0);
+    for (int j = 0; j < k; ++j) slot_pos[(size_t) j] = (int64_t) prompt[(size_t) j].size();
     size_t rr = 0;
     long long tokens = 0;
     while (true) {
@@ -5650,11 +6617,176 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         guess.clear();
         for (int j = 0; j < k; ++j)
             if (joined[(size_t) j] && (long long) got[(size_t) j].size() < wants[(size_t) j]) {
-                got[(size_t) j].push_back(next[(size_t) j]);
                 live.push_back(j + 1);
                 feed.push_back(next[(size_t) j]);
             }
         if (live.empty()) break;
+        if (use_batch_df2 && (int) live.size() >= 2 &&
+            (int) live.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+            const int n_live = (int) live.size();
+            const int total_slots = std::max(k, engine.sequences() - 1);
+            std::vector<int> pad_seqs;
+            if (use_fixed_graph) {
+                for (int s = 1; s <= total_slots; ++s) {
+                    const int j = s - 1;
+                    if (j >= k || !joined[(size_t) j]) pad_seqs.push_back(s);
+                }
+            }
+            const int target_p =
+                use_fixed_graph
+                    ? strata::poly::poly_df2_prefix_bucket(n_live - 1, total_slots, n_live, /*min_active=*/2, 1)
+                    : 0;
+            const int P = (target_p > n_live && (target_p - n_live) <= (int) pad_seqs.size() &&
+                           target_p <= strata::poly::DFlash2Drafter::kMaxBatchSlots)
+                              ? target_p
+                              : n_live;
+            const int block_cap = std::max(0, engine.batch_df2_block_size() - 1);
+            const int max_rows = engine.batch_df2_max_rows();
+            const int W = strata::poly::poly_df2_bucket_extra(df2_cfg, P, block_cap, block_cap, block_cap, max_rows);
+            if (W > 0) {
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_s{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_a{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_p0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_nn{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> pre_j{};
+                int n_pre = 0;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    if (slot_df2_n[(size_t) j] < W && engine.batch_df2_slot_ready(live[(size_t) i])) {
+                        pre_s[(size_t) n_pre] = live[(size_t) i];
+                        pre_a[(size_t) n_pre] = next[(size_t) j];
+                        pre_p0[(size_t) n_pre] = slot_pos[(size_t) j];
+                        pre_nn[(size_t) n_pre] = 0;
+                        pre_j[(size_t) n_pre] = j;
+                        ++n_pre;
+                    }
+                }
+                if (n_pre > 0) {
+                    std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                            strata::poly::DFlash2Drafter::kMaxDrafts>
+                        pre_d{};
+                    if (engine.draft_batch_df2(pre_s.data(), pre_a.data(), pre_p0.data(), pre_nn.data(), n_pre, W,
+                                               pre_d.data(), nullptr, false, nullptr)) {
+                        for (int m = 0; m < n_pre; ++m) {
+                            const int j = pre_j[(size_t) m];
+                            for (int d = 0; d < W; ++d)
+                                slot_df2_d[(size_t) j][(size_t) d] =
+                                    pre_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                            slot_df2_n[(size_t) j] = W;
+                        }
+                    }
+                }
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_seqs{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_counts{};
+                std::array<uint8_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pad{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_first{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_pos0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_eff_w{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> b_kept{};
+                std::vector<int32_t> b_toks((size_t) P * (size_t) (1 + W), 0);
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    const int eff_w = std::min(W, slot_df2_n[(size_t) j]);
+                    b_seqs[(size_t) i] = live[(size_t) i];
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 0;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = slot_pos[(size_t) j];
+                    b_eff_w[(size_t) i] = eff_w;
+                    b_toks[(size_t) b_first[(size_t) i]] = next[(size_t) j];
+                    for (int d = 0; d < W; ++d) {
+                        b_toks[(size_t) (b_first[(size_t) i] + 1 + d)] =
+                            (d < eff_w) ? slot_df2_d[(size_t) j][(size_t) d] : 0;
+                    }
+                }
+                for (int i = n_live; i < P; ++i) {
+                    b_seqs[(size_t) i] = pad_seqs[(size_t) (i - n_live)];
+                    b_counts[(size_t) i] = 1 + W;
+                    b_pad[(size_t) i] = 1;
+                    b_first[(size_t) i] = i * (1 + W);
+                    b_pos0[(size_t) i] = 0;
+                    b_eff_w[(size_t) i] = 0;
+                    b_kept[(size_t) i] = 0;
+                }
+                engine.step_picks();
+                engine.step_batch(b_seqs.data(), b_toks.data(), b_counts.data(), P, b_pad.data());
+                ++steps;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    const int row0 = b_first[(size_t) i];
+                    const int eff_w = b_eff_w[(size_t) i];
+                    got[(size_t) j].push_back(next[(size_t) j]);
+                    ++tokens;
+                    int kept_n = 1;
+                    int32_t t = engine.picked(row0);
+                    offered += eff_w;
+                    for (int d = 0; d < eff_w; ++d) {
+                        if ((long long) got[(size_t) j].size() >= wants[(size_t) j]) {
+                            if (t == b_toks[(size_t) (row0 + 1 + d)]) ++right;
+                            break;
+                        }
+                        if (t != b_toks[(size_t) (row0 + 1 + d)]) break;
+                        got[(size_t) j].push_back(t);
+                        ++tokens;
+                        ++right;
+                        ++kept_n;
+                        t = engine.picked(row0 + 1 + d);
+                    }
+                    next[(size_t) j] = t;
+                    b_kept[(size_t) i] = kept_n;
+                    slot_pos[(size_t) j] += kept_n;
+                    slot_df2_n[(size_t) j] = 0;
+                }
+                engine.keep_step_batch(b_kept.data());
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_s{};
+                std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_a{};
+                std::array<int64_t, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_p0{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_nn{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_f{};
+                std::array<int, strata::poly::DFlash2Drafter::kMaxBatchSlots> post_j{};
+                int n_post = 0;
+                for (int i = 0; i < n_live; ++i) {
+                    const int j = live[(size_t) i] - 1;
+                    if ((long long) got[(size_t) j].size() < wants[(size_t) j]) {
+                        post_s[(size_t) n_post] = b_seqs[(size_t) i];
+                        post_a[(size_t) n_post] = next[(size_t) j];
+                        post_p0[(size_t) n_post] = b_pos0[(size_t) i];
+                        post_nn[(size_t) n_post] = b_kept[(size_t) i];
+                        post_f[(size_t) n_post] = b_first[(size_t) i];
+                        post_j[(size_t) n_post] = j;
+                        ++n_post;
+                    }
+                }
+                if (n_post > 0) {
+                    const int next_tp =
+                        use_fixed_graph ? strata::poly::poly_df2_prefix_bucket(n_post - 1, total_slots, n_post, 2, 1)
+                                        : 0;
+                    const int next_p = (next_tp > n_post) ? next_tp : n_post;
+                    const int next_w =
+                        (n_post >= 2)
+                            ? strata::poly::poly_df2_bucket_extra(df2_cfg, next_p, block_cap, block_cap, block_cap,
+                                                                  max_rows)
+                            : 1;
+                    if (next_w > 0) {
+                        std::array<int32_t, strata::poly::DFlash2Drafter::kMaxBatchSlots *
+                                                strata::poly::DFlash2Drafter::kMaxDrafts>
+                            post_d{};
+                        if (engine.draft_batch_df2(post_s.data(), post_a.data(), post_p0.data(), post_nn.data(), n_post,
+                                                   next_w, post_d.data(), nullptr, true, post_f.data())) {
+                            for (int m = 0; m < n_post; ++m) {
+                                const int j = post_j[(size_t) m];
+                                for (int d = 0; d < next_w; ++d)
+                                    slot_df2_d[(size_t) j][(size_t) d] =
+                                        post_d[(size_t) m * strata::poly::DFlash2Drafter::kMaxDrafts + (size_t) d];
+                                slot_df2_n[(size_t) j] = next_w;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        for (size_t i = 0; i < live.size(); ++i) got[(size_t) live[i] - 1].push_back(feed[i]);
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
@@ -5703,6 +6835,8 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 t = engine.picked((int) row + 1);
             }
             next[j] = t;
+            slot_pos[j] += kept[i];
+            slot_df2_n[j] = 0;
             row += guessed ? 2 : 1;
         }
         if (guessing) engine.keep_step(kept.data());
@@ -5712,6 +6846,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     if (guessing)
         std::fprintf(stderr, "check-batch: --batch-mtp: %lld steps, %lld of %lld guesses right\n", steps, right,
                      offered);
+    else if (use_batch_df2 && offered > 0)
+        std::fprintf(stderr, "check-batch: batch-df2: %lld steps, %lld of %lld drafts right (%.1f%%)\n", steps, right,
+                     offered, 100.0 * (double) right / (double) offered);
     int rc = 0;
     for (int j = 0; j < k; ++j) {
         size_t same = 0;
@@ -5724,9 +6861,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %lld tokens in all in %.0f ms\n",
                      k, read_ms, steps, tokens, step_ms);
     else
-        std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %d tokens in %.0f ms (%.1f tok/s "
+        std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %lld tokens in %.0f ms (%.1f tok/s "
                              "together)\n",
-                     k, read_ms, max_new, k, step_ms, step_ms > 0 ? 1000.0 * (double) (max_new * k) / step_ms : 0.0);
+                     k, read_ms, steps, tokens, step_ms, step_ms > 0 ? 1000.0 * (double) tokens / step_ms : 0.0);
     return rc;
 }
 
@@ -5864,8 +7001,8 @@ void usage() {
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
-                 "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+: native unrotated E2M1 + UE4M3 per\n"
-                 "                         16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
+                 "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+ and Apple Silicon Metal: native unrotated\n"
+                 "                         E2M1 + UE4M3 per 16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"

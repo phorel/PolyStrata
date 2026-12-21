@@ -55,6 +55,7 @@
 
 #if defined(GGML_USE_HIP) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #define STRATA_MMQ_OWN_HIP 1
+#include "mmq_hip_wmma.hpp"
 #endif
 
 namespace strata::poly {
@@ -374,8 +375,16 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
         return nvfp4_x2_mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
                                from);
 #endif
-    if (!int8_rows(ggml_type, w_cols) ||
-        !kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
+    if (!int8_rows(ggml_type, w_cols))
+        throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
+                                 std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
+                                 std::to_string(w_cols) + "] at offsets");
+#ifdef STRATA_MMQ_OWN_HIP
+    if (hip_i8_k128_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
+                            ids, dst, ld_dst, stream, from, at))
+        return;
+#endif
+    if (!kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
                                      ids, dst, ld_dst, stream, from, at))
         throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                  std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
@@ -476,6 +485,11 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
             host_bounds = nullptr;
     }
     if (int8_rows(ggml_type, w_cols)) {   // straight to dst's rows
+#ifdef STRATA_MMQ_OWN_HIP
+        if (hip_i8_k128_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
+                                (int) max_rows, ids, dst, ld_dst, stream, from))
+            return;
+#endif
         if (!kernels::gemm_iq_i8_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
                                          (int) max_rows, ids, dst, ld_dst, stream, from))
             throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
