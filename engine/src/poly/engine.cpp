@@ -10944,6 +10944,7 @@ void Engine::follow(int written) {
         }
     }
 #endif
+    mirror_heal();
     int n_free = 0;
     for (int j = 0; j < n_swap_; ++j) {
         Swap& s = swap_[(size_t) j];
@@ -11078,9 +11079,10 @@ void Engine::follow(int written) {
             if ((s->spare = mirror_take(out_il))) s->out = (int64_t) out_il * (int64_t) ne + out_e;
             else lock_queue(out_il, out_e);
         }
-        // card_far_: the outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call
-        // routed on the card while the swap is on its way finds it there; the upload waits for that copy
-        if (card_far_ && s->spare) {
+        // The outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call that meets it
+        // while the swap is on its way finds it there; the upload waits for that copy.  Made with the upload, the
+        // copy left the CPU experts the mapped file until then: 1.6 GB read from the SSD in 13 s of an answer.
+        if (s->spare) {
             ck(cudaMemcpyAsync(s->spare, s->slot, layers_[(size_t) out_il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)),
                "expert upload");
             ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
@@ -11813,6 +11815,15 @@ void Engine::load(const Options& o) {
     tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
+#if defined(__linux__)
+    // An answer reads one row here for each new token, and the kernel's readahead brought up to 4 MiB with it (btrfs):
+    // 475 MB read in 26 s of answers for the rows of a few hundred tokens.  As the PLE table's (load_geometry()).
+    if (gg_->find("output.weight")) {
+        const uintptr_t from = ((uintptr_t) tok_embd_ + 4095) & ~(uintptr_t) 4095;
+        const uintptr_t to = ((uintptr_t) tok_embd_ + (size_t) n_vocab_ * tok_row_) & ~(uintptr_t) 4095;
+        if (to > from) (void) madvise((void*) from, to - from, MADV_RANDOM);
+    }
+#endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (wide_mmvq::enabled()) {
@@ -19480,9 +19491,31 @@ void Engine::build_mirror() {
 #endif
 }
 
+// With no spare slot left, the copy of an expert that is in VRAM is given up: nothing reads it there.  A prompt that
+// takes the cache's VRAM can send out more experts of one slot size than build_mirror() kept spares for, and one that
+// left with no copy was read from the mapped file until the cache took it back: 27 to 50 of ThinkingCap PH-K3LITE's.
 uint8_t* Engine::mirror_take(int il) {
     const int c = layers_[(size_t) il].trade;
-    if (mirror_spare_.empty() || c < 0 || mirror_spare_[(size_t) c].empty()) return nullptr;
+    if (mirror_spare_.empty() || c < 0) return nullptr;
+    if (mirror_spare_[(size_t) c].empty() && !refills_mirror() && !loan_ret_.active()) {
+        const size_t ne = (size_t) n_expert_, n = mirror_of_.size();
+        for (size_t k = 0; k < n && mirror_spare_[(size_t) c].empty(); ++k) {
+            const size_t i = (mirror_at_ + k) % n;
+            const Layer& L = layers_[i / ne];
+            if (L.trade != c || !mirror_of_[i] || !L.slot[i % ne]) continue;
+            mirror_give((int) (i / ne), (int) (i % ne));
+            mirror_at_ = i + 1;
+        }
+    }
+    if (mirror_spare_[(size_t) c].empty()) {   // a wider slot holds it too, and is this size's from then on
+        for (size_t w = 0; w < mirror_spare_.size(); ++w)
+            if (mirror_stride_[w] > mirror_stride_[(size_t) c] && !mirror_spare_[w].empty()) {
+                uint8_t* s = mirror_spare_[w].back();
+                mirror_spare_[w].pop_back();
+                return s;
+            }
+        return nullptr;
+    }
     uint8_t* s = mirror_spare_[(size_t) c].back();
     mirror_spare_[(size_t) c].pop_back();
     return s;
@@ -19494,7 +19527,8 @@ uint8_t* Engine::mirror_take(int il) {
 // cache's VRAM: on a 4090 held to 12 GiB the first reads of Qwen3.6 UD-Q3_K_M were 5-30% slower than the default's.
 void Engine::lock_queue(int il, int e) {
     const size_t k = (size_t) il * (size_t) n_expert_ + (size_t) e;
-    if (!lock_thread_.joinable() || lock_asked_[k]) return;
+    if (!lock_thread_.joinable()) return mirror_lost_.push_back((int64_t) k);
+    if (lock_asked_[k]) return;
     lock_asked_[k] = 1;
     {
         std::lock_guard<std::mutex> l(lock_m_);
@@ -19612,6 +19646,38 @@ void Engine::lock_settle() {
         lock_asked_[(size_t) k] = 0;
         if (!mirror_of_[(size_t) k]) mirror_of_[(size_t) k] = s;
         else mirror_spare_[(size_t) layers_[(size_t) k / (size_t) n_expert_].trade].push_back(s);
+    }
+}
+
+// The experts that left the card with no slot for their copy get one from the files once a spare is there again, two a
+// call of follow(): until then each use of one reads the mapping, whose pages the system may have dropped.
+void Engine::mirror_heal() {
+    if (mirror_lost_.empty() || mirror_of_.empty() || loan_ret_.active()) return;
+    const size_t ne = (size_t) n_expert_;
+    bool synced = false;
+    int left = 2;
+    for (size_t i = 0; i < mirror_lost_.size() && left > 0;) {
+        const size_t k = (size_t) mirror_lost_[i], e = k % ne;
+        const Layer& L = layers_[k / ne];
+        const bool done = mirror_of_[k] || L.slot[e] || (!coming_.empty() && coming_[k]);
+        if (!done && mirror_spare_[(size_t) L.trade].empty()) {
+            ++i;
+            continue;
+        }
+        if (!done) {
+            if (!std::exchange(synced, true)) sync_st("the expert cache");   // a copy that still reads the spare
+            uint8_t* const s = mirror_take((int) (k / ne));
+            const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                if (!read_file(dst, src, n)) std::memcpy(dst, src, n);
+            };
+            get(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            get(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+            get(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+            mirror_of_[k] = s;
+            --left;
+        }
+        mirror_lost_[i] = mirror_lost_.back();
+        mirror_lost_.pop_back();
     }
 }
 

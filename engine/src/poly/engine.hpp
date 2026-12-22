@@ -1886,7 +1886,8 @@ protected:
     const uint8_t* mirror(int il, int e) const {
         return mirror_of_.empty() ? nullptr : mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     }
-    uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
+    void mirror_heal();                       ///< copies for the experts that left VRAM without one
+    uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, else one of an expert in VRAM, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();
     void lock_settle();                       ///< the copies lock_loop() has made, the mirror's now
@@ -2262,6 +2263,8 @@ protected:
     std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's pinned memory
     std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
+    std::vector<int64_t> mirror_lost_;                  ///< experts out of VRAM with no slot, for mirror_heal()
+    size_t mirror_at_ = 0;                              ///< where mirror_take() looks next for a copy to give up
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
