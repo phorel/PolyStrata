@@ -7916,6 +7916,13 @@ void Engine::fill_expert_cache() {
     std::jthread ahead;
     int ahead_il = -1;
 #endif
+    // The draft layer's slots come first, though its experts are loaded last.  shrink_cache() cuts the cache from its
+    // end, where the first prompt's loan took all of them, and follow() trades slots of one size only: with no expert
+    // of the draft layer's size left in VRAM, none came back.
+    size_t draft_at = exp_at_;
+    if (draft_)
+        for (const Cand& c : taken)
+            if (c.il == n_layer_) exp_at_ += c.bytes;
     std::vector<uint8_t> mx_tmp;
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
@@ -7936,8 +7943,9 @@ void Engine::fill_expert_cache() {
             }
         }
 #endif
-        uint8_t* s = exp_ + exp_at_;
-        exp_at_ += c.bytes;
+        size_t& at = draft_ && c.il == n_layer_ ? draft_at : exp_at_;
+        uint8_t* s = exp_ + at;
+        at += c.bytes;
         const size_t e = (size_t) c.e;
         const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
         const uint8_t* u_src = L.exp_up + e * L.u_stride;
@@ -10089,6 +10097,13 @@ double Engine::probe_h2d_gbps() {
     }
     std::memset(h, 0, kProbeBytes);
     double best_gbps = 0.0;
+    // An idle card's link runs at gen1 and takes a while under load to reach its own speed: on an RTX 2060 SUPER the
+    // bursts below measured 3.3 GB/s in most loads and 13 GB/s after this (300 ms of it was too short once in 12 loads).
+    for (const Clock::time_point w0 = Clock::now(); ms_since(w0) < 1000.0;) {
+        if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
+            cudaStreamSynchronize(cs(st_)) != cudaSuccess)
+            break;   // the bursts below meet the same error
+    }
     // 1 warmup + 3 timed H2D bursts, take peak burst bandwidth (matches Basalt 6add595e).
     for (int it = 0; it < 4; ++it) {
         const Clock::time_point t0 = Clock::now();

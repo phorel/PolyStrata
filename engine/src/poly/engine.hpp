@@ -170,7 +170,7 @@ struct Options {
                                   ///< below 0: as the two took the time between them; 0: none
     int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded;
-                                  ///< -1: Engine::default_swaps() (64; Inkling 2: 128 on CUDA/HIP)
+                                  ///< -1: Engine::default_swaps() (64; Inkling 2 and Qwen4: 128 on CUDA/HIP)
     bool swap_adaptive = false;   ///< opt-in: throttle follow() expert swap bursts by available host RAM to avoid
                                   ///< unified-memory swap stalls (--swap-adaptive / STRATA_METAL_SWAP_ADAPTIVE=1)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
@@ -1303,7 +1303,7 @@ protected:
     /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
     /// accounts for them in RAM-tightness checks.
     virtual size_t extra_file_bytes() const { return 0; }
-    /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
+    /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2 and Qwen4).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
     virtual int default_swaps() const { return 64; }

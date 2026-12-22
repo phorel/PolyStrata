@@ -48,6 +48,12 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     bool card_cache_bias() const override { return true; }
+#if !defined(STRATA_GPU_METAL)
+    // Measured with 2,470 of 10,496 experts in VRAM (RTX 2060 SUPER, PCIe 3.0): 12% of the experts missed in place of
+    // 16% with 128 tokens and 8 swaps, 83 tokens/s in place of 80.  24 tokens missed fewer still and was slower.
+    int swap_half() const override { return warm_half_ > 0 ? warm_half_ : 48; }
+    int default_swaps() const override { return 128; }   // before the PCIe probe scales it: 34 at 13 GB/s
+#endif
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
