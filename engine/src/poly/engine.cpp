@@ -12056,9 +12056,15 @@ void Engine::follow(int written) {
             if ((s->spare = mirror_take(out_il))) s->out = (int64_t) out_il * (int64_t) ne + out_e;
             else lock_queue(out_il, out_e);
         }
-        // card_far_: the outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call
-        // routed on the card while the swap is on its way finds it there; the upload waits for that copy
-        if (card_far_ && s->spare) {
+        // The outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call that meets it
+        // while the swap is on its way finds it there and not in the mapped file; the upload waits for that copy.
+        // Metal keeps this to card_far_: not measured there.
+#if defined(STRATA_GPU_METAL)
+        const bool copy_now = card_far_ && s->spare;
+#else
+        const bool copy_now = s->spare != nullptr;
+#endif
+        if (copy_now) {
 #if defined(STRATA_GPU_METAL)
             if (layers_[(size_t) out_il].planar_q6_n8) {
                 std::fprintf(stderr,
