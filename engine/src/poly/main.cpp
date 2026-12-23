@@ -8,6 +8,7 @@
 #include "conversations.hpp"
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
+#include "bell_obs.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
@@ -1202,6 +1203,7 @@ struct Session {
         int64_t gave_way = -1;   // where `between` stopped the read
         int64_t guessed = 0, guessed_right = 0;
         double prompt_ms = 0, decode_ms = 0;
+        strata::poly::DecodeStatsDelta decode_stats{};
         const char* finish = "length";
         bool ephemeral_refused = false;
     };
@@ -1388,8 +1390,9 @@ struct Session {
         }
 
         t0 = Clock::now();
+        const strata::poly::Stats st_pre = engine.stats();
         Clock::time_point dec_win_t0 = t0;
-        strata::poly::Stats dec_win_st = trace_events ? engine.stats() : strata::poly::Stats{};
+        strata::poly::Stats dec_win_st = trace_events ? st_pre : strata::poly::Stats{};
         int64_t dec_win_tok0 = 0;
         int64_t dec_win_doff0 = 0;
         int64_t dec_win_dacc0 = 0;
@@ -1502,6 +1505,7 @@ struct Session {
         const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
                                 (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
         wide.start();
+        int64_t decode_steps = 0;
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
             const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
@@ -1573,6 +1577,7 @@ struct Session {
             int64_t prefetched_pos = -1;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
+                ++decode_steps;
                 maybe_shrink_host_ram(false);
                 // Native thinking budget gate: disable GPU argmax while soft bias or hard injection is active,
                 // and cap speculative windows so drafts never overshoot the soft/hard boundary.
@@ -2423,6 +2428,9 @@ struct Session {
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
+        const strata::poly::Stats st_post = engine.stats();
+        r.decode_stats =
+            strata::poly::compute_decode_stats_delta(st_pre, st_post, r.produced, r.guessed_right, decode_steps);
         return r;
     }
 };
@@ -6523,6 +6531,15 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
                  st.route_wait_ms / (double) std::max<int64_t>(st.tokens, 1), (long long) st.swapped_experts,
                  (long long) st.ahead_sent, (long long) st.ahead_used, (long long) st.tail_experts,
                  (long long) r.guessed_right, (long long) r.guessed);
+    const strata::poly::DecodeStatsDelta& dec = r.decode_stats;
+    if (strata::poly::should_print_decode_only(r.produced, dec.gpu_experts, dec.cpu_experts)) {
+        std::fprintf(stderr,
+                     "decode-only: experts from VRAM %.1f%% (%lld/%lld), CPU experts %.2f ms/gen-token, "
+                     "router wait %.2f ms/gen-token, %lld experts swapped (%.2f/step)\n",
+                     dec.vram_hit_pct, (long long) dec.gpu_experts, (long long) dec.total_experts,
+                     dec.cpu_ms_per_gen_token, dec.route_wait_ms_per_gen_token,
+                     (long long) dec.swapped_experts, dec.swaps_per_step);
+    }
     if (st.tmac_cpu_experts > 0)
         std::fprintf(stderr, "strata-poly: cold T-MAC LUT handled %lld of %lld CPU expert calls (%.1f%%)\n",
                      (long long) st.tmac_cpu_experts, (long long) st.cpu_experts,
