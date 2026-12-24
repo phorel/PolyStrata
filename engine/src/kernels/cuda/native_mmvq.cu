@@ -1925,11 +1925,15 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         return true;
     }
 }
+#include "load_ahead.cuh"
 #endif
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if !defined(__HIPCC__)
+    if (la_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_LOAD_AHEAD (sm_75)
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
@@ -3733,6 +3737,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Q5KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    if (la_launch<Q5KTraits, 1>(w, x, y, n_in, n_out, s)) { launch_check(); return; }
+#endif
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -4006,6 +4013,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Q4KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    if (la_launch<Q4KTraits, 1>(w, x, y, n_in, n_out, s)) { launch_check(); return; }
+#endif
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -4268,6 +4278,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    if (la_launch<Q6KTraits, 1>(w, x, y, n_in, n_out, s)) { launch_check(); return; }
+#endif
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -4485,6 +4498,47 @@ __global__ void native_mmvq_mixed_rows_kernel(MmvqMixed m, int n_in) {
 }
 #endif
 
+// native_mmvq_mixed() and native_mmvq_mixed_rows() load-first (load_ahead.cuh): blockIdx.x counts groups of ROWS rows of
+// all the matrices.  KIND: the kind of every matrix, or 4 when they differ.
+template<int NCOLS, int ROWS, int KIND>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void la_mixed_kernel(MmvqMixed m, int n_in) {
+    const int row = ROWS * int(blockIdx.x);
+    int j = 0;
+    while (row >= m.a.first[j + 1]) ++j;
+    const int row0 = row - m.a.first[j], n_out = m.a.first[j + 1] - m.a.first[j];
+    __shared__ float part[WARPS][NCOLS][ROWS][WARP];   // one for all the kinds
+    const auto run = [&](auto f) {
+        using F = decltype(f);
+        la_rows<F, NCOLS, ROWS>(static_cast<const typename F::Block*>(m.a.w[j]), m.a.x[j], m.a.y[j], row0, n_in, n_out, part);
+    };
+    switch (KIND < 4 ? KIND : m.kind[j]) {
+    case 0: run(SmallTraits<Q80Block, 8>{}); break;
+    case 1: run(Q4KTraits{}); break;
+    case 2: run(Q5KTraits{}); break;
+    default: run(Q6KTraits{}); break;
+    }
+}
+template<int NCOLS>
+bool la_mixed_launch(const MmvqMixed& a, int count, int n_in, cudaStream_t s) {
+    constexpr int ROWS = NCOLS <= 4 ? 8 : 4;
+    if (!g_multi_exact || !la_on()) return false;
+    int kind = a.kind[0];
+    for (int j = 0; j < count; ++j) {
+        if (a.a.first[j + 1] % ROWS != 0) return false;
+        if (a.kind[j] != kind) kind = 4;
+    }
+    const dim3 grid(unsigned(a.a.first[count] / ROWS)), threads(WARP, WARPS);
+    switch (kind) {
+    case 0: la_mixed_kernel<NCOLS, ROWS, 0><<<grid, threads, 0, s>>>(a, n_in); break;
+    case 1: la_mixed_kernel<NCOLS, ROWS, 1><<<grid, threads, 0, s>>>(a, n_in); break;
+    case 2: la_mixed_kernel<NCOLS, ROWS, 2><<<grid, threads, 0, s>>>(a, n_in); break;
+    case 3: la_mixed_kernel<NCOLS, ROWS, 3><<<grid, threads, 0, s>>>(a, n_in); break;
+    default: la_mixed_kernel<NCOLS, ROWS, 4><<<grid, threads, 0, s>>>(a, n_in); break;
+    }
+    return true;
+}
+
 // Where native_mmvq() of one column runs the one-row-a-block kernel for this type and width: its kind, else -1.
 template<typename F>
 int mixed_kind_of(int kind, int n_in) { return n_in % F::DIV == 0 && n_in / F::DIV >= F::BPI ? kind : -1; }
@@ -4539,6 +4593,7 @@ bool native_mmvq_mixed(const int* types, const NativeMmvqMany& m, int n_in, void
     MmvqMixed a;
     if (!mixed_args(types, m, n_in, a)) return false;
     validate_stream(stream);
+    if (la_mixed_launch<1>(a, m.count, n_in, static_cast<cudaStream_t>(stream))) { launch_check(); return true; }
     native_mmvq_mixed_kernel<<<unsigned(a.a.first[m.count]), dim3(WARP, WARPS), 0, static_cast<cudaStream_t>(stream)>>>(
         a, n_in);
     launch_check();
@@ -4569,13 +4624,13 @@ bool native_mmvq_mixed_rows(const int* types, const NativeMmvqMany& m, int n_in,
     const dim3 grid(unsigned(a.a.first[m.count])), threads(WARP, WARPS);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-    case 2: launch_pdl(native_mmvq_mixed_rows_kernel<2>, grid, threads, 0, s, a, n_in); break;
-    case 3: launch_pdl(native_mmvq_mixed_rows_kernel<3>, grid, threads, 0, s, a, n_in); break;
-    case 4: launch_pdl(native_mmvq_mixed_rows_kernel<4>, grid, threads, 0, s, a, n_in); break;
-    case 5: launch_pdl(native_mmvq_mixed_rows_kernel<5>, grid, threads, 0, s, a, n_in); break;
-    case 6: launch_pdl(native_mmvq_mixed_rows_kernel<6>, grid, threads, 0, s, a, n_in); break;
-    case 7: launch_pdl(native_mmvq_mixed_rows_kernel<7>, grid, threads, 0, s, a, n_in); break;
-    default: launch_pdl(native_mmvq_mixed_rows_kernel<8>, grid, threads, 0, s, a, n_in); break;
+    case 2: if (!la_mixed_launch<2>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<2>, grid, threads, 0, s, a, n_in); break;
+    case 3: if (!la_mixed_launch<3>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<3>, grid, threads, 0, s, a, n_in); break;
+    case 4: if (!la_mixed_launch<4>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<4>, grid, threads, 0, s, a, n_in); break;
+    case 5: if (!la_mixed_launch<5>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<5>, grid, threads, 0, s, a, n_in); break;
+    case 6: if (!la_mixed_launch<6>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<6>, grid, threads, 0, s, a, n_in); break;
+    case 7: if (!la_mixed_launch<7>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<7>, grid, threads, 0, s, a, n_in); break;
+    default: if (!la_mixed_launch<8>(a, m.count, n_in, s)) launch_pdl(native_mmvq_mixed_rows_kernel<8>, grid, threads, 0, s, a, n_in); break;
     }
     launch_check();
     return true;

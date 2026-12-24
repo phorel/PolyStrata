@@ -10,6 +10,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "../kernels/cuda/s26_tsum.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -4521,6 +4522,9 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
     q8_put(q8 + (size_t) t * (size_t) (d_inner >> 5), idx, y);
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#include "qwen4_gr_la.cuh"
+#endif
 }  // namespace
 
 #if !defined(STRATA_HIP_GFX906)
@@ -4548,6 +4552,13 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (xq && xn && n_embd == 2048 && gr_la_on()) {
+        q4_gr_norm_la_kernel<false><<<rows * hc, 256, 0, cs(stream)>>>(const_cast<float*>(r), nullptr, nullptr, w_norm, xn, (QB*) xq, hc, eps);
+        launched("q4_gr_norm_la");
+        return;
+    }
+#endif
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
@@ -4577,6 +4588,13 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (xq && xn && n_embd == 2048 && gr_la_on()) {
+        q4_gr_norm_la_kernel<true><<<rows * hc, 256, 0, cs(stream)>>>(r, block_out, prev_inject, w_norm, xn, (QB*) xq, hc, eps);
+        launched("q4_gr_norm_la");
+        return;
+    }
+#endif
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) xq, (void*) nullptr, n_embd, hc, rows, eps, (float*) nullptr);
@@ -5545,6 +5563,14 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
 
     if (w_type == kTypeQ8_0_Id) {
         if (!xn_xq || (hc_dim % 32) != 0) return false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (fast && hc_dim == 8192 && gr_la_on()) {
+            gr_la_rows(rows, [&](auto t) { gr_la_down<decltype(t)::value>(w, xn_xq, lo, inject, n_out, hc_lr, hc, cs(stream)); });
+            launched("q4_gr_down_q8_la");
+            finish_fast_q8();
+            return true;
+        }
+#endif
         if (rows == 1) launch_gr_down_q8<1>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         else if (rows <= 2) launch_gr_down_q8<2>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         else if (rows <= 4) launch_gr_down_q8<4>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
@@ -5659,6 +5685,11 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                 return true;
             }
             if (rows > 8) return false;
+            if (hc == 4 && hc_lr == 256 && ov < 0 && gr_la_on()) {
+                gr_la_rows(rows, [&](auto t) { gr_la_up<decltype(t)::value>(w_up, lo_xq, xn, mixed, mixed_xq, n_embd, cs(stream)); });
+                launched("q4_gr_up_q6k_la");
+                return true;
+            }
 #endif
             if (wide_sm) {
                 if (rows == 1) launch_gr_up_q6k<1>(w_up, lo_xq, xn, mixed, nullptr, nullptr, blocks4, n_embd, hc, hc_lr, rows, stream);
