@@ -8,6 +8,9 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -23,6 +26,27 @@ namespace strata::poly {
 
 #ifdef STRATA_POLY_SAMPLER_STANDALONE
 int most_likely(const float* logits, int n);
+#endif
+
+/// The first i' >= i, in steps of 32, whose 32 values hold one above `worst` (or fewer than 32 are left).
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2"))) inline int skip_below_avx2(const float* v, int i, int n, float worst) {
+    const __m256 w = _mm256_set1_ps(worst);
+    for (; i + 32 <= n; i += 32) {
+        const __m256 a = _mm256_or_ps(_mm256_cmp_ps(_mm256_loadu_ps(v + i), w, _CMP_GT_OQ),
+                                      _mm256_cmp_ps(_mm256_loadu_ps(v + i + 8), w, _CMP_GT_OQ));
+        const __m256 b = _mm256_or_ps(_mm256_cmp_ps(_mm256_loadu_ps(v + i + 16), w, _CMP_GT_OQ),
+                                      _mm256_cmp_ps(_mm256_loadu_ps(v + i + 24), w, _CMP_GT_OQ));
+        if (_mm256_movemask_ps(_mm256_or_ps(a, b))) break;
+    }
+    return i;
+}
+inline int skip_below(const float* v, int i, int n, float worst) {
+    static const bool avx2 = __builtin_cpu_supports("avx2");
+    return avx2 ? skip_below_avx2(v, i, n, worst) : i;
+}
+#else
+inline int skip_below(const float*, int i, int, float) { return i; }
 #endif
 
 struct Sampling {
@@ -324,7 +348,10 @@ private:
                     const int any = (int) (p[0] > worst) | (int) (p[1] > worst) | (int) (p[2] > worst) |
                                     (int) (p[3] > worst) | (int) (p[4] > worst) | (int) (p[5] > worst) |
                                     (int) (p[6] > worst) | (int) (p[7] > worst);
-                    if (!any) continue;
+                    if (!any) {
+                        i = skip_below(logits, i + 8, n_vocab, worst) - 8;
+                        continue;
+                    }
                     for (int j = 0; j < 8; ++j) {
                         const float v = p[j];
                         if (v > worst) {

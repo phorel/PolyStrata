@@ -1605,6 +1605,7 @@ Engine::~Engine() {
     // synchronizing any streams so teardown never deadlocks or aborts the GPU/rocBLAS context.
     if (bell_pending_) bell_unwind();
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
+    if (out_st_) cudaStreamSynchronize(cs(out_st_));
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
@@ -1720,6 +1721,8 @@ Engine::~Engine() {
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     blas_destroy(blas_);
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
+    if (out_ev_) cudaEventDestroy((cudaEvent_t) out_ev_);
+    if (out_st_) cudaStreamDestroy(cs(out_st_));
     if (up_) cudaStreamDestroy(cs(up_));
     if (rs_) cudaStreamDestroy(cs(rs_));
     if (st_) cudaStreamDestroy(cs(st_));
@@ -3167,7 +3170,7 @@ bool Engine::metal_predict_partial_cache() const {
 void Engine::metal_sync_memory() {
     settle_swaps();
     if (bell_pending_) bell_serve();
-    for (void* s : {st_, up_, rs_, swap_st_})
+    for (void* s : {st_, up_, rs_, swap_st_, out_st_})
         if (s) ck(cudaStreamSynchronize(cs(s)), "moving Metal allocations");
 }
 
@@ -4936,6 +4939,7 @@ void Engine::cover_all(int64_t end) {
 
 bool Engine::swaps_in_flight() const {
     if (!swap_ || n_swap_ <= 0) return false;
+    if (!leaving_.empty()) return true;
     for (int j = 0; j < n_swap_; ++j) {
         if (swap_[(size_t) j].at.load(std::memory_order_acquire) != Swap::kFree) return true;
     }
@@ -5230,8 +5234,18 @@ size_t Engine::release_card_kv() {
     return 0;
 }
 
-// Every expert on its way into the cache arrives and takes its slot.
-void Engine::settle_swaps() {
+// The trades whose outgoing expert is still being copied to RAM are off: it keeps its slot.
+void Engine::cancel_leaving() {
+    for (const Leaving& v : leaving_) {
+        coming_[(size_t) v.in_il * (size_t) n_expert_ + (size_t) v.in_e] = 0;
+        mirror_spare_[(size_t) layers_[(size_t) v.out_il].trade].push_back(v.spare);
+    }
+    leaving_.clear();
+}
+
+// Every expert on its way into the cache arrives and takes its slot.  With `cancel` nothing is on its way out either;
+// without it the next follow() gives the slots of the ones that are out to the experts they were traded for.
+void Engine::settle_swaps(bool cancel) {
     OnCard here(device_, split_);
     finish_async_loan_return(true);
     if (n_swap_ == 0) return;
@@ -5252,6 +5266,10 @@ void Engine::settle_swaps() {
         throw std::runtime_error(msg);
     }
     ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
+    if (!leaving_.empty()) {
+        ck(cudaStreamSynchronize(cs(out_st_)), "expert upload");
+        if (cancel) cancel_leaving();
+    }
     follow(0);
 }
 
@@ -8057,6 +8075,12 @@ void Engine::start_swaps() {
     cudaStream_t up = nullptr;
     ck(cudaStreamCreateWithFlags(&up, cudaStreamNonBlocking), "cudaStreamCreate");
     swap_st_ = up;
+    cudaStream_t out = nullptr;
+    ck(cudaStreamCreateWithFlags(&out, cudaStreamNonBlocking), "cudaStreamCreate");
+    out_st_ = out;
+    cudaEvent_t out_ev = nullptr;
+    ck(cudaEventCreateWithFlags(&out_ev, cudaEventDisableTiming), "cudaEventCreate");
+    out_ev_ = out_ev;
     for (; n_swap_ < opt_.expert_swaps; ++n_swap_) {
         ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].done, cudaEventDisableTiming), "cudaEventCreate");
         ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].freed, cudaEventDisableTiming), "cudaEventCreate");
@@ -9267,13 +9291,30 @@ void Engine::take_prompt(int need_rows) {
     }
     const size_t prev_prompt = prompt_map_.mapped;
     const size_t prev_work = work_map_.mapped;
+    // The driver can refuse a piece that the free VRAM it reports would hold: with 75 MiB to spare (a reserve of 300)
+    // it refused 1,102 MiB on an 8 GB card, and every request after it.  The cache then gives up more until it fits.
+    const auto map = [&](Mapped& m, size_t bytes, const char* what) {
+        for (;;) {
+            try {
+                return vmm_map(m, bytes, SIZE_MAX, what);
+            } catch (const std::runtime_error&) {
+                const size_t had = arena_.mapped;
+                if (exp_ && had > 0) shrink_cache(size_t(128) << 20);
+                if (arena_.mapped >= had) throw;
+                held_is_budget();
+                prompt_cut_ += had - arena_.mapped;
+                std::fprintf(stderr, "strata-poly: the card refused %s: the expert cache gives up %zu MiB more\n", what,
+                             (had - arena_.mapped) >> 20);
+            }
+        }
+    };
     if (need_prompt) {
-        vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
+        map(prompt_map_, want_bytes, "a prompt's buffers");
         prompt_lent_ = false;
     }
     if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
     if (work_lent_) {
-        vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
+        map(work_map_, work_bytes_, "the prompt products' work memory");
         work_lent_ = false;
     }
     if (!pool_on_ || !pool_claimed_) {
@@ -9518,7 +9559,14 @@ void Engine::end_read() {
                 unmapped_any = true;
             }
         }
-        if (exp_ && reclaim > 0) {
+        // A cut the card had no room to give back is tried again twice a second, not at every call of an answer: asking
+        // the driver what is free took 0.16 ms of each.
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (exp_ && reclaim > 0 && !unmapped_any && now_ms - regrow_ms_ < 500) {
+            stage_cut_ += reclaim;
+        } else if (exp_ && reclaim > 0) {
+            regrow_ms_ = now_ms;
             const size_t grow = std::min(reclaim, reclaimable_cache_headroom());
             if (grow > 0) {
                 const size_t before_grow = arena_.mapped;
@@ -11003,8 +11051,95 @@ void Engine::follow(int written) {
         s.from = v;
         ++pool_pin_[(size_t) v];
     };
-    // The empty slots grow_cache() left to the uploads go first.
     bool asked = false;
+    // Dispatch helper: launches one (in, out) swap pair on a free Swap slot.  An outgoing expert with no copy in RAM is
+    // copied to a spare of the mirror first, on out_st_, and keeps its slot until the next call, which passes the spare
+    // here: a call that meets it finds it in VRAM until then and in the mirror after.  On st_ the copies held the
+    // card's kernels up, 6% of an answer's time on an RTX 2060 SUPER (PCIe 3.0).
+    bool leaves = false;
+    const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e, uint8_t* spare = nullptr) {
+        uint8_t*& given = layers_[(size_t) out_il].slot[(size_t) out_e];
+        if (!given) return;
+        if (!spare && !mirror_of_.empty() && !mirror(out_il, out_e)) {
+            if ((spare = mirror_take(out_il))) {
+                if (!std::exchange(leaves, true)) {   // what st_ still reads of a spare or writes to a slot
+                    ck(cudaEventRecord((cudaEvent_t) out_ev_, cs(st_)), "expert upload");
+                    ck(cudaStreamWaitEvent(cs(out_st_), (cudaEvent_t) out_ev_, 0), "expert upload");
+                }
+                ck(cudaMemcpyAsync(spare, given, layers_[(size_t) out_il].slot_bytes, cudaMemcpyDeviceToHost,
+                                   cs(out_st_)), "expert upload");
+                coming_[(size_t) in_il * ne + (size_t) in_e] = 1;
+                leaving_.push_back({in_il, in_e, out_il, out_e, given, spare});
+                return;
+            }
+            if (!leaving_.empty()) return;   // the ones on their way out hold the spares: a later call trades it
+            lock_queue(out_il, out_e);
+        }
+        Swap* s = nullptr;
+        for (int j = 0; j < n_swap_ && !s; ++j)
+            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+        if (!s) return;
+        s->il = in_il;
+        s->e = in_e;
+        s->slot = given;
+        given = nullptr;
+        invalidate_trim_dropped(out_il, out_e);
+        slots_table_dirty_ = true;
+        staged_il_ = -1;
+        ring_il_ = -1;
+        drop_ring_next();
+        coming_[(size_t) in_il * ne + (size_t) in_e] = 1;
+        from_pool(*s);
+        s->mirror = mirror(in_il, in_e);
+        s->spare = nullptr;
+        s->out = -1;
+        s->wait_freed = spare != nullptr;
+        if (spare) {   // the upload waits for the calls on st_ that still read the slot
+            mirror_of_[(size_t) out_il * ne + (size_t) out_e] = spare;
+            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
+        }
+        // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
+        // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
+        // one's pages once it has copied them and reads the other's in.  Left out of kept_ and the slots, an expert
+        // the cache gave up was read from the files by the call that met it: the first answer after the load missed
+        // 194 experts with every other one in RAM.
+        const size_t xi = (size_t) in_il * ne + (size_t) in_e, xo = (size_t) out_il * ne + (size_t) out_e;
+        s->mapped = soft_mmap_ || (mapped_expert(in_il, (size_t) in_e) && !has_cold_lut(in_il, in_e));
+        s->takes = -1;
+        s->gets = -1;
+        // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
+        // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
+        // after a 32K prompt on lab-pro6000.
+        if (pool_ && s->from >= 0 && (kept_.empty() || !kept_[xo])) s->gets = (int64_t) xo;
+        if ((pool_ || soft_mmap_) && !kept_.empty() && kept_[xi]) {
+            kept_[xi] = 0;
+            if (!has_cold_lut(out_il, out_e)) {
+                kept_[xo] = 1;
+                if (pool_) s->takes = (int64_t) xo;
+            }
+        }
+        s->at.store(Swap::kAsked);
+        asked = true;
+    };
+    // The experts the last call sent out are in RAM: their slots go to the ones they were traded for.
+    if (!leaving_.empty()) {
+        ck(cudaStreamSynchronize(cs(out_st_)), "expert upload");
+        std::vector<Leaving> out;
+        out.swap(leaving_);
+        for (const Leaving& v : out) {
+            const size_t k = (size_t) v.out_il * ne + (size_t) v.out_e;
+            bool room = false;
+            for (int j = 0; j < n_swap_ && !room; ++j) room = swap_[(size_t) j].at.load() == Swap::kFree;
+            if (room && layers_[(size_t) v.out_il].slot[(size_t) v.out_e] == v.slot && !mirror_of_[k] &&
+                !layers_[(size_t) v.in_il].slot[(size_t) v.in_e]) {
+                dispatch_pair(v.in_il, v.in_e, v.out_il, v.out_e, v.spare);
+                continue;
+            }
+            coming_[(size_t) v.in_il * ne + (size_t) v.in_e] = 0;
+            mirror_spare_[(size_t) layers_[(size_t) v.out_il].trade].push_back(v.spare);
+        }
+    }
+    // The empty slots grow_cache() left to the uploads go first.
     for (int j = 0; j < n_swap_ && !refill_.empty(); ++j) {
         Swap& s = swap_[(size_t) j];
         if (s.at.load() != Swap::kFree) continue;
@@ -11054,66 +11189,6 @@ void Engine::follow(int written) {
         }
         return;
     }
-
-    // Dispatch helper: launches one (in, out) swap pair on a free Swap slot.
-    const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e) {
-        Swap* s = nullptr;
-        for (int j = 0; j < n_swap_ && !s; ++j)
-            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
-        if (!s) return;
-        uint8_t*& given = layers_[(size_t) out_il].slot[(size_t) out_e];
-        if (!given) return;
-        s->il = in_il;
-        s->e = in_e;
-        s->slot = given;
-        given = nullptr;
-        invalidate_trim_dropped(out_il, out_e);
-        slots_table_dirty_ = true;
-        staged_il_ = -1;
-        ring_il_ = -1;
-        drop_ring_next();
-        coming_[(size_t) in_il * ne + (size_t) in_e] = 1;
-        from_pool(*s);
-        s->mirror = mirror(in_il, in_e);
-        if (!mirror_of_.empty() && !mirror(out_il, out_e)) {
-            if ((s->spare = mirror_take(out_il))) s->out = (int64_t) out_il * (int64_t) ne + out_e;
-            else lock_queue(out_il, out_e);
-        }
-        // The outgoing expert goes to its spare now, on st_, and is the mirror's at once, so that a call that meets it
-        // while the swap is on its way finds it there; the upload waits for that copy.  Made with the upload, the
-        // copy left the CPU experts the mapped file until then: 1.6 GB read from the SSD in 13 s of an answer.
-        if (s->spare) {
-            ck(cudaMemcpyAsync(s->spare, s->slot, layers_[(size_t) out_il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)),
-               "expert upload");
-            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
-            mirror_of_[(size_t) s->out] = s->spare;
-            s->spare = nullptr;
-            s->out = -1;
-            s->wait_freed = true;
-        }
-        // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
-        // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
-        // one's pages once it has copied them and reads the other's in.  Left out of kept_ and the slots, an expert
-        // the cache gave up was read from the files by the call that met it: the first answer after the load missed
-        // 194 experts with every other one in RAM.
-        const size_t xi = (size_t) in_il * ne + (size_t) in_e, xo = (size_t) out_il * ne + (size_t) out_e;
-        s->mapped = soft_mmap_ || (mapped_expert(in_il, (size_t) in_e) && !has_cold_lut(in_il, in_e));
-        s->takes = -1;
-        s->gets = -1;
-        // One that comes from a slot leaves it to the outgoing one, read into it once the upload has arrived.  With
-        // only kept_ handed over, the experts the cache gave up for slotted ones were 28% of a short chat's misses
-        // after a 32K prompt on lab-pro6000.
-        if (pool_ && s->from >= 0 && (kept_.empty() || !kept_[xo])) s->gets = (int64_t) xo;
-        if ((pool_ || soft_mmap_) && !kept_.empty() && kept_[xi]) {
-            kept_[xi] = 0;
-            if (!has_cold_lut(out_il, out_e)) {
-                kept_[xo] = 1;
-                if (pool_) s->takes = (int64_t) xo;
-            }
-        }
-        s->at.store(Swap::kAsked);
-        asked = true;
-    };
 
     if (async_swap_) {
         std::vector<SwapPair> local_pairs;
@@ -17013,16 +17088,28 @@ bool Engine::card_moe(int n) {
             const Layer& L = layers_[(size_t) n_layer_];
             std::copy(L.slot.begin(), L.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
         }
-        h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+        // By kernels, out of pinned memory: a copy would wait on the card's one upload engine for the experts follow()
+        // has just sent, about 1 ms a call with the card idle on an RTX 2060 SUPER (PCIe 3.0).
+#if defined(STRATA_GPU_METAL)
+        const auto put = [&](void* dst, const std::vector<void*>& v, int) { h2d(dst, v.data(), v.size() * sizeof(void*)); };
+#else
+        const size_t room = (layers_.size() * (size_t) n_expert_ + 1) * sizeof(void*);
+        if (!h_tables_) h_tables_ = (uint8_t*) hmalloc(3 * room, "pinned memory", true);
+        const auto put = [&](void* dst, const std::vector<void*>& v, int k) {
+            std::memcpy(h_tables_ + (size_t) k * room, v.data(), v.size() * sizeof(void*));
+            copy2(h_tables_ + (size_t) k * room, dst, (int) (v.size() * (sizeof(void*) / 4)), nullptr, nullptr, 0, st_);
+        };
+#endif
+        put(d_slots_, h_slots_, 0);
         std::vector<void*> z;
         if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
             z = h_slots_;
             for (void*& p : z)
                 if (!p) p = zero_slot_;
             z.push_back(zero_slot_);
-            h2d(d_zslots_, z.data(), z.size() * sizeof(void*));
+            put(d_zslots_, z, 1);
         }
-        if (mirrored) h2d(d_far_, h_far_.data(), h_far_.size() * sizeof(void*));
+        if (mirrored) put(d_far_, h_far_, 2);
         sync_st("expert slots");
         slots_moved();
 #if defined(STRATA_GPU_METAL)
@@ -23572,7 +23659,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // card_far_ call that routes to it goes to the host.
     lock_settle();
     if (n_swap_ > 0) {
-        settle_swaps();
+        settle_swaps(false);
         follow(n < moe_stage_min_rows() ? n : 0);
     }
     tok_ = tokens;

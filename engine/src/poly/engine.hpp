@@ -2033,6 +2033,7 @@ protected:
     bool work_lent_ = false;
     size_t layout_prompt_buffers(int cap_rows, bool assign);
     size_t reclaimable_cache_headroom();
+    int64_t regrow_ms_ = 0;   ///< end_read()'s last try to give the expert cache back what a read cut
     void take_prompt(int need_rows = 0);
     void lend_prompt();
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
@@ -2058,7 +2059,8 @@ protected:
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
-    void settle_swaps();
+    void settle_swaps(bool cancel = true);
+    void cancel_leaving();
     virtual void clear_arch_graphs() {}
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
@@ -2699,6 +2701,7 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    uint8_t* h_tables_ = nullptr;                 ///< the slot tables on their way to the card, pinned
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
@@ -2983,6 +2986,15 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    // A trade whose outgoing expert is on its way to a spare of the mirror, still in its slot (follow()).
+    struct Leaving {
+        int in_il, in_e, out_il, out_e;
+        uint8_t* slot;
+        uint8_t* spare;
+    };
+    std::vector<Leaving> leaving_;
+    void* out_st_ = nullptr;         ///< the stream of those copies
+    void* out_ev_ = nullptr;         ///< what they wait for on st_
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
     // A fixed, packed host subset. Entries are immutable until the follower has joined.
