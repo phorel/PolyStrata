@@ -12462,6 +12462,19 @@ void Engine::load(const Options& o) {
                 if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
         }
     }
+#if defined(__linux__)
+    // The token table in RAM, where there is room: a row's first use read the SSD on the thread that launches the
+    // card's work, a page at a time.  With the drive held to 50 reads a second Qwen4 wrote 80 tokens/s where 108.
+    if (const size_t bytes = (size_t) n_vocab_ * tok_row_; !tok_copy_ && ram_available() > bytes + (size_t(4) << 30)) {
+        tok_copy_.reset(new uint8_t[bytes]);
+        if (read_file(tok_copy_.get(), tok_embd_, bytes)) {
+            (void) mlock(tok_copy_.get(), bytes);
+            tok_embd_ = tok_copy_.get();
+        } else {
+            tok_copy_.reset();
+        }
+    }
+#endif
     build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
     if (!bounded_pinned_ && !soft_mmap_ && (opt_.cold_lut || opt_.cold_q2_lut)) init_unbounded_cold_pool(false);
     std::vector<uint8_t> keep =

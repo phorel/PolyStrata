@@ -2457,6 +2457,7 @@ protected:
     bool fused_draft_ready_ = false; ///< true when the last window() fused a draft block into h_block_
     Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm
     const uint8_t* tok_embd_ = nullptr;   ///< the token table in the mapped file, tok_row_ bytes a token
+    std::unique_ptr<uint8_t[]> tok_copy_;   ///< tok_embd_ where the table is held in RAM
     size_t tok_row_ = 0;
     uint32_t tok_type_ = 0;
 
