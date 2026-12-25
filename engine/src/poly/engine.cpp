@@ -11286,11 +11286,9 @@ void Engine::follow(int written) {
         s->mirror = mirror(in_il, in_e);
         s->spare = nullptr;
         s->out = -1;
-        s->wait_freed = spare != nullptr;
-        if (spare) {   // the upload waits for the calls on st_ that still read the slot
-            mirror_of_[(size_t) out_il * ne + (size_t) out_e] = spare;
-            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
-        }
+        if (spare) mirror_of_[(size_t) out_il * ne + (size_t) out_e] = spare;
+        s->wait_freed = s->freed != nullptr;   // the upload waits for the calls on st_ that still read the slot
+        if (s->freed) ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
         // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
         // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
         // one's pages once it has copied them and reads the other's in.  Left out of kept_ and the slots, an expert
@@ -19984,6 +19982,7 @@ void Engine::mirror_give(int il, int e) {
     uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     const int c = layers_[(size_t) il].trade;
     if (m && c >= 0) {
+        if (st_) ck(cudaStreamSynchronize(cs(st_)), "the expert cache");   // a call on it may still read m
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
         mirror_spare_[(size_t) c].push_back(m);
     }
@@ -28718,6 +28717,8 @@ void Engine::carry_give() {
     if (!carry_lent_ && carry_cut_ == 0) return;
     if (carry_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
         sync_st("a read's rows");
         vmm_unmap(carry_map_, 0);
         carry_lent_ = false;
