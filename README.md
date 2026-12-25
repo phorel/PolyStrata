@@ -1,3 +1,54 @@
+<h1 align="center">phorelstrata</h1>
+
+A personal fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata), tuned to run Qwen4-35B-A3B faster on an
+8 GB graphics card, where most of the model's experts stay in RAM. The work is on the `phorelstrata` branch, which
+last took in PolyStrata's changes on 21 December 2026. All credit for the engine goes to
+[PolyStrata](https://github.com/simplexai-labs/PolyStrata) and [Strata](https://github.com/Niko1221/Strata).
+
+## What is different from PolyStrata
+
+Measured on an RTX 2060 SUPER 8 GB (PCIe 3.0), a Ryzen 5 3600 and 32 GB of RAM under Linux, with ThinkingCap
+Qwen4-35B-A3B IQ4_XS and MTP. Each row compares this fork just before and just after the change. The rows were measured
+at different times with different amounts of free VRAM, so they do not add up to one total, and the fork has not been
+compared with the current PolyStrata release.
+
+| Change | Tokens/s while writing |
+|---|---|
+| **GPU kernels for RTX 20 cards** load several rows of weights at once instead of waiting for each one. The results are bit-identical. | 93.2 → 105.4 |
+| **Token table in RAM**: the first use of a word no longer waits for the SSD. Takes 333 MiB of RAM, and is skipped when RAM is short. | 100.3 → 106.5 |
+| The same, with the SSD held to 50 reads a second | 83.3 → 107.3 |
+| **Expert swaps** no longer hold up the card's other work. | 84.2 → 89.7 |
+| **Less work between steps**: fewer VRAM checks and faster sampling. | 95.1 → 97.5 |
+| **Expert cache** follows the text faster, the PCIe speed is measured on an awake link, and the MTP layer keeps its place in VRAM. | 80.2 → 83.1 |
+
+**Stability**
+
+- An expert that leaves VRAM always keeps a copy in RAM. Before, it could be read back from the SSD in the middle of an
+  answer.
+- When the driver refuses the memory for a prompt, the engine frees some of its expert cache and tries again instead of
+  failing the request.
+
+**Smaller changes**
+
+- AVX2 kernels for IQ4_XS, Q4_K, Q5_K and Q6_K prefetch the rows they read next.
+- A decode attention kernel for RTX 20 cards.
+- The 15-token burst is used only at temperature 0, where it helps.
+- `STRATA_POLY_PLE` names one n-gram table for every Qwen4 quant, so it can be stored once or on another drive.
+- Qwen4's own reasoning-effort levels, including `xhigh`, work through the API.
+
+**Limits**
+
+- Only tested on the PC above. The other models may gain too, but their speed has not been measured. AMD, Intel, Mac
+  and Windows builds are untested.
+- The new RTX 20 kernels do nothing on newer cards. `STRATA_LOAD_AHEAD=0` turns them off.
+- PolyStrata's installers and releases do not contain these changes: build the engine from the `phorelstrata` branch.
+
+The engine's 255 GPU regression checks pass on that PC. The license is unchanged: [MIT](LICENSE).
+
+---
+
+*PolyStrata's own README follows.*
+
 <h1 align="center">PolyStrata</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)
