@@ -1,7 +1,9 @@
 <h1 align="center">phorelstrata</h1>
 
-A personal fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata), tuned to run Qwen4-35B-A3B faster on an
-8 GB graphics card, where most of the model's experts stay in RAM. The work is on the `phorelstrata` branch, which
+A fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata), optimized to run Qwen4-35B-A3B and other MoE models faster on an
+8 GB graphics card, where most of the model's experts stay in RAM. It brings the tokens/second above 100 (around 120 on a RTX 2060s when the prompt is long enough for the MTP to do its work, a ~25% improvement over polystrata.
+
+The work is on the `phorelstrata` branch, which
 last took in PolyStrata's changes on 21 December 2026. All credit for the engine goes to
 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) and [Strata](https://github.com/Niko1221/Strata).
 
