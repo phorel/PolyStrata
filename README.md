@@ -1,4 +1,6 @@
 <img width="1600" height="385" alt="logo-dark" src="https://github.com/user-attachments/assets/8e9cfb0a-05d5-49d9-8e9b-fcb17701bebd" />
+<br>
+<br>
 <h1 align="center">phorelstrata</h1>
 
 A fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata), optimized to run Qwen4-35B-A3B, Mistral NemoChonk Nano and other MoE models faster on an
