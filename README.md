@@ -1,13 +1,13 @@
 <img width="1600" height="385" alt="logo-dark" src="https://github.com/user-attachments/assets/8e9cfb0a-05d5-49d9-8e9b-fcb17701bebd" />
 <br>
 <br>
-<h1 align="center">phorelstrata</h1>
+<h1 align="center">A PolyStrata fork optimized for Turing (20xx) Nvidia cards and other 8-12gB VRAM cards</h1>
 
 A fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata), optimized to run Qwen4-35B-A3B, Mistral NemoChonk Nano and other MoE models faster on an
 8 GB graphics card, where most of the model's experts stay in RAM. It is specifically optimized for Nvidia 20xx series GPU's. It brings the tokens/second above 100 (around 120 t/s on Qwen4 35B IQ4 on a RTX 2060s when the prompt is long enough for the MTP drafter to do its work, a ~25% improvement over polystrata. It runs NemoChonk Nano at 40-45t/s in IQ2 quant on the same hardware, with a significant improvement in prefill speed compared to other Strata versions.
 
 The work is on the `phorelstrata` branch, which
-last took in PolyStrata's changes on 21 December 2026. All credit for the engine goes to
+last took in PolyStrata's changes on 21 December 2026. After that, upstream changes are scanned and only implemented where they improve speed or functionality on Turing and 8gb cards. All credit for the engine goes to
 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) and [Strata](https://github.com/Niko1221/Strata).
 
 ## What is different from PolyStrata
